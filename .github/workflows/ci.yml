@@ -118,6 +118,8 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
@@ -128,3 +130,11 @@ jobs:
 
       - name: Train from an exported YOLO26n Burnpack
         run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
+        env:
+          # Bound concurrent work on the software Vulkan driver.
+          CUBECL_WGPU_MAX_TASKS: "1"
+          LP_NUM_THREADS: "2"
+
+      - name: Show kernel diagnostics on failure
+        if: failure()
+        run: sudo journalctl -k -b --no-pager -n 100

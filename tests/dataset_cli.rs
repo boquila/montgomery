@@ -136,7 +136,9 @@ fn exported_yolo26n_starts_a_new_training_run() {
         let output = f.run(&args);
         assert!(
             output.status.success(),
-            "{}",
+            "train {data} exited with {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         fs::read_dir(f.root.join(project).join("detect"))
