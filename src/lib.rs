@@ -1183,6 +1183,12 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 #[cfg(feature = "pretrained")]
 type ModelLoader = Box<dyn FnOnce(&Device) -> Result<RuntimeModel> + Send>;
 
+/// Native inference artifacts omit the one-to-many heads and the auxiliary mask-training tower.
+#[cfg(feature = "pretrained")]
+fn keep_inference_tensor(path: &str, _container: &str) -> bool {
+    !path.contains(".o2m_") && !path.starts_with("head.proto.sem_")
+}
+
 /// Construct the requested model inside a large-stack worker and load its native Burnpack
 /// artifact.
 ///
@@ -1205,9 +1211,11 @@ fn load_model_checkpoint(
                     .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
                     .allow_partial(cfg!(feature = "training"));
                 let result = model.load_from(&mut store)?;
-                if result.missing.iter().any(|(path, _)| {
-                    !path.contains(".o2m_") && !path.starts_with("head.proto.sem_")
-                }) {
+                if result
+                    .missing
+                    .iter()
+                    .any(|(path, container)| keep_inference_tensor(path, container))
+                {
                     return Err(format!(
                         "inference artifact is missing non-training tensors:\n{result}"
                     )

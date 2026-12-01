@@ -196,11 +196,7 @@ impl Yolov8HeadConfig {
     pub fn with_num_classes(mut self, num_classes: usize) -> Self {
         assert!(num_classes > 0, "class count must be positive");
         self.num_classes = num_classes;
-        // `Detect` sizes the classification tower from the real class count — `max(ch[0], min(nc, 100))`
-        // — but `new` cannot know nc yet, so it falls back to the COCO default. Leaving the tower at
-        // that default while nc is 3 makes it 80 wide instead of 64: harmless during training (the
-        // extra channels go unused) and only visible when an exported graph is audited against the
-        // Ultralytics reconstruction, where it shows up as every cv3 tensor having the wrong shape.
+        // Match the classification tower width used by the upstream detection head.
         self.cls_channels = self.p3_channels.max(num_classes.min(100));
         self
     }
@@ -249,7 +245,10 @@ mod tests {
         // default it keeps 80, which trains silently and only shows up when an exported graph's
         // cv3 shapes are audited against the reference reconstruction.
         let narrow = Yolov8HeadConfig::new(64, 128, 256);
-        assert_eq!(narrow.cls_channels, 80, "the COCO default still applies without a class count");
+        assert_eq!(
+            narrow.cls_channels, 80,
+            "the COCO default still applies without a class count"
+        );
         assert_eq!(narrow.with_num_classes(3).cls_channels, 64);
 
         // Wider inputs track the channel count rather than the class count, and the 100 cap

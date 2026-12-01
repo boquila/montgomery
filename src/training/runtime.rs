@@ -778,17 +778,37 @@ impl ReplacedProjection {
         !(self.filter())(path, "")
     }
 
-    /// Whether this head can legitimately have a classification tower whose width differs from
-    /// the checkpoint's.
-    ///
-    /// The `Detect`-based heads size their tower from the class count — `max(ch[0], min(nc, 100))`
-    /// — so an 80-class checkpoint and a 3-class model disagree above the projection. The other
-    /// projections have no such tower: `head.linear` is a single projection, and YOLOX/YOLOv3 name
-    /// their class branches differently, so `is_class_tower` never matches them.
-    fn tolerates_tower_resize(self) -> bool {
-        match self {
-            Self::Detector | Self::Yolo26Segment => true,
-            Self::Classifier | Self::Yolox | Self::Yolov3 => false,
+    fn is_tower_resize(self, error: &ApplyError) -> bool {
+        let ApplyError::ShapeMismatch {
+            path,
+            expected,
+            found,
+        } = error
+        else {
+            return false;
+        };
+        let Some((layer, param)) = detector_layer(path) else {
+            return false;
+        };
+        if !matches!(self, Self::Detector | Self::Yolo26Segment)
+            || !matches!(
+                layer,
+                "cls_0" | "cls_1" | "cls_pw_0" | "cls_dw_1" | "cls_pw_1"
+            )
+        {
+            return false;
+        }
+        match (param, expected.as_slice(), found.as_slice()) {
+            (param, [_], [_]) => param.starts_with("bn."),
+            ("conv.weight", [out, input, kh, kw], [old_out, old_input, old_kh, old_kw]) => {
+                let input_matches = if matches!(layer, "cls_1" | "cls_pw_1") {
+                    input == out && old_input == old_out
+                } else {
+                    input == old_input
+                };
+                out != old_out && input_matches && kh == old_kh && kw == old_kw
+            }
+            _ => false,
         }
     }
 }
@@ -798,7 +818,7 @@ fn keep_without_classifier(path: &str, _container: &str) -> bool {
 }
 
 fn keep_without_detector_classes(path: &str, _container: &str) -> bool {
-    !path.contains(".cls_out.")
+    !matches!(detector_layer(path), Some(("cls_out", _)))
 }
 
 fn keep_without_yolox_classes(path: &str, _container: &str) -> bool {
@@ -813,21 +833,16 @@ fn keep_without_yolo26_segment_classes(path: &str, container: &str) -> bool {
     keep_without_detector_classes(path, container) && !path.starts_with("head.proto.sem_out.")
 }
 
-/// Whether `path` names one of the convolutions that make up a `Detect` classification tower.
-///
-/// The tower width is `max(ch[0], min(nc, 100))`. Only the `n` rung has `ch[0] <= 100` (64), so
-/// only there does the width follow the class count: an 80-class checkpoint has an 80-wide tower,
-/// a 3-class model a 64-wide one. Ultralytics drops the mismatched keys in exactly the same place
-/// (`intersect_dicts`); this function is that place for the Rust side. The projection that follows
-/// the tower (`cls_out`) is already excluded by `projection.filter()`.
-///
-/// Matched by module segment rather than by substring so that YOLOX's `head.cls_preds.N` — whose
-/// per-scale index is a bare number — is not swept in by accident.
-fn is_class_tower(path: &str) -> bool {
-    const TOWER: [&str; 6] = [
-        "cls_0", "cls_1", "cls_dw_0", "cls_pw_0", "cls_dw_1", "cls_pw_1",
-    ];
-    path.split('.').any(|segment| TOWER.contains(&segment))
+fn detector_layer(path: &str) -> Option<(&str, &str)> {
+    let head = path.strip_prefix("head.")?;
+    let (branch, tensor) = head
+        .strip_prefix("detect.")
+        .unwrap_or(head)
+        .split_once('.')?;
+    if !matches!(branch, "p3" | "p4" | "p5" | "o2m_p3" | "o2m_p4" | "o2m_p5") {
+        return None;
+    }
+    tensor.split_once('.')
 }
 
 fn transfer_pretrained<M>(
@@ -846,19 +861,12 @@ where
         false,
     );
 
-    // Shape mismatches inside the classification tower are expected, not a fault: they are what
-    // the `n` rung looks like when the class count crosses `ch[0]`. Burn leaves those parameters
-    // at their fresh initialization and reports them as errors, so they are reclassified as
-    // "freshly initialized" here. Everything else stays fatal — a wrong-architecture artifact
-    // mismatches body tensors too, and must not load as a silently half-random model.
-    let (tower, fatal): (Vec<ApplyError>, Vec<ApplyError>) = result
+    // Burn leaves shape-mismatched tensors at their target initialization.
+    let before = result.errors.len();
+    result
         .errors
-        .drain(..)
-        .partition(|error| match error {
-            ApplyError::ShapeMismatch { path, .. } => is_class_tower(path),
-            _ => false,
-        });
-    result.errors = fatal;
+        .retain(|error| !projection.is_tower_resize(error));
+    let resized = before - result.errors.len();
 
     if !result.errors.is_empty() || !result.missing.is_empty() || !result.unused.is_empty() {
         return Err(format!(
@@ -877,25 +885,10 @@ where
         )
         .into());
     }
-    if !tower.is_empty() && !projection.tolerates_tower_resize() {
-        return Err(format!(
-            "pretrained transfer resized the classification tower of a {}-class projection:\n{result}",
-            projection.official_classes()
-        )
-        .into());
-    }
     eprintln!(
-        "Initialized {} tensors from pretrained weights; freshly initialized {} class-projection tensors{}",
+        "Loaded {} pretrained tensors. Kept fresh weights for {} class-projection tensors and {resized} resized tower tensors.",
         result.applied.len(),
         result.skipped.len(),
-        if tower.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " and {} classification-tower tensors (width follows the class count at this scale)",
-                tower.len()
-            )
-        }
     );
     Ok(target)
 }
@@ -2375,7 +2368,7 @@ where
             if result
                 .missing
                 .iter()
-                .any(|(path, _)| !path.contains(".o2m_") && !path.starts_with("head.proto.sem_"))
+                .any(|(path, container)| crate::keep_inference_tensor(path, container))
             {
                 return Err(
                     format!("inference artifact is missing model tensors:\n{result}").into(),
@@ -3320,11 +3313,6 @@ fn export_inner(
 }
 
 #[cfg(feature = "pretrained")]
-fn keep_inference_tensor(path: &str, _container: &str) -> bool {
-    !path.contains(".o2m_") && !path.starts_with("head.proto.sem_")
-}
-
-#[cfg(feature = "pretrained")]
 fn save_training_artifact<M>(
     model: &M,
     spec: &ModelSpec,
@@ -3353,7 +3341,7 @@ where
             serde_json::to_string(&spec.input_size)?,
         )
         .metadata("montgomery.precision", "f16")
-        .with_filter(PathFilter::new().with_predicate(keep_inference_tensor))
+        .with_filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
         .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
     model.save_into(&mut store)?;
     Ok(())
@@ -3449,6 +3437,43 @@ mod tests {
                 .as_slice::<f32>()
                 .unwrap()
         );
+    }
+
+    #[derive(Module, Debug)]
+    struct TransferDetector {
+        head: crate::models::yolo11::head::Yolo11Head,
+    }
+
+    #[test]
+    fn changed_class_transfer_keeps_resized_detector_tensors_fresh() {
+        let device = Device::flex();
+        let model = |p3, classes| TransferDetector {
+            head: crate::models::yolo11::head::Yolo11HeadConfig::new(p3, 8, 16)
+                .with_num_classes(classes)
+                .init(&device),
+        };
+        let id = |module: &TransferDetector, path: &str| {
+            module.collect(Some(PathFilter::new().with_full_path(path)), None, false)[0]
+                .param_id
+                .unwrap()
+        };
+        let official = model(4, 80);
+        let target = model(4, 3);
+        let unchanged = "head.p3.cls_dw_0.conv.weight";
+        let resized = "head.p3.cls_pw_0.conv.weight";
+        let output = "head.p3.cls_out.weight";
+        let target_resized = id(&target, resized);
+        let target_output = id(&target, output);
+        let transferred =
+            transfer_pretrained(target, &official, ReplacedProjection::Detector).unwrap();
+        assert_eq!(id(&transferred, unchanged), id(&official, unchanged));
+        assert_eq!(id(&transferred, resized), target_resized);
+        assert_eq!(id(&transferred, output), target_output);
+
+        let error = transfer_pretrained(model(5, 3), &official, ReplacedProjection::Detector)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(unchanged), "{error}");
     }
 
     #[test]
