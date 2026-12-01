@@ -21,7 +21,7 @@ use montgomery::training::automatic_worker_count;
 #[cfg(feature = "training")]
 use montgomery::training::runtime::{
     TrainingInitialization, TrainingRequest, export as export_training,
-    probe_batch as probe_training_batch, train as train_native, validate as validate_native,
+    probe_batch as probe_training_batch, train_with_overrides, validate as validate_native,
     validate_burnpack,
 };
 use montgomery::{
@@ -190,9 +190,10 @@ struct TrainArgs {
     /// Skip final best.bpk and last.bpk inference exports.
     #[arg(long)]
     no_export: bool,
-    /// Save a resumable `last` checkpoint every N epochs; improvements and the final epoch always save.
-    #[arg(long, default_value_t = 10)]
-    save_period: usize,
+    /// Save a resumable `last` checkpoint every N epochs (default 10 for new runs).
+    /// Improvements and the final epoch always save.
+    #[arg(long)]
+    save_period: Option<usize>,
 }
 
 #[cfg(feature = "training")]
@@ -684,12 +685,13 @@ fn main() -> montgomery::Result<()> {
                 max_detections: args.max_detections,
                 validation_enabled: !args.no_val,
                 export_artifacts: !args.no_export,
-                checkpoint_interval: args.save_period,
+                checkpoint_interval: args.save_period.unwrap_or(10),
             };
             if requested_batch == RequestedBatchSize::Auto {
                 request.batch_size = select_automatic_batch_size(&request)?;
             }
-            let run = train_native(request)?;
+            let run =
+                train_with_overrides(request, args.no_val.then_some(false), args.save_period)?;
             eprintln!("Training run: {}", run.display());
             let best = run.join("exports/best.bpk");
             if best.exists() {
@@ -1418,6 +1420,24 @@ mod tests {
             panic!("expected train command");
         };
         assert_eq!(train.batch, RequestedBatchSize::Auto);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn bare_resume_distinguishes_omitted_flags_from_an_explicit_save_period_of_ten() {
+        for (flags, no_val, period) in [
+            (vec![], false, None),
+            (vec!["--no-val", "--save-period", "10"], true, Some(10)),
+        ] {
+            let args = ["montgomery", "train", "--resume", "last"]
+                .into_iter()
+                .chain(flags);
+            let Command::Train(train) = Args::try_parse_from(args).unwrap().command else {
+                panic!("expected train command");
+            };
+            assert_eq!(train.no_val, no_val);
+            assert_eq!(train.save_period, period);
+        }
     }
 
     #[cfg(feature = "training")]

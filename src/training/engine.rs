@@ -13,6 +13,7 @@ use burn::{
 
 use crate::training::{
     TrainingConfig,
+    checkpoint::CheckpointManifest,
     loss::common::LossOutput,
     report::{RunDirectory, StepEvent},
     scheduler::LrScheduler,
@@ -131,10 +132,17 @@ impl Trainer {
     }
 
     pub fn from_checkpoint(checkpoint: impl AsRef<std::path::Path>) -> Result<Self, EngineError> {
-        let manifest = crate::training::checkpoint::load(checkpoint.as_ref())
+        let checkpoint = checkpoint.as_ref();
+        let manifest = crate::training::checkpoint::load(checkpoint)
             .map_err(|error| EngineError(error.to_string()))?;
+        Self::from_manifest(checkpoint, manifest)
+    }
+
+    pub(super) fn from_manifest(
+        checkpoint: &std::path::Path,
+        manifest: CheckpointManifest,
+    ) -> Result<Self, EngineError> {
         let run_root = checkpoint
-            .as_ref()
             .parent()
             .and_then(std::path::Path::parent)
             .ok_or_else(|| {
@@ -500,7 +508,8 @@ impl Error for EngineError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        DIAGNOSTIC_CHUNK_SIZE, DeferredDiagnostic, diagnostic_chunk_full, resolve_deferred_totals,
+        DIAGNOSTIC_CHUNK_SIZE, DeferredDiagnostic, Trainer, diagnostic_chunk_full,
+        resolve_deferred_totals,
     };
     use burn::tensor::Tensor;
 
@@ -515,6 +524,38 @@ mod tests {
             targets: 0,
             foreground: 0,
         }
+    }
+
+    #[test]
+    fn trainer_preserves_explicit_warmup_and_records_the_resolved_recipe() {
+        use crate::{
+            ModelId,
+            training::{ModelSpec, TrainingConfig},
+        };
+        let spec = ModelSpec::new(ModelId::YoloxNano, vec!["object".into()], None).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("montgomery-warmup-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for (requested, expected) in [(Some(0), 0), (Some(7), 7), (None, 500)] {
+            let mut config = TrainingConfig::yolox(spec.clone(), "data.yaml".into(), root.clone());
+            if let Some(steps) = requested {
+                config.warmup_steps = steps;
+            } else {
+                config.set_automatic_warmup(100);
+            }
+            let trainer = Trainer::create(config, &format!("steps-{expected}"), 100).unwrap();
+            let resolved: TrainingConfig = serde_json::from_slice(
+                &std::fs::read(trainer.run.root.join("config.resolved.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resolved.warmup_steps, expected);
+            assert_eq!(trainer.scheduler.warmup_steps, expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
