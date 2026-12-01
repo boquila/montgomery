@@ -1233,6 +1233,15 @@ fn load_burnpack<M: burn::module::Module>(
     mut model: M,
     store: burn_store::BurnpackStore,
 ) -> Result<M> {
+    load_burnpack_into(&mut model, store)?;
+    Ok(model)
+}
+
+#[cfg(feature = "pretrained")]
+fn load_burnpack_into<M: burn::module::Module>(
+    model: &mut M,
+    store: burn_store::BurnpackStore,
+) -> Result<burn_store::ApplyResult> {
     use burn_store::ModuleSnapshot as _;
 
     let mut store = store
@@ -1246,7 +1255,7 @@ fn load_burnpack<M: burn::module::Module>(
     {
         return Err(format!("inference artifact is missing model tensors:\n{result}").into());
     }
-    Ok(model)
+    Ok(result)
 }
 
 /// Construct the requested model inside a large-stack worker and load its native Burnpack

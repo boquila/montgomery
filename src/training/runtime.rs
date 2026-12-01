@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     error::Error,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Instant,
 };
@@ -757,18 +757,19 @@ enum ReplacedProjection {
 }
 
 impl ReplacedProjection {
-    fn filter(self) -> fn(&str, &str) -> bool {
+    fn is_class_output(self, path: &str) -> bool {
         match self {
-            Self::Classifier => keep_without_classifier,
-            Self::Detector => keep_without_detector_classes,
-            Self::Yolox => keep_without_yolox_classes,
-            Self::Yolov3 => keep_without_yolov3_classes,
-            Self::Yolo26Segment => keep_without_yolo26_segment_classes,
+            Self::Classifier => path.starts_with("head.linear."),
+            Self::Yolox => path.starts_with("head.cls_preds."),
+            Self::Yolov3 => {
+                path.starts_with("head.p4.cls_2.") || path.starts_with("head.p5.cls_2.")
+            }
+            Self::Detector | Self::Yolo26Segment => {
+                matches!(detector_layer(path), Some(("cls_out", _)))
+                    || (matches!(self, Self::Yolo26Segment)
+                        && path.starts_with("head.proto.sem_out."))
+            }
         }
-    }
-
-    fn is_replaced(self, path: &str) -> bool {
-        !(self.filter())(path, "")
     }
 
     fn is_tower_resize(self, error: &ApplyError) -> bool {
@@ -806,26 +807,6 @@ impl ReplacedProjection {
     }
 }
 
-fn keep_without_classifier(path: &str, _container: &str) -> bool {
-    !path.starts_with("head.linear.")
-}
-
-fn keep_without_detector_classes(path: &str, _container: &str) -> bool {
-    !matches!(detector_layer(path), Some(("cls_out", _)))
-}
-
-fn keep_without_yolox_classes(path: &str, _container: &str) -> bool {
-    !path.starts_with("head.cls_preds.")
-}
-
-fn keep_without_yolov3_classes(path: &str, _container: &str) -> bool {
-    !(path.starts_with("head.p4.cls_2.") || path.starts_with("head.p5.cls_2."))
-}
-
-fn keep_without_yolo26_segment_classes(path: &str, container: &str) -> bool {
-    keep_without_detector_classes(path, container) && !path.starts_with("head.proto.sem_out.")
-}
-
 fn detector_layer(path: &str) -> Option<(&str, &str)> {
     let head = path.strip_prefix("head.")?;
     let (branch, tensor) = head
@@ -840,68 +821,177 @@ fn detector_layer(path: &str) -> Option<(&str, &str)> {
 
 fn initialize_training_model<M: Module>(
     build: impl Fn(usize) -> M,
-    classes: usize,
-    pretrained: Option<(&Path, usize)>,
+    class_names: &[String],
+    pretrained: Option<(burn_store::BurnpackStore, Vec<String>)>,
     projection: ReplacedProjection,
 ) -> crate::Result<M> {
-    let Some((path, source_classes)) = pretrained else {
-        return Ok(build(classes));
+    let Some((store, source_names)) = pretrained else {
+        return Ok(build(class_names.len()));
     };
-    let source = crate::load_burnpack(
-        build(source_classes),
-        burn_store::BurnpackStore::from_file(path),
-    )?;
-    if source_classes == classes {
-        Ok(source)
-    } else {
-        transfer_pretrained(build(classes), &source, projection)
+    let mut source = build(source_names.len());
+    let loaded = crate::load_burnpack_into(&mut source, store)?;
+    if source_names.as_slice() == class_names {
+        return Ok(source);
     }
-}
-
-fn transfer_pretrained<M>(
-    mut target: M,
-    source: &M,
-    projection: ReplacedProjection,
-) -> Result<M, Box<dyn Error + Send + Sync>>
-where
-    M: Module,
-{
-    let snapshots = source.collect(None, None, false);
-    let mut result = target.apply(
-        snapshots,
-        Some(PathFilter::new().with_predicate(projection.filter())),
+    // Omitted auxiliary heads must keep the new model's initialization.
+    let stored = source.collect(
+        Some(PathFilter::new().with_full_paths(loaded.applied)),
         None,
         false,
     );
+    transfer_pretrained(
+        build(class_names.len()),
+        stored,
+        projection,
+        &source_names,
+        class_names,
+    )
+}
+
+/// Match capitalization and surrounding whitespace when a name is unambiguous in both tables.
+/// If either table has distinct classes like "A" and "a", only exact spelling identifies them.
+fn matching_classes(source: &[String], target: &[String]) -> Vec<(usize, usize)> {
+    fn by_name(names: &[String]) -> HashMap<String, Vec<usize>> {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for (index, name) in names.iter().enumerate() {
+            groups
+                .entry(name.trim().to_lowercase())
+                .or_default()
+                .push(index);
+        }
+        groups
+    }
+
+    let source_groups = by_name(source);
+    let mut matches = Vec::new();
+    for (name, targets) in by_name(target) {
+        let Some(sources) = source_groups.get(&name) else {
+            continue;
+        };
+        if let ([src], [dst]) = (sources.as_slice(), targets.as_slice()) {
+            matches.push((*src, *dst));
+        } else {
+            for dst in targets {
+                if let Some(&src) = sources.iter().find(|&&src| source[src] == target[dst]) {
+                    matches.push((src, dst));
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn remap_class_output(
+    source: &burn_pack::Tensor,
+    fresh: burn_pack::Tensor,
+    source_count: usize,
+    target_count: usize,
+    matches: &[(usize, usize)],
+) -> crate::Result<burn_pack::Tensor> {
+    use burn_store::bridge;
+
+    // Native Linear stores [features, classes]. Conv2d stores [classes, features, 1, 1].
+    let (src, dst) = (source.shape.as_slice(), fresh.shape.as_slice());
+    let axis = usize::from(source.name == "head.linear.weight");
+    if src.get(axis) != Some(&source_count)
+        || dst.get(axis) != Some(&target_count)
+        || source.dtype != fresh.dtype
+    {
+        return Err(format!(
+            "invalid class projection {}: {src:?} -> {dst:?}",
+            source.name
+        )
+        .into());
+    }
+    if src[..axis] != dst[..axis] || src[axis + 1..] != dst[axis + 1..] {
+        // A detector tower can change width with its class count. Its output bias still transfers.
+        if source_count != target_count
+            && source.name.ends_with(".cls_out.weight")
+            && matches!((src, dst), ([_, _, 1, 1], [_, _, 1, 1]))
+        {
+            return Ok(fresh);
+        }
+        return Err(format!(
+            "incompatible class projection {}: {src:?} -> {dst:?}",
+            source.name
+        )
+        .into());
+    }
+    if matches.is_empty() {
+        return Ok(fresh);
+    }
+    let block = dst[axis + 1..].iter().product::<usize>();
+    let src_data = bridge::to_data(source)?;
+    let mut dst_data = bridge::to_data(&fresh)?;
+    let src_rows = src_data
+        .as_slice::<f32>()?
+        .chunks_exact(source_count * block);
+    let dst_rows = dst_data
+        .as_mut_slice::<f32>()?
+        .chunks_exact_mut(target_count * block);
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        for &(src, dst) in matches {
+            dst_row[dst * block..(dst + 1) * block]
+                .copy_from_slice(&src_row[src * block..(src + 1) * block]);
+        }
+    }
+    Ok(bridge::from_data(dst_data, fresh.name, fresh.param_id))
+}
+
+fn transfer_pretrained<M: Module>(
+    mut target: M,
+    mut tensors: Vec<burn_pack::Tensor>,
+    projection: ReplacedProjection,
+    source_names: &[String],
+    target_names: &[String],
+) -> crate::Result<M> {
+    let matches = matching_classes(source_names, target_names);
+    let outputs = PathFilter::new().with_full_paths(
+        tensors
+            .iter()
+            .filter(|t| projection.is_class_output(&t.name))
+            .map(|t| t.name.clone()),
+    );
+    let mut fresh: HashMap<_, _> = target
+        .collect(Some(outputs), None, false)
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    if fresh.is_empty() {
+        return Err("pretrained model has no matching class projection tensors".into());
+    }
+    for tensor in &mut tensors {
+        if let Some(initial) = fresh.remove(&tensor.name) {
+            *tensor = remap_class_output(
+                tensor,
+                initial,
+                source_names.len(),
+                target_names.len(),
+                &matches,
+            )?;
+        }
+    }
+    let mut result = target.apply(tensors, None, None, false);
 
     // Burn leaves shape-mismatched tensors at their target initialization.
-    let before = result.errors.len();
+    if source_names.len() != target_names.len() {
+        result
+            .errors
+            .retain(|error| !projection.is_tower_resize(error));
+    }
     result
-        .errors
-        .retain(|error| !projection.is_tower_resize(error));
-    let resized = before - result.errors.len();
-
+        .missing
+        .retain(|(path, container)| crate::keep_inference_tensor(path, container));
     if !result.errors.is_empty() || !result.missing.is_empty() || !result.unused.is_empty() {
         return Err(format!(
             "pretrained transfer differed outside the documented class projections:\n{result}"
         )
         .into());
     }
-    if result.skipped.is_empty()
-        || result
-            .skipped
-            .iter()
-            .any(|path| !projection.is_replaced(path))
-    {
-        return Err(format!(
-            "pretrained transfer did not isolate the documented class projections:\n{result}"
-        )
-        .into());
-    }
     eprintln!(
-        "Loaded {} pretrained tensors. Kept fresh weights for {} class-projection tensors and {resized} resized tower tensors.",
-        result.applied.len(),
-        result.skipped.len(),
+        "Matched {} of {} target classes by name.",
+        matches.len(),
+        target_names.len(),
     );
     Ok(target)
 }
@@ -1003,11 +1093,13 @@ fn train_inner(
             let model_id = metadata
                 .model_id
                 .ok_or("Burnpack artifact is missing montgomery.model metadata")?;
-            let classes = metadata.class_names.map_or_else(
-                || crate::catalog_class_names(model_id).len(),
-                |names| names.len(),
-            );
-            (model_id, Some((path.as_path(), classes)))
+            let names = metadata
+                .class_names
+                .unwrap_or_else(|| crate::catalog_class_names(model_id));
+            (
+                model_id,
+                Some((burn_store::BurnpackStore::from_file(path), names)),
+            )
         }
         TrainingInitialization::Resume(_) => (
             resume_manifest
@@ -1126,14 +1218,14 @@ fn train_inner(
         trainer
     };
     let config = trainer.config.clone();
-    let classes = config.model.num_classes;
+    let class_names = &config.model.class_names;
     let model_id = config.model.architecture;
 
     macro_rules! run {
         ($config:expr) => {{
             let model = initialize_training_model(
                 |nc| $config.init_with_classes(nc, &device),
-                classes,
+                class_names,
                 pretrained,
                 ReplacedProjection::Classifier,
             )?;
@@ -1183,7 +1275,7 @@ fn train_inner(
     }
     macro_rules! run_detect {
         ($build:expr, $projection:expr) => {{
-            let model = initialize_training_model($build, classes, pretrained, $projection)?;
+            let model = initialize_training_model($build, class_names, pretrained, $projection)?;
             let loader = VisionSampleLoader::new(
                 &dataset,
                 &dataset.train_images,
@@ -1264,7 +1356,7 @@ fn train_inner(
         ($config:expr, $projection:expr) => {{
             let model = initialize_training_model(
                 |nc| $config.init_with_classes(nc, &device),
-                classes,
+                class_names,
                 pretrained,
                 $projection,
             )?;
@@ -3388,40 +3480,79 @@ mod tests {
     }
 
     #[test]
-    fn changed_class_transfer_preserves_only_fresh_classifier_projection() {
-        let device = burn::tensor::Device::flex();
-        let official = transfer_model(5, &device);
-        let target = transfer_model(2, &device);
-        let classifier_before = target.head.linear.weight.val().into_data();
-        let transferred =
-            transfer_pretrained(target, &official, ReplacedProjection::Classifier).unwrap();
-        assert_eq!(
-            classifier_before.as_slice::<f32>().unwrap(),
-            transferred
-                .head
-                .linear
-                .weight
-                .val()
-                .into_data()
-                .as_slice::<f32>()
-                .unwrap()
-        );
-        assert_eq!(
-            official
-                .body
-                .weight
-                .val()
-                .into_data()
-                .as_slice::<f32>()
-                .unwrap(),
-            transferred
-                .body
-                .weight
-                .val()
-                .into_data()
-                .as_slice::<f32>()
-                .unwrap()
-        );
+    fn classifier_transfer_copies_only_matching_class_columns_and_biases() {
+        use burn::module::Param;
+        use burn_store::{BurnpackStore, HalfPrecisionAdapter};
+
+        let device = Device::flex();
+        let source_names = ["cat", "dog"].map(String::from);
+        let mut source = transfer_model(2, &device);
+        source.body.weight = Param::from_tensor(Tensor::from_floats(
+            [[9., 10., 11.], [-1., 0., 1.]],
+            &device,
+        ));
+        source.head.linear.weight =
+            Param::from_tensor(Tensor::from_floats([[1., 2.], [3., 4.], [5., 6.]], &device));
+        source.head.linear.bias = Some(Param::from_tensor(Tensor::from_floats([7., 8.], &device)));
+        let mut store =
+            BurnpackStore::from_bytes(None).with_to_adapter(HalfPrecisionAdapter::new());
+        source.save_into(&mut store).unwrap();
+        let build = |count| {
+            let mut model = transfer_model(count, &device);
+            model.head.linear.weight = Param::from_tensor(Tensor::full([3, count], -1., &device));
+            model.head.linear.bias = Some(Param::from_tensor(Tensor::full([count], -2., &device)));
+            model
+        };
+
+        let cases: &[(&[&str], &[f32], &[f32])] = &[
+            (&["dog", "cat"], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
+            (&["  DoG", "CAT "], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
+            (
+                &["owl", "dog", "bee"],
+                &[-1., 2., -1., -1., 4., -1., -1., 6., -1.],
+                &[-2., 8., -2.],
+            ),
+            (&["owl", "bee"], &[-1.; 6], &[-2.; 2]),
+        ];
+        for &(names, weights, biases) in cases {
+            let names: Vec<_> = names.iter().map(|name| String::from(*name)).collect();
+            let transferred = initialize_training_model(
+                build,
+                &names,
+                Some((
+                    BurnpackStore::from_bytes(Some(store.get_bytes().unwrap())),
+                    source_names.to_vec(),
+                )),
+                ReplacedProjection::Classifier,
+            )
+            .unwrap();
+            let linear = transferred.head.linear;
+            assert_eq!(
+                linear.weight.val().into_data().as_slice::<f32>().unwrap(),
+                weights
+            );
+            assert_eq!(
+                linear
+                    .bias
+                    .unwrap()
+                    .val()
+                    .into_data()
+                    .as_slice::<f32>()
+                    .unwrap(),
+                biases
+            );
+            assert_eq!(
+                transferred.body.weight.val().into_data(),
+                source.body.weight.val().into_data()
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_normalized_classes_match_only_by_exact_spelling() {
+        let source = ["Cat", "cat", "dog"].map(String::from);
+        let target = ["cat", "CAT", "DOG", " Dog "].map(String::from);
+        assert_eq!(matching_classes(&source, &target), [(1, 0)]);
     }
 
     #[derive(Module, Debug)]
@@ -3430,35 +3561,63 @@ mod tests {
     }
 
     #[test]
-    fn changed_class_transfer_keeps_resized_detector_tensors_fresh() {
+    fn detector_transfer_copies_matching_filters_and_biases_across_tower_widths() {
         let device = Device::flex();
         let model = |p3, classes| TransferDetector {
             head: crate::models::yolo11::head::Yolo11HeadConfig::new(p3, 8, 16)
                 .with_num_classes(classes)
                 .init(&device),
         };
-        let id = |module: &TransferDetector, path: &str| {
-            module.collect(Some(PathFilter::new().with_full_path(path)), None, false)[0]
-                .param_id
+        let values = |module: &TransferDetector, path: &str| {
+            let tensors = module.collect(Some(PathFilter::new().with_full_path(path)), None, false);
+            burn_store::bridge::to_data(&tensors[0])
                 .unwrap()
+                .as_slice::<f32>()
+                .unwrap()
+                .to_vec()
         };
-        let official = model(4, 80);
-        let target = model(4, 3);
-        let unchanged = "head.p3.cls_dw_0.conv.weight";
-        let resized = "head.p3.cls_pw_0.conv.weight";
-        let output = "head.p3.cls_out.weight";
-        let target_resized = id(&target, resized);
-        let target_output = id(&target, output);
-        let transferred =
-            transfer_pretrained(target, &official, ReplacedProjection::Detector).unwrap();
-        assert_eq!(id(&transferred, unchanged), id(&official, unchanged));
-        assert_eq!(id(&transferred, resized), target_resized);
-        assert_eq!(id(&transferred, output), target_output);
-
-        let error = transfer_pretrained(model(5, 3), &official, ReplacedProjection::Detector)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(unchanged), "{error}");
+        let source_names = ["cat", "dog", "bird", "fox", "elk"].map(String::from);
+        let target_names = ["elk", "wolf", "cat"].map(String::from);
+        let input = "head.p3.cls_dw_0.conv.weight";
+        let tower = "head.p3.cls_pw_0.conv.weight";
+        let weight = "head.p3.cls_out.weight";
+        let bias = "head.p3.cls_out.bias";
+        for p3 in [4, 8] {
+            let source = model(p3, source_names.len());
+            let target = model(p3, target_names.len());
+            let source_bias = values(&source, bias);
+            let expected_bias = [source_bias[4], values(&target, bias)[1], source_bias[0]];
+            let mut expected_weight = values(&target, weight);
+            // At width 8 each filter fits. At width 4 the source tower has five channels.
+            if p3 == 8 {
+                let source_weight = values(&source, weight);
+                expected_weight[..8].copy_from_slice(&source_weight[32..40]);
+                expected_weight[16..24].copy_from_slice(&source_weight[..8]);
+            }
+            let expected_tower = values(if p3 == 8 { &source } else { &target }, tower);
+            let transferred = transfer_pretrained(
+                target,
+                source.collect(None, None, false),
+                ReplacedProjection::Detector,
+                &source_names,
+                &target_names,
+            )
+            .unwrap();
+            assert_eq!(values(&transferred, input), values(&source, input));
+            assert_eq!(values(&transferred, tower), expected_tower);
+            assert_eq!(values(&transferred, weight), expected_weight);
+            assert_eq!(values(&transferred, bias), expected_bias);
+        }
+        let error = transfer_pretrained(
+            model(5, 3),
+            model(4, 5).collect(None, None, false),
+            ReplacedProjection::Detector,
+            &source_names,
+            &target_names,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(input), "{error}");
     }
 
     #[test]

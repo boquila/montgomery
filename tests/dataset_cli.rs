@@ -104,15 +104,23 @@ fn images(root: &Path) -> Vec<PathBuf> {
 #[ignore = "runs native WGPU training; use --release"]
 fn exported_yolo26n_starts_a_new_training_run() {
     let f = Fixture::new();
-    f.image("images/train/example.png", [64, 64]);
-    f.file("labels/train/example.txt", "0 0.5 0.5 0.5 0.5\n");
+    // Both images show a red square inside a full-size blue frame. The target dataset
+    // moves the square to class 2 and also labels the frame, newly added as class 1.
+    for split in ["source", "target"] {
+        f.image(&format!("images/{split}/example.png"), [64, 64]);
+    }
+    f.file("labels/source/example.txt", "0 0.5 0.5 0.5 0.5\n");
+    f.file(
+        "labels/target/example.txt",
+        "2 0.5 0.5 0.5 0.5\n1 0.5 0.5 1 1\n",
+    );
     f.file(
         "source.yaml",
-        "train: images/train\nnames: [square, circle]\n",
+        "train: images/source\nnames: [red_square, circle]\n",
     );
     f.file(
         "target.yaml",
-        "train: images/train\nnames: [square, circle, triangle]\n",
+        "train: images/target\nnames: [circle, blue_frame, red_square]\n",
     );
 
     let train = |data: &str, project: &str, initialization: &[&str]| {
@@ -166,7 +174,7 @@ fn exported_yolo26n_starts_a_new_training_run() {
         serde_json::from_slice(&fs::read(checkpoint.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(
         manifest.config.model.class_names,
-        ["square", "circle", "triangle"]
+        ["circle", "blue_frame", "red_square"]
     );
     assert_eq!(manifest.state.epoch, 1);
     assert_eq!(manifest.state.optimizer_step, 1);

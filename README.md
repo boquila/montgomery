@@ -113,7 +113,9 @@ montgomery train --resume runs/detect/train-<timestamp>-<pid>/checkpoints/last
 
 Choose one way to start training. Use `--architecture` to train from scratch or `--model` to start
 a fresh run from a Burnpack, including one exported by an earlier run. Montgomery initializes any
-omitted training-only heads and resizes class-dependent layers when the dataset's class count changes.
+omitted training-only heads. Fine-tuning transfers compatible output weights and biases by class name,
+even when labels change order. New classes keep their initial weights. Matching ignores capitalization
+and surrounding whitespace when the name identifies a single class in each dataset.
 Use `--resume` with a full native checkpoint to restore the model, optimizer, EMA, and training progress.
 
 Every run contains:
