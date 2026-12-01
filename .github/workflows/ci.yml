@@ -131,9 +131,9 @@ jobs:
       - name: Train from an exported YOLO26n Burnpack
         run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
         env:
-          # Bound concurrent work on the software Vulkan driver.
-          CUBECL_WGPU_MAX_TASKS: "1"
-          LP_NUM_THREADS: "2"
+          # Chrome on the hosted runner includes SwiftShader. Mesa's llvmpipe
+          # segfaults during the full detector workload on Ubuntu 26.04.
+          VK_DRIVER_FILES: /opt/google/chrome/vk_swiftshader_icd.json
 
       - name: Show kernel diagnostics on failure
         if: failure()
