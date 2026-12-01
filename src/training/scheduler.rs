@@ -36,6 +36,20 @@ impl LrScheduler {
         })
     }
 
+    /// Only the remaining epochs use the current dataset size.
+    pub(super) fn resume_for_epochs(
+        &mut self,
+        epochs: std::ops::Range<usize>,
+        steps_per_epoch: usize,
+    ) {
+        if epochs.is_empty() {
+            return;
+        }
+        let remaining_steps = (epochs.len() as u64).saturating_mul(steps_per_epoch as u64);
+        self.total_steps = self.next_step.saturating_add(remaining_steps);
+        self.warmup_steps = self.warmup_steps.min(self.total_steps.saturating_sub(1));
+    }
+
     /// LR for the next optimizer update. Calling this does not advance scheduler state.
     pub fn current_lr(&self) -> f64 {
         if self.warmup_steps > 0 && self.next_step < self.warmup_steps {
@@ -80,6 +94,25 @@ mod tests {
         let restored: LrScheduler = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(scheduler.current_lr(), restored.current_lr());
         assert_eq!(scheduler.step(), restored.clone().step());
+    }
+
+    #[test]
+    fn resumed_schedule_ends_on_the_last_remaining_update() {
+        // Two of four epochs completed at five optimizer updates per epoch.
+        let mut saved = LrScheduler::new(ScheduleKind::Cosine, 1.0, 0.1, 2, 20).unwrap();
+        for _ in 0..10 {
+            saved.step();
+        }
+        for (steps_per_epoch, expected_total) in [(2, 14), (5, 20), (8, 26)] {
+            let mut resumed = saved.clone();
+            resumed.resume_for_epochs(2..4, steps_per_epoch);
+            assert_eq!(resumed.next_step, 10);
+            assert_eq!(resumed.total_steps, expected_total);
+            for _ in 0..2 * steps_per_epoch - 1 {
+                assert!(resumed.step() > 0.1);
+            }
+            assert!((resumed.step() - 0.1).abs() < 1e-12);
+        }
     }
 
     #[test]
