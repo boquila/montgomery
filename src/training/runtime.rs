@@ -875,6 +875,16 @@ pub fn train(request: TrainingRequest) -> Result<PathBuf, Box<dyn Error + Send +
     run_training(request, false)
 }
 
+/// CLI entry point. Omitted flags inherit the checkpoint settings or the fresh-run defaults.
+#[doc(hidden)]
+pub fn train_with_overrides(
+    request: TrainingRequest,
+    validation_enabled: Option<bool>,
+    checkpoint_interval: Option<usize>,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    spawn_training(request, false, validation_enabled, checkpoint_interval)
+}
+
 /// Runs the bounded optimizer-step workload used by the CLI's isolated auto-batch worker.
 ///
 /// This is public only because the package's binary is a separate crate; it is not a stable API.
@@ -887,10 +897,21 @@ fn run_training(
     request: TrainingRequest,
     probe_only: bool,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let validation_enabled = Some(request.validation_enabled);
+    let checkpoint_interval = Some(request.checkpoint_interval);
+    spawn_training(request, probe_only, validation_enabled, checkpoint_interval)
+}
+
+fn spawn_training(
+    request: TrainingRequest,
+    probe_only: bool,
+    validation_enabled: Option<bool>,
+    checkpoint_interval: Option<usize>,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let worker = std::thread::Builder::new()
         .name("montgomery-training".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || train_inner(request, probe_only))?;
+        .spawn(move || train_inner(request, probe_only, validation_enabled, checkpoint_interval))?;
     worker.join().map_err(|_| {
         Box::<dyn Error + Send + Sync>::from("native training worker thread panicked")
     })?
@@ -899,6 +920,8 @@ fn run_training(
 fn train_inner(
     request: TrainingRequest,
     probe_only: bool,
+    validation_enabled: Option<bool>,
+    checkpoint_interval: Option<usize>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let resume = match &request.initialization {
         TrainingInitialization::Resume(path) => Some(path),
@@ -998,8 +1021,7 @@ fn train_inner(
             config.validation.max_detections = value;
         }
     }
-    config.validation_enabled = request.validation_enabled;
-    config.checkpoint_interval = request.checkpoint_interval;
+    config.apply_run_overrides(validation_enabled, checkpoint_interval);
     config.validate()?;
     if config.validation_enabled && dataset.val_images.is_empty() {
         return Err(
@@ -1020,21 +1042,19 @@ fn train_inner(
     if batch_count == 0 {
         return Err("training split produces no batches".into());
     }
-    // `Trainer::from_checkpoint` rebuilds its config from the checkpoint manifest, so a CLI
-    // override applied to the local copy above never reached the scheduler or the next checkpoint
-    // — resuming with `--no-val` silently kept validating. Every later read goes through
-    // `trainer.config`; the local copy only seeds a brand new run.
-    let trainer = if let Some(resume) = resume {
-        let mut trainer = Trainer::from_checkpoint(resume)?;
-        trainer.config.validation_enabled = request.validation_enabled;
-        trainer.config.checkpoint_interval = request.checkpoint_interval;
+    let trainer = if let Some((resume, manifest)) = resume.zip(resume_manifest) {
+        let mut trainer = Trainer::from_manifest(resume, manifest)?;
+        trainer.config = config;
         trainer.scheduler.resume_for_epochs(
+            trainer.state.optimizer_step,
             trainer.state.epoch..trainer.config.epochs,
             batch_count.div_ceil(trainer.config.accumulation),
-        );
+        )?;
+        trainer.config.warmup_steps = trainer.scheduler.warmup_steps;
         trainer
     } else {
-        let trainer = Trainer::create(config.clone(), &request.name, batch_count)?;
+        config.set_automatic_warmup(batch_count);
+        let trainer = Trainer::create(config, &request.name, batch_count)?;
         trainer.run.write_dataset(&dataset)?;
         trainer.run.write_environment(&adapter, &dataset)?;
         trainer
