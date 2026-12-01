@@ -99,6 +99,84 @@ fn images(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[cfg(feature = "training")]
+#[test]
+#[ignore = "runs native WGPU training; use --release"]
+fn exported_yolo26n_starts_a_new_training_run() {
+    let f = Fixture::new();
+    f.image("images/train/example.png", [64, 64]);
+    f.file("labels/train/example.txt", "0 0.5 0.5 0.5 0.5\n");
+    f.file(
+        "source.yaml",
+        "train: images/train\nnames: [square, circle]\n",
+    );
+    f.file(
+        "target.yaml",
+        "train: images/train\nnames: [square, circle, triangle]\n",
+    );
+
+    let train = |data: &str, project: &str, initialization: &[&str]| {
+        let mut args = vec![
+            "train",
+            "--data",
+            data,
+            "--project",
+            project,
+            "--epochs",
+            "1",
+            "--batch",
+            "1",
+            "--imgsz",
+            "64",
+            "--workers",
+            "1",
+            "--no-val",
+        ];
+        args.extend_from_slice(initialization);
+        let output = f.run(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read_dir(f.root.join(project).join("detect"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    };
+
+    let source_run = train("source.yaml", "source-runs", &["--architecture", "yolo26n"]);
+    let artifact = source_run.join("exports/last.bpk");
+    let reader = burn_pack::Reader::from_file(&artifact).unwrap();
+    let names = reader.tensor_names();
+    assert!(names.iter().any(|name| name.starts_with("head.")));
+    assert!(names.iter().all(|name| !name.contains(".o2m_")));
+
+    let new_run = train(
+        "target.yaml",
+        "target-runs",
+        &["--model", artifact.to_str().unwrap(), "--no-export"],
+    );
+    let checkpoint = new_run.join("checkpoints/last");
+    let manifest: montgomery::training::checkpoint::CheckpointManifest =
+        serde_json::from_slice(&fs::read(checkpoint.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest.config.model.class_names,
+        ["square", "circle", "triangle"]
+    );
+    assert_eq!(manifest.state.epoch, 1);
+    assert_eq!(manifest.state.optimizer_step, 1);
+    let trained = burn_pack::Reader::from_file_exact(checkpoint.join("model.bin")).unwrap();
+    assert!(
+        trained
+            .tensor_names()
+            .iter()
+            .any(|name| name.contains(".o2m_"))
+    );
+}
+
 #[test]
 fn inspect_and_segmentation_box_classification_pipeline() {
     let f = Fixture::new();

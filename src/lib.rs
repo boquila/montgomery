@@ -1228,6 +1228,27 @@ fn keep_inference_tensor(path: &str, _container: &str) -> bool {
     !path.contains(".o2m_") && !path.starts_with("head.proto.sem_")
 }
 
+#[cfg(feature = "pretrained")]
+fn load_burnpack<M: burn::module::Module>(
+    mut model: M,
+    store: burn_store::BurnpackStore,
+) -> Result<M> {
+    use burn_store::ModuleSnapshot as _;
+
+    let mut store = store
+        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
+        .allow_partial(cfg!(feature = "training"));
+    let result = model.load_from(&mut store)?;
+    if result
+        .missing
+        .iter()
+        .any(|(path, container)| keep_inference_tensor(path, container))
+    {
+        return Err(format!("inference artifact is missing model tensors:\n{result}").into());
+    }
+    Ok(model)
+}
+
 /// Construct the requested model inside a large-stack worker and load its native Burnpack
 /// artifact from a file path.
 ///
@@ -1272,26 +1293,13 @@ fn run_model_loader(
     factory: StoreFactory,
     device: Device,
 ) -> Result<RuntimeModel> {
-    use burn_store::ModuleSnapshot as _;
-
     macro_rules! load_variant {
         ($config:ty, $variant:path) => {
             move |device: &Device| -> Result<RuntimeModel> {
-                let mut model = <$config>::default().init_with_classes(num_classes, device);
-                let mut store = factory()
-                    .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
-                    .allow_partial(cfg!(feature = "training"));
-                let result = model.load_from(&mut store)?;
-                if result
-                    .missing
-                    .iter()
-                    .any(|(path, container)| keep_inference_tensor(path, container))
-                {
-                    return Err(format!(
-                        "inference artifact is missing non-training tensors:\n{result}"
-                    )
-                    .into());
-                }
+                let model = load_burnpack(
+                    <$config>::default().init_with_classes(num_classes, device),
+                    factory(),
+                )?;
                 Ok($variant(Box::new(model)))
             }
         };
@@ -1304,9 +1312,7 @@ fn run_model_loader(
         | ModelId::YoloxL
         | ModelId::YoloxX => Box::new(move |device: &Device| {
             let constructor = yolox_constructor(model_id);
-            let mut model = constructor(num_classes, device);
-            let mut store = factory().with_from_adapter(burn_store::HalfPrecisionAdapter::new());
-            model.load_from(&mut store)?;
+            let model = load_burnpack(constructor(num_classes, device), factory())?;
             Ok(RuntimeModel::Yolox(Box::new(model)))
         }),
         ModelId::Yolov3TinyU => Box::new(load_variant!(Yolov3TinyConfig, RuntimeModel::Yolov3Tiny)),

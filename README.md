@@ -111,9 +111,10 @@ montgomery train --model yolo26n.bpk --data dataset.yaml --batch -1 --epochs 100
 montgomery train --resume runs/detect/train-<timestamp>-<pid>/checkpoints/last
 ```
 
-Exactly one initialization mode is required: `--architecture` means scratch, `--model` requires a
-pretrained `.bpk`, and `--resume` requires a full native training checkpoint. A Burnpack initializes
-a new run; it is not a resumable optimizer checkpoint.
+Choose one way to start training. Use `--architecture` to train from scratch or `--model` to start
+a fresh run from a Burnpack, including one exported by an earlier run. Montgomery initializes any
+omitted training-only heads and resizes class-dependent layers when the dataset's class count changes.
+Use `--resume` with a full native checkpoint to restore the model, optimizer, EMA, and training progress.
 
 Every run contains:
 
