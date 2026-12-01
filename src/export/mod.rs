@@ -20,10 +20,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use crate::{
-    CITYSCAPES_CLASSES, COCO_CLASSES, ModelId, PredictOptions, Predictor, Result,
-    data::IMAGENET_CLASSES,
-};
+use crate::{ModelId, PredictOptions, Predictor, Result};
 
 pub use manifest::PublishedArtifact as OnnxArtifact;
 pub use spec::{ExternalDataPolicy, OnnxPrecision, OnnxProfile};
@@ -191,10 +188,10 @@ fn export_staged(
     let snapshot_for_worker = snapshot_path.clone();
     let input_shape = options.input_shape;
     let write_burn_references = options.verify && options.profile == OnnxProfile::Portable;
-    let (tensor_audit, burn_reference_files) = std::thread::Builder::new()
+    let (tensor_audit, burn_reference_files, class_names) = std::thread::Builder::new()
         .name("montgomery-onnx-snapshot".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
+        .spawn(move || -> Result<_> {
             let predictor =
                 Predictor::from_checkpoint(model_id, checkpoint, PredictOptions::default())
                     .map_err(|error| format!("checkpoint loading failed: {error}"))?;
@@ -208,7 +205,7 @@ fn export_staged(
             } else {
                 Vec::new()
             };
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audit, references))
+            Ok((audit, references, predictor.class_names))
         })?
         .join()
         .map_err(|_| "snapshot materialization worker panicked")??;
@@ -239,18 +236,6 @@ fn export_staged(
     let staged_sidecar = intermediate.join(sidecar_name);
     let staged_data = external_data_path(&staged_onnx);
     let (git_commit, git_dirty) = git_identity();
-    let class_names = match spec.task {
-        ExportTask::Classify => IMAGENET_CLASSES
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
-        ExportTask::Semantic => CITYSCAPES_CLASSES
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
-        ExportTask::Depth => vec!["depth".to_owned()],
-        _ => COCO_CLASSES.iter().map(|name| (*name).to_owned()).collect(),
-    };
     let preprocessing = match spec.family {
         ExportFamily::Yolox => {
             "top-left fit resize; pad bottom/right with 114; RGB float pixels in [0,255]"
@@ -280,7 +265,7 @@ fn export_staged(
         family: spec.family,
         task: spec.task,
         scale: spec.scale.into(),
-        num_classes: spec.num_classes,
+        num_classes: class_names.len(),
         class_names,
         stride: spec.stride,
         box_format: spec.box_format,

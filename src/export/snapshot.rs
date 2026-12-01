@@ -4,7 +4,7 @@ use burn::{
     module::{Module, Param},
     tensor::{Tensor, TensorData},
 };
-use burn_store::{BurnToPyTorchAdapter, ModuleSnapshot, ModuleStore, SafetensorsStore};
+use burn_store::{BurnToPyTorchAdapter, ModuleSnapshot, ModuleStore, PathFilter, SafetensorsStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -67,6 +67,7 @@ pub(crate) fn write_snapshot(
     let mut store = SafetensorsStore::from_file(path)
         .with_to_adapter(BurnToPyTorchAdapter)
         .skip_enum_variants(true)
+        .filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
         .metadata("montgomery.schema", "onnx-parameter-snapshot-v1")
         .metadata("montgomery.model_id", spec.model_id.as_str())
         .metadata("montgomery.key_map_version", spec.key_map_version);
@@ -190,6 +191,54 @@ pub(crate) fn write_snapshot(
         content_sha256: format!("{:x}", content_digest.finalize()),
         tensors: entries,
     })
+}
+
+#[cfg(all(test, feature = "training"))]
+#[test]
+fn yolo26_seg_snapshot_contains_only_mapped_inference_tensors() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let device = burn::tensor::Device::flex();
+            let model = crate::models::yolo26::Yolo26SegNConfig.init_with_classes(3, &device);
+            let predictor = Predictor {
+                model_id: crate::ModelId::Yolo26NSeg,
+                model: RuntimeModel::Yolo26SegN(Box::new(model)),
+                device,
+                options: crate::PredictOptions::default(),
+                class_names: vec!["a".into(), "b".into(), "c".into()],
+                input_size: 64,
+            };
+            let path = std::env::temp_dir().join(format!(
+                "montgomery-yolo26-seg-snapshot-{}.safetensors",
+                std::process::id()
+            ));
+            let audit =
+                write_snapshot(&predictor, &path, ExportSpec::for_model(predictor.model_id))
+                    .unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                audit
+                    .tensors
+                    .iter()
+                    .all(|tensor| tensor.name.starts_with("model."))
+            );
+            assert!(
+                audit
+                    .tensors
+                    .iter()
+                    .any(|tensor| tensor.name == "model.23.one2one_cv4.0.2.weight")
+            );
+            assert!(
+                audit
+                    .tensors
+                    .iter()
+                    .any(|tensor| tensor.name.starts_with("model.23.proto."))
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// Run the loaded Burn model on the same deterministic inputs later used by PyTorch and ORT.

@@ -12,7 +12,7 @@ use burn::{
     tensor::Device,
     tensor::Tensor,
 };
-use burn_store::{ModuleSnapshot, PathFilter};
+use burn_store::{ApplyError, ModuleSnapshot, PathFilter};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -757,84 +757,241 @@ enum ReplacedProjection {
 }
 
 impl ReplacedProjection {
-    fn official_classes(self) -> usize {
+    fn is_class_output(self, path: &str) -> bool {
         match self {
-            Self::Classifier => crate::models::yolo26::classification::NUM_CLASSES,
-            _ => 80,
+            Self::Classifier => path.starts_with("head.linear."),
+            Self::Yolox => path.starts_with("head.cls_preds."),
+            Self::Yolov3 => {
+                path.starts_with("head.p4.cls_2.") || path.starts_with("head.p5.cls_2.")
+            }
+            Self::Detector | Self::Yolo26Segment => {
+                matches!(detector_layer(path), Some(("cls_out", _)))
+                    || (matches!(self, Self::Yolo26Segment)
+                        && path.starts_with("head.proto.sem_out."))
+            }
         }
     }
 
-    fn filter(self) -> fn(&str, &str) -> bool {
-        match self {
-            Self::Classifier => keep_without_classifier,
-            Self::Detector => keep_without_detector_classes,
-            Self::Yolox => keep_without_yolox_classes,
-            Self::Yolov3 => keep_without_yolov3_classes,
-            Self::Yolo26Segment => keep_without_yolo26_segment_classes,
+    fn is_tower_resize(self, error: &ApplyError) -> bool {
+        let ApplyError::ShapeMismatch {
+            path,
+            expected,
+            found,
+        } = error
+        else {
+            return false;
+        };
+        let Some((layer, param)) = detector_layer(path) else {
+            return false;
+        };
+        if !matches!(self, Self::Detector | Self::Yolo26Segment)
+            || !matches!(
+                layer,
+                "cls_0" | "cls_1" | "cls_pw_0" | "cls_dw_1" | "cls_pw_1"
+            )
+        {
+            return false;
+        }
+        match (param, expected.as_slice(), found.as_slice()) {
+            (param, [_], [_]) => param.starts_with("bn."),
+            ("conv.weight", [out, input, kh, kw], [old_out, old_input, old_kh, old_kw]) => {
+                let input_matches = if matches!(layer, "cls_1" | "cls_pw_1") {
+                    input == out && old_input == old_out
+                } else {
+                    input == old_input
+                };
+                out != old_out && input_matches && kh == old_kh && kw == old_kw
+            }
+            _ => false,
         }
     }
+}
 
-    fn is_replaced(self, path: &str) -> bool {
-        !(self.filter())(path, "")
+fn detector_layer(path: &str) -> Option<(&str, &str)> {
+    let head = path.strip_prefix("head.")?;
+    let (branch, tensor) = head
+        .strip_prefix("detect.")
+        .unwrap_or(head)
+        .split_once('.')?;
+    if !matches!(branch, "p3" | "p4" | "p5" | "o2m_p3" | "o2m_p4" | "o2m_p5") {
+        return None;
     }
+    tensor.split_once('.')
 }
 
-fn keep_without_classifier(path: &str, _container: &str) -> bool {
-    !path.starts_with("head.linear.")
-}
-
-fn keep_without_detector_classes(path: &str, _container: &str) -> bool {
-    !path.contains(".cls_out.")
-}
-
-fn keep_without_yolox_classes(path: &str, _container: &str) -> bool {
-    !path.starts_with("head.cls_preds.")
-}
-
-fn keep_without_yolov3_classes(path: &str, _container: &str) -> bool {
-    !(path.starts_with("head.p4.cls_2.") || path.starts_with("head.p5.cls_2."))
-}
-
-fn keep_without_yolo26_segment_classes(path: &str, container: &str) -> bool {
-    keep_without_detector_classes(path, container) && !path.starts_with("head.proto.sem_out.")
-}
-
-fn transfer_pretrained<M>(
-    mut target: M,
-    official: &M,
+fn initialize_training_model<M: Module>(
+    build: impl Fn(usize) -> M,
+    class_names: &[String],
+    pretrained: Option<(burn_store::BurnpackStore, Vec<String>)>,
     projection: ReplacedProjection,
-) -> Result<M, Box<dyn Error + Send + Sync>>
-where
-    M: Module,
-{
-    let snapshots = official.collect(None, None, false);
-    let result = target.apply(
-        snapshots,
-        Some(PathFilter::new().with_predicate(projection.filter())),
+) -> crate::Result<M> {
+    let Some((store, source_names)) = pretrained else {
+        return Ok(build(class_names.len()));
+    };
+    let mut source = build(source_names.len());
+    let loaded = crate::load_burnpack_into(&mut source, store)?;
+    if source_names.as_slice() == class_names {
+        return Ok(source);
+    }
+    // Omitted auxiliary heads must keep the new model's initialization.
+    let stored = source.collect(
+        Some(PathFilter::new().with_full_paths(loaded.applied)),
         None,
         false,
     );
+    transfer_pretrained(
+        build(class_names.len()),
+        stored,
+        projection,
+        &source_names,
+        class_names,
+    )
+}
+
+/// Match capitalization and surrounding whitespace when a name is unambiguous in both tables.
+/// If either table has distinct classes like "A" and "a", only exact spelling identifies them.
+fn matching_classes(source: &[String], target: &[String]) -> Vec<(usize, usize)> {
+    fn by_name(names: &[String]) -> HashMap<String, Vec<usize>> {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for (index, name) in names.iter().enumerate() {
+            groups
+                .entry(name.trim().to_lowercase())
+                .or_default()
+                .push(index);
+        }
+        groups
+    }
+
+    let source_groups = by_name(source);
+    let mut matches = Vec::new();
+    for (name, targets) in by_name(target) {
+        let Some(sources) = source_groups.get(&name) else {
+            continue;
+        };
+        if let ([src], [dst]) = (sources.as_slice(), targets.as_slice()) {
+            matches.push((*src, *dst));
+        } else {
+            for dst in targets {
+                if let Some(&src) = sources.iter().find(|&&src| source[src] == target[dst]) {
+                    matches.push((src, dst));
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn remap_class_output(
+    source: &burn_pack::Tensor,
+    fresh: burn_pack::Tensor,
+    source_count: usize,
+    target_count: usize,
+    matches: &[(usize, usize)],
+) -> crate::Result<burn_pack::Tensor> {
+    use burn_store::bridge;
+
+    // Native Linear stores [features, classes]. Conv2d stores [classes, features, 1, 1].
+    let (src, dst) = (source.shape.as_slice(), fresh.shape.as_slice());
+    let axis = usize::from(source.name == "head.linear.weight");
+    if src.get(axis) != Some(&source_count)
+        || dst.get(axis) != Some(&target_count)
+        || source.dtype != fresh.dtype
+    {
+        return Err(format!(
+            "invalid class projection {}: {src:?} -> {dst:?}",
+            source.name
+        )
+        .into());
+    }
+    if src[..axis] != dst[..axis] || src[axis + 1..] != dst[axis + 1..] {
+        // A detector tower can change width with its class count. Its output bias still transfers.
+        if source_count != target_count
+            && source.name.ends_with(".cls_out.weight")
+            && matches!((src, dst), ([_, _, 1, 1], [_, _, 1, 1]))
+        {
+            return Ok(fresh);
+        }
+        return Err(format!(
+            "incompatible class projection {}: {src:?} -> {dst:?}",
+            source.name
+        )
+        .into());
+    }
+    if matches.is_empty() {
+        return Ok(fresh);
+    }
+    let block = dst[axis + 1..].iter().product::<usize>();
+    let src_data = bridge::to_data(source)?;
+    let mut dst_data = bridge::to_data(&fresh)?;
+    let src_rows = src_data
+        .as_slice::<f32>()?
+        .chunks_exact(source_count * block);
+    let dst_rows = dst_data
+        .as_mut_slice::<f32>()?
+        .chunks_exact_mut(target_count * block);
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        for &(src, dst) in matches {
+            dst_row[dst * block..(dst + 1) * block]
+                .copy_from_slice(&src_row[src * block..(src + 1) * block]);
+        }
+    }
+    Ok(bridge::from_data(dst_data, fresh.name, fresh.param_id))
+}
+
+fn transfer_pretrained<M: Module>(
+    mut target: M,
+    mut tensors: Vec<burn_pack::Tensor>,
+    projection: ReplacedProjection,
+    source_names: &[String],
+    target_names: &[String],
+) -> crate::Result<M> {
+    let matches = matching_classes(source_names, target_names);
+    let outputs = PathFilter::new().with_full_paths(
+        tensors
+            .iter()
+            .filter(|t| projection.is_class_output(&t.name))
+            .map(|t| t.name.clone()),
+    );
+    let mut fresh: HashMap<_, _> = target
+        .collect(Some(outputs), None, false)
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    if fresh.is_empty() {
+        return Err("pretrained model has no matching class projection tensors".into());
+    }
+    for tensor in &mut tensors {
+        if let Some(initial) = fresh.remove(&tensor.name) {
+            *tensor = remap_class_output(
+                tensor,
+                initial,
+                source_names.len(),
+                target_names.len(),
+                &matches,
+            )?;
+        }
+    }
+    let mut result = target.apply(tensors, None, None, false);
+
+    // Burn leaves shape-mismatched tensors at their target initialization.
+    if source_names.len() != target_names.len() {
+        result
+            .errors
+            .retain(|error| !projection.is_tower_resize(error));
+    }
+    result
+        .missing
+        .retain(|(path, container)| crate::keep_inference_tensor(path, container));
     if !result.errors.is_empty() || !result.missing.is_empty() || !result.unused.is_empty() {
         return Err(format!(
             "pretrained transfer differed outside the documented class projections:\n{result}"
         )
         .into());
     }
-    if result.skipped.is_empty()
-        || result
-            .skipped
-            .iter()
-            .any(|path| !projection.is_replaced(path))
-    {
-        return Err(format!(
-            "pretrained transfer did not isolate the documented class projections:\n{result}"
-        )
-        .into());
-    }
     eprintln!(
-        "Initialized {} tensors from pretrained weights; freshly initialized {} class-projection tensors",
-        result.applied.len(),
-        result.skipped.len()
+        "Matched {} of {} target classes by name.",
+        matches.len(),
+        target_names.len(),
     );
     Ok(target)
 }
@@ -927,32 +1084,33 @@ fn train_inner(
         TrainingInitialization::Resume(path) => Some(path),
         TrainingInitialization::Scratch(_) | TrainingInitialization::Pretrained(_) => None,
     };
-    let pretrained = match &request.initialization {
-        TrainingInitialization::Pretrained(path) => Some(path),
-        TrainingInitialization::Scratch(_) | TrainingInitialization::Resume(_) => None,
-    };
     let resume_manifest = resume.map(crate::training::checkpoint::load).transpose()?;
-    let model_id = match &request.initialization {
-        TrainingInitialization::Scratch(model) => *model,
-        TrainingInitialization::Pretrained(path) => ModelId::from_burnpack(path)?,
-        TrainingInitialization::Resume(_) => {
+    let (model_id, pretrained) = match &request.initialization {
+        TrainingInitialization::Scratch(model) => (*model, None),
+        TrainingInitialization::Pretrained(path) => {
+            crate::require_burnpack_path(path)?;
+            let metadata = crate::artifact_metadata(path)?;
+            let model_id = metadata
+                .model_id
+                .ok_or("Burnpack artifact is missing montgomery.model metadata")?;
+            let names = metadata
+                .class_names
+                .unwrap_or_else(|| crate::catalog_class_names(model_id));
+            (
+                model_id,
+                Some((burn_store::BurnpackStore::from_file(path), names)),
+            )
+        }
+        TrainingInitialization::Resume(_) => (
             resume_manifest
                 .as_ref()
                 .expect("resume initialization loaded a manifest")
                 .config
                 .model
-                .architecture
-        }
+                .architecture,
+            None,
+        ),
     };
-    let pretrained_classes = pretrained
-        .map(|path| -> Result<usize, Box<dyn Error + Send + Sync>> {
-            let metadata = crate::artifact_metadata(path)?;
-            Ok(metadata.class_names.map_or_else(
-                || crate::catalog_class_names(model_id).len(),
-                |names| names.len(),
-            ))
-        })
-        .transpose()?;
     let dataset_path = resume_manifest
         .as_ref()
         .map(|manifest| manifest.config.data.clone())
@@ -1060,41 +1218,17 @@ fn train_inner(
         trainer
     };
     let config = trainer.config.clone();
-    let classes = config.model.num_classes;
+    let class_names = &config.model.class_names;
     let model_id = config.model.architecture;
-
-    macro_rules! pretrained {
-        ($target:expr, $official:expr, $projection:expr) => {{
-            let mut target = $target;
-            if let Some(model) = pretrained {
-                let source_classes = pretrained_classes
-                    .expect("pretrained initialization resolved its class count");
-                if classes == source_classes {
-                    target.load_burnpack_weights(model)?;
-                } else {
-                    if source_classes != $projection.official_classes() {
-                        return Err(format!(
-                            "cannot replace the class projection of a pretrained artifact with {source_classes} classes; this architecture's published pretraining has {} classes",
-                            $projection.official_classes()
-                        )
-                        .into());
-                    }
-                    let mut official = $official;
-                    official.load_burnpack_weights(model)?;
-                    target = transfer_pretrained(target, &official, $projection)?;
-                }
-            }
-            target
-        }};
-    }
 
     macro_rules! run {
         ($config:expr) => {{
-            let model = pretrained!(
-                $config.init_with_classes(classes, &device),
-                $config.init(&device),
-                ReplacedProjection::Classifier
-            );
+            let model = initialize_training_model(
+                |nc| $config.init_with_classes(nc, &device),
+                class_names,
+                pretrained,
+                ReplacedProjection::Classifier,
+            )?;
             run_task(
                 model,
                 trainer,
@@ -1140,8 +1274,8 @@ fn train_inner(
         }};
     }
     macro_rules! run_detect {
-        ($model:expr, $official:expr, $projection:expr) => {{
-            let model = pretrained!($model, $official, $projection);
+        ($build:expr, $projection:expr) => {{
+            let model = initialize_training_model($build, class_names, pretrained, $projection)?;
             let loader = VisionSampleLoader::new(
                 &dataset,
                 &dataset.train_images,
@@ -1219,8 +1353,13 @@ fn train_inner(
         }};
     }
     macro_rules! run_segment {
-        ($model:expr, $official:expr, $projection:expr) => {{
-            let model = pretrained!($model, $official, $projection);
+        ($config:expr, $projection:expr) => {{
+            let model = initialize_training_model(
+                |nc| $config.init_with_classes(nc, &device),
+                class_names,
+                pretrained,
+                $projection,
+            )?;
             let probe_images = if probe_only {
                 let loader = VisionSampleLoader::new(
                     &dataset,
@@ -1302,254 +1441,166 @@ fn train_inner(
         ModelId::Yolov8MCls => run!(Yolov8ClsMConfig),
         ModelId::Yolov8LCls => run!(Yolov8ClsLConfig),
         ModelId::Yolov8XCls => run!(Yolov8ClsXConfig),
-        ModelId::YoloxNano => run_detect!(
-            Yolox::yolox_nano(classes, &device),
-            Yolox::yolox_nano(80, &device),
-            ReplacedProjection::Yolox
-        ),
-        ModelId::YoloxTiny => run_detect!(
-            Yolox::yolox_tiny(classes, &device),
-            Yolox::yolox_tiny(80, &device),
-            ReplacedProjection::Yolox
-        ),
-        ModelId::YoloxS => run_detect!(
-            Yolox::yolox_s(classes, &device),
-            Yolox::yolox_s(80, &device),
-            ReplacedProjection::Yolox
-        ),
-        ModelId::YoloxM => run_detect!(
-            Yolox::yolox_m(classes, &device),
-            Yolox::yolox_m(80, &device),
-            ReplacedProjection::Yolox
-        ),
-        ModelId::YoloxL => run_detect!(
-            Yolox::yolox_l(classes, &device),
-            Yolox::yolox_l(80, &device),
-            ReplacedProjection::Yolox
-        ),
-        ModelId::YoloxX => run_detect!(
-            Yolox::yolox_x(classes, &device),
-            Yolox::yolox_x(80, &device),
-            ReplacedProjection::Yolox
-        ),
+        ModelId::YoloxNano
+        | ModelId::YoloxTiny
+        | ModelId::YoloxS
+        | ModelId::YoloxM
+        | ModelId::YoloxL
+        | ModelId::YoloxX => {
+            let build = crate::yolox_constructor(model_id);
+            run_detect!(|nc| build(nc, &device), ReplacedProjection::Yolox)
+        }
         ModelId::Yolov3TinyU => run_detect!(
-            Yolov3TinyConfig.init_with_classes(classes, &device),
-            Yolov3TinyConfig.init(&device),
+            |nc| Yolov3TinyConfig.init_with_classes(nc, &device),
             ReplacedProjection::Yolov3
         ),
         ModelId::Yolov10N => run_detect!(
-            Yolov10NConfig.init_with_classes(classes, &device),
-            Yolov10NConfig.init(&device),
+            |nc| Yolov10NConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov10S => run_detect!(
-            Yolov10SConfig.init_with_classes(classes, &device),
-            Yolov10SConfig.init(&device),
+            |nc| Yolov10SConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov10M => run_detect!(
-            Yolov10MConfig.init_with_classes(classes, &device),
-            Yolov10MConfig.init(&device),
+            |nc| Yolov10MConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov10B => run_detect!(
-            Yolov10BConfig.init_with_classes(classes, &device),
-            Yolov10BConfig.init(&device),
+            |nc| Yolov10BConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov10L => run_detect!(
-            Yolov10LConfig.init_with_classes(classes, &device),
-            Yolov10LConfig.init(&device),
+            |nc| Yolov10LConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov10X => run_detect!(
-            Yolov10XConfig.init_with_classes(classes, &device),
-            Yolov10XConfig.init(&device),
+            |nc| Yolov10XConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
-        ModelId::Yolo11N => {
-            run_detect!(
-                crate::models::yolo11::Yolo11NConfig.init_with_classes(classes, &device),
-                crate::models::yolo11::Yolo11NConfig.init(&device),
-                ReplacedProjection::Detector
-            )
-        }
-        ModelId::Yolo11S => {
-            run_detect!(
-                crate::models::yolo11::Yolo11SConfig.init_with_classes(classes, &device),
-                crate::models::yolo11::Yolo11SConfig.init(&device),
-                ReplacedProjection::Detector
-            )
-        }
-        ModelId::Yolo11M => {
-            run_detect!(
-                crate::models::yolo11::Yolo11MConfig.init_with_classes(classes, &device),
-                crate::models::yolo11::Yolo11MConfig.init(&device),
-                ReplacedProjection::Detector
-            )
-        }
-        ModelId::Yolo11L => {
-            run_detect!(
-                crate::models::yolo11::Yolo11LConfig.init_with_classes(classes, &device),
-                crate::models::yolo11::Yolo11LConfig.init(&device),
-                ReplacedProjection::Detector
-            )
-        }
-        ModelId::Yolo11X => {
-            run_detect!(
-                crate::models::yolo11::Yolo11XConfig.init_with_classes(classes, &device),
-                crate::models::yolo11::Yolo11XConfig.init(&device),
-                ReplacedProjection::Detector
-            )
-        }
+        ModelId::Yolo11N => run_detect!(
+            |nc| crate::models::yolo11::Yolo11NConfig.init_with_classes(nc, &device),
+            ReplacedProjection::Detector
+        ),
+        ModelId::Yolo11S => run_detect!(
+            |nc| crate::models::yolo11::Yolo11SConfig.init_with_classes(nc, &device),
+            ReplacedProjection::Detector
+        ),
+        ModelId::Yolo11M => run_detect!(
+            |nc| crate::models::yolo11::Yolo11MConfig.init_with_classes(nc, &device),
+            ReplacedProjection::Detector
+        ),
+        ModelId::Yolo11L => run_detect!(
+            |nc| crate::models::yolo11::Yolo11LConfig.init_with_classes(nc, &device),
+            ReplacedProjection::Detector
+        ),
+        ModelId::Yolo11X => run_detect!(
+            |nc| crate::models::yolo11::Yolo11XConfig.init_with_classes(nc, &device),
+            ReplacedProjection::Detector
+        ),
         ModelId::Yolo26N => run_detect!(
-            Yolo26NConfig.init_with_classes(classes, &device),
-            Yolo26NConfig.init(&device),
+            |nc| Yolo26NConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo26S => run_detect!(
-            Yolo26SConfig.init_with_classes(classes, &device),
-            Yolo26SConfig.init(&device),
+            |nc| Yolo26SConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo26M => run_detect!(
-            Yolo26MConfig.init_with_classes(classes, &device),
-            Yolo26MConfig.init(&device),
+            |nc| Yolo26MConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo26L => run_detect!(
-            Yolo26LConfig.init_with_classes(classes, &device),
-            Yolo26LConfig.init(&device),
+            |nc| Yolo26LConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo26X => run_detect!(
-            Yolo26XConfig.init_with_classes(classes, &device),
-            Yolo26XConfig.init(&device),
+            |nc| Yolo26XConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov8N => run_detect!(
-            Yolov8NConfig.init_with_classes(classes, &device),
-            Yolov8NConfig.init(&device),
+            |nc| Yolov8NConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov8S => run_detect!(
-            Yolov8SConfig.init_with_classes(classes, &device),
-            Yolov8SConfig.init(&device),
+            |nc| Yolov8SConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov8M => run_detect!(
-            Yolov8MConfig.init_with_classes(classes, &device),
-            Yolov8MConfig.init(&device),
+            |nc| Yolov8MConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov8L => run_detect!(
-            Yolov8LConfig.init_with_classes(classes, &device),
-            Yolov8LConfig.init(&device),
+            |nc| Yolov8LConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolov8X => run_detect!(
-            Yolov8XConfig.init_with_classes(classes, &device),
-            Yolov8XConfig.init(&device),
+            |nc| Yolov8XConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo12N => run_detect!(
-            Yolo12NConfig.init_with_classes(classes, &device),
-            Yolo12NConfig.init(&device),
+            |nc| Yolo12NConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo12S => run_detect!(
-            Yolo12SConfig.init_with_classes(classes, &device),
-            Yolo12SConfig.init(&device),
+            |nc| Yolo12SConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo12M => run_detect!(
-            Yolo12MConfig.init_with_classes(classes, &device),
-            Yolo12MConfig.init(&device),
+            |nc| Yolo12MConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo12L => run_detect!(
-            Yolo12LConfig.init_with_classes(classes, &device),
-            Yolo12LConfig.init(&device),
+            |nc| Yolo12LConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo12X => run_detect!(
-            Yolo12XConfig.init_with_classes(classes, &device),
-            Yolo12XConfig.init(&device),
+            |nc| Yolo12XConfig.init_with_classes(nc, &device),
             ReplacedProjection::Detector
         ),
         ModelId::Yolo11NSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegNConfig.init_with_classes(classes, &device),
-            crate::models::yolo11::Yolo11SegNConfig.init(&device),
+            crate::models::yolo11::Yolo11SegNConfig,
             ReplacedProjection::Detector
         ),
         ModelId::Yolo11SSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegSConfig.init_with_classes(classes, &device),
-            crate::models::yolo11::Yolo11SegSConfig.init(&device),
+            crate::models::yolo11::Yolo11SegSConfig,
             ReplacedProjection::Detector
         ),
         ModelId::Yolo11MSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegMConfig.init_with_classes(classes, &device),
-            crate::models::yolo11::Yolo11SegMConfig.init(&device),
+            crate::models::yolo11::Yolo11SegMConfig,
             ReplacedProjection::Detector
         ),
         ModelId::Yolo11LSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegLConfig.init_with_classes(classes, &device),
-            crate::models::yolo11::Yolo11SegLConfig.init(&device),
+            crate::models::yolo11::Yolo11SegLConfig,
             ReplacedProjection::Detector
         ),
         ModelId::Yolo11XSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegXConfig.init_with_classes(classes, &device),
-            crate::models::yolo11::Yolo11SegXConfig.init(&device),
+            crate::models::yolo11::Yolo11SegXConfig,
             ReplacedProjection::Detector
         ),
-        ModelId::Yolov8NSeg => run_segment!(
-            Yolov8SegNConfig.init_with_classes(classes, &device),
-            Yolov8SegNConfig.init(&device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8SSeg => run_segment!(
-            Yolov8SegSConfig.init_with_classes(classes, &device),
-            Yolov8SegSConfig.init(&device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8MSeg => run_segment!(
-            Yolov8SegMConfig.init_with_classes(classes, &device),
-            Yolov8SegMConfig.init(&device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8LSeg => run_segment!(
-            Yolov8SegLConfig.init_with_classes(classes, &device),
-            Yolov8SegLConfig.init(&device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8XSeg => run_segment!(
-            Yolov8SegXConfig.init_with_classes(classes, &device),
-            Yolov8SegXConfig.init(&device),
-            ReplacedProjection::Detector
-        ),
+        ModelId::Yolov8NSeg => run_segment!(Yolov8SegNConfig, ReplacedProjection::Detector),
+        ModelId::Yolov8SSeg => run_segment!(Yolov8SegSConfig, ReplacedProjection::Detector),
+        ModelId::Yolov8MSeg => run_segment!(Yolov8SegMConfig, ReplacedProjection::Detector),
+        ModelId::Yolov8LSeg => run_segment!(Yolov8SegLConfig, ReplacedProjection::Detector),
+        ModelId::Yolov8XSeg => run_segment!(Yolov8SegXConfig, ReplacedProjection::Detector),
         ModelId::Yolo26NSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegNConfig.init_with_classes(classes, &device),
-            crate::models::yolo26::Yolo26SegNConfig.init(&device),
+            crate::models::yolo26::Yolo26SegNConfig,
             ReplacedProjection::Yolo26Segment
         ),
         ModelId::Yolo26SSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegSConfig.init_with_classes(classes, &device),
-            crate::models::yolo26::Yolo26SegSConfig.init(&device),
+            crate::models::yolo26::Yolo26SegSConfig,
             ReplacedProjection::Yolo26Segment
         ),
         ModelId::Yolo26MSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegMConfig.init_with_classes(classes, &device),
-            crate::models::yolo26::Yolo26SegMConfig.init(&device),
+            crate::models::yolo26::Yolo26SegMConfig,
             ReplacedProjection::Yolo26Segment
         ),
         ModelId::Yolo26LSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegLConfig.init_with_classes(classes, &device),
-            crate::models::yolo26::Yolo26SegLConfig.init(&device),
+            crate::models::yolo26::Yolo26SegLConfig,
             ReplacedProjection::Yolo26Segment
         ),
         ModelId::Yolo26XSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegXConfig.init_with_classes(classes, &device),
-            crate::models::yolo26::Yolo26SegXConfig.init(&device),
+            crate::models::yolo26::Yolo26SegXConfig,
             ReplacedProjection::Yolo26Segment
         ),
         // Unreachable: train_inner rejects semantic models before dispatch. The arms exist
@@ -2327,7 +2378,7 @@ enum ValidationWeights {
 }
 
 fn load_validation_model<M>(
-    mut model: M,
+    model: M,
     weights: ValidationWeights,
     device: &burn::tensor::Device,
 ) -> Result<M, Box<dyn Error + Send + Sync>>
@@ -2336,25 +2387,12 @@ where
 {
     match weights {
         ValidationWeights::Checkpoint(bytes) => {
-            model = model.load_record(decode_record(bytes, device)?);
+            Ok(model.load_record(decode_record(bytes, device)?))
         }
         ValidationWeights::Burnpack(path) => {
-            let mut store = burn_store::BurnpackStore::from_file(path)
-                .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
-                .allow_partial(true);
-            let result = model.load_from(&mut store)?;
-            if result
-                .missing
-                .iter()
-                .any(|(path, _)| !path.contains(".o2m_") && !path.starts_with("head.proto.sem_"))
-            {
-                return Err(
-                    format!("inference artifact is missing model tensors:\n{result}").into(),
-                );
-            }
+            crate::load_burnpack(model, burn_store::BurnpackStore::from_file(path))
         }
     }
-    Ok(model)
 }
 
 fn validate_inner(checkpoint: PathBuf) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
@@ -3291,11 +3329,6 @@ fn export_inner(
 }
 
 #[cfg(feature = "pretrained")]
-fn keep_inference_tensor(path: &str, _container: &str) -> bool {
-    !path.contains(".o2m_") && !path.starts_with("head.proto.sem_")
-}
-
-#[cfg(feature = "pretrained")]
 fn save_training_artifact<M>(
     model: &M,
     spec: &ModelSpec,
@@ -3324,7 +3357,7 @@ where
             serde_json::to_string(&spec.input_size)?,
         )
         .metadata("montgomery.precision", "f16")
-        .with_filter(PathFilter::new().with_predicate(keep_inference_tensor))
+        .with_filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
         .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
     model.save_into(&mut store)?;
     Ok(())
@@ -3333,6 +3366,67 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Module, Debug)]
+    struct BurnpackProbeHead {
+        o2m_p3: burn::module::Param<Tensor<1>>,
+        bn: burn::nn::BatchNorm,
+    }
+
+    #[derive(Module, Debug)]
+    struct BurnpackProbe {
+        head: BurnpackProbeHead,
+    }
+
+    #[test]
+    fn burnpack_loads_stored_auxiliary_weights_and_requires_inference_state() {
+        use burn::module::{Param, RunningState};
+        use burn_store::{BurnpackStore, HalfPrecisionAdapter};
+
+        let device = Device::flex();
+        let model = |value: f32| {
+            let mut bn = burn::nn::BatchNormConfig::new(1).init(&device);
+            bn.running_mean = RunningState::new(Tensor::from_floats([value], &device));
+            BurnpackProbe {
+                head: BurnpackProbeHead {
+                    o2m_p3: Param::from_tensor(Tensor::from_floats([value], &device)),
+                    bn,
+                },
+            }
+        };
+        let load = |filter| {
+            let mut store = BurnpackStore::from_bytes(None)
+                .with_filter(filter)
+                .with_to_adapter(HalfPrecisionAdapter::new());
+            model(7.0).save_into(&mut store).unwrap();
+            crate::load_burnpack(
+                model(0.0),
+                BurnpackStore::from_bytes(Some(store.get_bytes().unwrap())),
+            )
+        };
+        let restored = load(PathFilter::all()).unwrap();
+        assert_eq!(restored.head.o2m_p3.val().into_scalar::<f32>(), 7.0);
+        assert_eq!(
+            restored.head.bn.running_mean.value().into_scalar::<f32>(),
+            7.0
+        );
+
+        let inference =
+            load(PathFilter::new().with_predicate(crate::keep_inference_tensor)).unwrap();
+        assert_eq!(inference.head.o2m_p3.val().into_scalar::<f32>(), 0.0);
+        assert_eq!(
+            inference.head.bn.running_mean.value().into_scalar::<f32>(),
+            7.0
+        );
+
+        let missing =
+            load(PathFilter::new().with_predicate(|path, _| path != "head.bn.running_mean"))
+                .unwrap_err();
+        assert!(
+            missing.to_string().contains("head.bn.running_mean"),
+            "{missing}"
+        );
+    }
 
     #[test]
     fn raw_sample_cache_and_prefetch_are_bounded() {
@@ -3386,40 +3480,144 @@ mod tests {
     }
 
     #[test]
-    fn changed_class_transfer_preserves_only_fresh_classifier_projection() {
-        let device = burn::tensor::Device::flex();
-        let official = transfer_model(5, &device);
-        let target = transfer_model(2, &device);
-        let classifier_before = target.head.linear.weight.val().into_data();
-        let transferred =
-            transfer_pretrained(target, &official, ReplacedProjection::Classifier).unwrap();
-        assert_eq!(
-            classifier_before.as_slice::<f32>().unwrap(),
-            transferred
-                .head
-                .linear
-                .weight
-                .val()
-                .into_data()
+    fn classifier_transfer_copies_only_matching_class_columns_and_biases() {
+        use burn::module::Param;
+        use burn_store::{BurnpackStore, HalfPrecisionAdapter};
+
+        let device = Device::flex();
+        let source_names = ["cat", "dog"].map(String::from);
+        let mut source = transfer_model(2, &device);
+        source.body.weight = Param::from_tensor(Tensor::from_floats(
+            [[9., 10., 11.], [-1., 0., 1.]],
+            &device,
+        ));
+        source.head.linear.weight =
+            Param::from_tensor(Tensor::from_floats([[1., 2.], [3., 4.], [5., 6.]], &device));
+        source.head.linear.bias = Some(Param::from_tensor(Tensor::from_floats([7., 8.], &device)));
+        let mut store =
+            BurnpackStore::from_bytes(None).with_to_adapter(HalfPrecisionAdapter::new());
+        source.save_into(&mut store).unwrap();
+        let build = |count| {
+            let mut model = transfer_model(count, &device);
+            model.head.linear.weight = Param::from_tensor(Tensor::full([3, count], -1., &device));
+            model.head.linear.bias = Some(Param::from_tensor(Tensor::full([count], -2., &device)));
+            model
+        };
+
+        let cases: &[(&[&str], &[f32], &[f32])] = &[
+            (&["dog", "cat"], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
+            (&["  DoG", "CAT "], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
+            (
+                &["owl", "dog", "bee"],
+                &[-1., 2., -1., -1., 4., -1., -1., 6., -1.],
+                &[-2., 8., -2.],
+            ),
+            (&["owl", "bee"], &[-1.; 6], &[-2.; 2]),
+        ];
+        for &(names, weights, biases) in cases {
+            let names: Vec<_> = names.iter().map(|name| String::from(*name)).collect();
+            let transferred = initialize_training_model(
+                build,
+                &names,
+                Some((
+                    BurnpackStore::from_bytes(Some(store.get_bytes().unwrap())),
+                    source_names.to_vec(),
+                )),
+                ReplacedProjection::Classifier,
+            )
+            .unwrap();
+            let linear = transferred.head.linear;
+            assert_eq!(
+                linear.weight.val().into_data().as_slice::<f32>().unwrap(),
+                weights
+            );
+            assert_eq!(
+                linear
+                    .bias
+                    .unwrap()
+                    .val()
+                    .into_data()
+                    .as_slice::<f32>()
+                    .unwrap(),
+                biases
+            );
+            assert_eq!(
+                transferred.body.weight.val().into_data(),
+                source.body.weight.val().into_data()
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_normalized_classes_match_only_by_exact_spelling() {
+        let source = ["Cat", "cat", "dog"].map(String::from);
+        let target = ["cat", "CAT", "DOG", " Dog "].map(String::from);
+        assert_eq!(matching_classes(&source, &target), [(1, 0)]);
+    }
+
+    #[derive(Module, Debug)]
+    struct TransferDetector {
+        head: crate::models::yolo11::head::Yolo11Head,
+    }
+
+    #[test]
+    fn detector_transfer_copies_matching_filters_and_biases_across_tower_widths() {
+        let device = Device::flex();
+        let model = |p3, classes| TransferDetector {
+            head: crate::models::yolo11::head::Yolo11HeadConfig::new(p3, 8, 16)
+                .with_num_classes(classes)
+                .init(&device),
+        };
+        let values = |module: &TransferDetector, path: &str| {
+            let tensors = module.collect(Some(PathFilter::new().with_full_path(path)), None, false);
+            burn_store::bridge::to_data(&tensors[0])
+                .unwrap()
                 .as_slice::<f32>()
                 .unwrap()
-        );
-        assert_eq!(
-            official
-                .body
-                .weight
-                .val()
-                .into_data()
-                .as_slice::<f32>()
-                .unwrap(),
-            transferred
-                .body
-                .weight
-                .val()
-                .into_data()
-                .as_slice::<f32>()
-                .unwrap()
-        );
+                .to_vec()
+        };
+        let source_names = ["cat", "dog", "bird", "fox", "elk"].map(String::from);
+        let target_names = ["elk", "wolf", "cat"].map(String::from);
+        let input = "head.p3.cls_dw_0.conv.weight";
+        let tower = "head.p3.cls_pw_0.conv.weight";
+        let weight = "head.p3.cls_out.weight";
+        let bias = "head.p3.cls_out.bias";
+        for p3 in [4, 8] {
+            let source = model(p3, source_names.len());
+            let target = model(p3, target_names.len());
+            let source_bias = values(&source, bias);
+            let expected_bias = [source_bias[4], values(&target, bias)[1], source_bias[0]];
+            let mut expected_weight = values(&target, weight);
+            // At width 8 each filter fits. At width 4 the source tower has five channels.
+            if p3 == 8 {
+                let source_weight = values(&source, weight);
+                expected_weight[..8].copy_from_slice(&source_weight[32..40]);
+                expected_weight[16..24].copy_from_slice(&source_weight[..8]);
+            }
+            let expected_tower = values(if p3 == 8 { &source } else { &target }, tower);
+            let transferred = transfer_pretrained(
+                target,
+                source.collect(None, None, false),
+                ReplacedProjection::Detector,
+                &source_names,
+                &target_names,
+            )
+            .unwrap();
+            assert_eq!(values(&transferred, input), values(&source, input));
+            assert_eq!(values(&transferred, tower), expected_tower);
+            assert_eq!(values(&transferred, weight), expected_weight);
+            assert_eq!(values(&transferred, bias), expected_bias);
+        }
+        let error = transfer_pretrained(
+            model(5, 3),
+            model(4, 5).collect(None, None, false),
+            ReplacedProjection::Detector,
+            &source_names,
+            &target_names,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(input), "{error}");
     }
 
     #[test]

@@ -89,7 +89,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --lib every_scale -- --ignored
 
-  # Tests pin their device to the Flex CPU backend. Only the WGPU smoke test needs the Vulkan driver.
+  # Ordinary training tests pin their device to the Flex CPU backend.
   training:
     name: Test training feature
     runs-on: ubuntu-latest
@@ -106,9 +106,35 @@ jobs:
       - name: Test training feature
         run: cargo test --features training
 
+  training-wgpu:
+    name: WGPU training
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
       - name: Install software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
 
       # One small forward, backward, and optimizer step on a real WGPU adapter.
       - name: WGPU training smoke test
-        run: cargo test --features training --lib wgpu_autodiff_capability -- --ignored
+        run: cargo test --release --features training --lib wgpu_autodiff_capability -- --ignored
+
+      - name: Train from an exported YOLO26n Burnpack
+        run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
+        env:
+          # Chrome on the hosted runner includes SwiftShader. Mesa's llvmpipe
+          # segfaults during the full detector workload on Ubuntu 26.04.
+          VK_DRIVER_FILES: /opt/google/chrome/vk_swiftshader_icd.json
+
+      - name: Show kernel diagnostics on failure
+        if: failure()
+        run: sudo journalctl -k -b --no-pager -n 100
