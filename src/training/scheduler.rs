@@ -36,6 +36,30 @@ impl LrScheduler {
         })
     }
 
+    /// Only the remaining epochs use the current dataset size.
+    pub(super) fn resume_for_epochs(
+        &mut self,
+        completed_steps: u64,
+        epochs: std::ops::Range<usize>,
+        steps_per_epoch: usize,
+    ) -> Result<(), &'static str> {
+        if epochs.is_empty() {
+            return Ok(());
+        }
+        let total_steps = epochs
+            .len()
+            .checked_mul(steps_per_epoch)
+            .and_then(|remaining| completed_steps.checked_add(remaining as u64))
+            .ok_or("optimizer step count overflow")?;
+        if total_steps < self.total_steps {
+            // Decay needs two positions to reach both the initial and final rates.
+            self.warmup_steps = self.warmup_steps.min(total_steps.saturating_sub(2));
+        }
+        self.next_step = completed_steps;
+        self.total_steps = total_steps;
+        Ok(())
+    }
+
     /// LR for the next optimizer update. Calling this does not advance scheduler state.
     pub fn current_lr(&self) -> f64 {
         if self.warmup_steps > 0 && self.next_step < self.warmup_steps {
@@ -83,7 +107,76 @@ mod tests {
     }
 
     #[test]
+    fn resumed_schedule_ends_on_the_last_remaining_update() {
+        // Two of four epochs completed at five optimizer updates per epoch.
+        let mut saved = LrScheduler::new(ScheduleKind::Cosine, 1.0, 0.1, 2, 20).unwrap();
+        for _ in 0..10 {
+            saved.step();
+        }
+        for (steps_per_epoch, expected_total) in [(2, 14), (5, 20), (8, 26)] {
+            let mut resumed = saved.clone();
+            resumed
+                .resume_for_epochs(10, 2..4, steps_per_epoch)
+                .unwrap();
+            assert_eq!(resumed.next_step, 10);
+            assert_eq!(resumed.total_steps, expected_total);
+            for _ in 0..2 * steps_per_epoch - 1 {
+                assert!(resumed.step() > 0.1);
+            }
+            assert!((resumed.step() - 0.1).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn shrinking_during_warmup_reaches_the_final_rate() {
+        let mut saved = LrScheduler::new(ScheduleKind::Linear, 1.0, 0.1, 15, 20).unwrap();
+        for _ in 0..10 {
+            saved.step();
+        }
+        for remaining_steps in [1, 3, 6] {
+            let mut resumed = saved.clone();
+            resumed
+                .resume_for_epochs(10, 1..2, remaining_steps)
+                .unwrap();
+            for _ in 1..remaining_steps {
+                assert!(resumed.step() > 0.1);
+            }
+            assert!((resumed.step() - 0.1).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn resume_uses_completed_updates_when_the_old_schedule_ran_out() {
+        let mut scheduler = LrScheduler::new(ScheduleKind::Cosine, 1.0, 0.1, 0, 6).unwrap();
+        for _ in 0..9 {
+            scheduler.step();
+        }
+        assert_eq!(scheduler.next_step, 6);
+        scheduler.resume_for_epochs(9, 3..6, 4).unwrap();
+        assert_eq!(scheduler.next_step, 9);
+        assert_eq!(scheduler.total_steps, 21);
+    }
+
+    #[test]
+    fn resume_preserves_explicit_warmup_on_an_unchanged_schedule() {
+        let mut scheduler = LrScheduler::new(ScheduleKind::Linear, 1.0, 0.1, 3, 4).unwrap();
+        for _ in 0..2 {
+            scheduler.step();
+        }
+        let saved = scheduler.clone();
+        scheduler.resume_for_epochs(2, 1..2, 2).unwrap();
+        assert_eq!(scheduler, saved);
+        scheduler.step();
+        scheduler.step();
+        let finished = scheduler.clone();
+        scheduler.resume_for_epochs(4, 2..2, 5).unwrap();
+        assert_eq!(scheduler, finished);
+    }
+
+    #[test]
     fn exact_schedule_boundaries() {
+        let mut single = LrScheduler::new(ScheduleKind::Linear, 1.0, 0.1, 0, 1).unwrap();
+        assert_eq!(single.step(), 1.0);
         let mut scheduler = LrScheduler::new(ScheduleKind::Linear, 1.0, 0.1, 2, 5).unwrap();
         assert_eq!(scheduler.step(), 0.0);
         assert_eq!(scheduler.step(), 0.5);

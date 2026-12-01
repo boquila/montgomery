@@ -218,6 +218,29 @@ impl TrainingConfig {
         }
     }
 
+    /// Resolve a new run's family warmup in optimizer updates, capped at 10% of the schedule.
+    pub(super) fn set_automatic_warmup(&mut self, batches_per_epoch: usize) {
+        use crate::training::dispatch::{LossFamily, recipe_for};
+        let steps_per_epoch = batches_per_epoch.div_ceil(self.accumulation) as u64;
+        let ramp_epochs = match recipe_for(self.model.architecture).loss {
+            LossFamily::YoloxSimOta => 5,
+            _ => 3,
+        };
+        let total_steps = steps_per_epoch.saturating_mul(self.epochs as u64);
+        self.warmup_steps = steps_per_epoch
+            .saturating_mul(ramp_epochs)
+            .min(total_steps / 10);
+    }
+
+    pub(super) fn apply_run_overrides(
+        &mut self,
+        validation_enabled: Option<bool>,
+        checkpoint_interval: Option<usize>,
+    ) {
+        self.validation_enabled = validation_enabled.unwrap_or(self.validation_enabled);
+        self.checkpoint_interval = checkpoint_interval.unwrap_or(self.checkpoint_interval);
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.model.validate()?;
         if self.epochs == 0 || self.batch_size == 0 || self.accumulation == 0 {
@@ -295,6 +318,41 @@ impl Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_warmup_uses_optimizer_updates_and_caps_short_runs() {
+        for (model, epochs, expected_steps) in [
+            (ModelId::YoloxNano, 100, 25),
+            (ModelId::Yolo11N, 100, 15),
+            (ModelId::YoloxNano, 4, 2),
+            (ModelId::Yolo11N, 1, 0),
+        ] {
+            let spec = ModelSpec::new(model, vec!["object".into()], None).unwrap();
+            let mut config = TrainingConfig::yolox(spec, "data.yaml".into(), "runs".into());
+            config.accumulation = 2;
+            config.epochs = epochs;
+            config.set_automatic_warmup(9);
+            assert_eq!(config.warmup_steps, expected_steps);
+        }
+    }
+
+    #[test]
+    fn resume_applies_only_explicit_settings() {
+        let spec = ModelSpec::new(ModelId::YoloxNano, vec!["object".into()], None).unwrap();
+        let mut config = TrainingConfig::yolox(spec, "data.yaml".into(), "runs".into());
+        config.validation_enabled = false;
+        config.checkpoint_interval = 2;
+        config.apply_run_overrides(None, None);
+        assert!(!config.validation_enabled);
+        assert_eq!(config.checkpoint_interval, 2);
+        config.apply_run_overrides(None, Some(10));
+        assert!(!config.validation_enabled);
+        assert_eq!(config.checkpoint_interval, 10);
+        config.validation_enabled = true;
+        config.apply_run_overrides(Some(false), None);
+        assert!(!config.validation_enabled);
+        assert_eq!(config.checkpoint_interval, 10);
+    }
 
     #[test]
     fn model_spec_enforces_task_names_and_geometry() {
