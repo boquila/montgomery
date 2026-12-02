@@ -2,15 +2,21 @@ use burn::tensor::{Device, Tensor, TensorData};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, imageops};
 
+#[cfg(feature = "gpu")]
+mod gpu;
+
 #[cfg(any(feature = "gpu", test))]
 fn dense_gpu_buffers_fit(source: [u32; 2], canvas: [u32; 2], max_page_bytes: u64) -> bool {
-    // The full-resolution RGB upload is converted to FP32 before resizing. Divide the
-    // buffer limit first so even maximum u32 image dimensions cannot overflow the byte count.
-    let max_pixels = max_page_bytes.min(usize::MAX as u64) / size_of::<[f32; 3]>() as u64;
-    [source, canvas].into_iter().all(|[w, h]| {
-        let pixels = u64::from(w) * u64::from(h);
-        pixels > 0 && pixels <= max_pixels
-    })
+    let limit = max_page_bytes.min(u64::from(u32::MAX));
+    let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    !source.contains(&0)
+        && !canvas.contains(&0)
+        && pixels(source) <= limit / 3
+        && pixels(canvas) <= limit / size_of::<[f32; 3]>() as u64
+        // The shader computes the half-pixel source coordinate with a 32-bit numerator.
+        && source.into_iter().zip(canvas).all(|(input, output)| {
+            2 * u64::from(output) - 1 <= u64::from(u32::MAX) / u64::from(input)
+        })
 }
 
 fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbImage {
@@ -210,46 +216,14 @@ impl LetterboxedImage {
         let (prepared, [width, height], [canvas_w, canvas_h]) =
             Self::ultralytics_geometry(source, size, stride);
         #[cfg(feature = "gpu")]
-        if let burn::backend::DispatchDevice::Cube(cube) = device.as_dispatch()
-            && device.settings().float_dtype == burn::tensor::FloatDType::F32
-            && device.supports_dtype(burn::tensor::DType::U8)
-            && dense_gpu_buffers_fit(
-                [source.width(), source.height()],
-                [canvas_w, canvas_h],
-                cube.client().properties().memory.max_page_size,
-            )
-        {
-            use burn::tensor::{
-                DType, Int,
-                module::interpolate,
-                ops::{InterpolateMode, InterpolateOptions, PadMode},
-            };
-            // Transfer the decoded RGB bytes once. The resizer uses half-pixel centers;
-            // quantize back to image intensities before applying the model normalization.
-            let shape = [1, source.height() as usize, source.width() as usize, 3];
-            let bytes = Tensor::<4, Int>::from_data(
-                TensorData::new(source.to_rgb8().into_raw(), shape),
-                (device, DType::U8),
-            );
-            let mut input = bytes.permute([0, 3, 1, 2]).float();
-            if [width, height] != [source.width(), source.height()] {
-                let options = InterpolateOptions::new(InterpolateMode::Bilinear)
-                    .with_align_corners(false)
-                    .with_output_size([height as usize, width as usize]);
-                input = (interpolate(input, options) + 0.5).floor();
-            }
-            if [canvas_w, canvas_h] != [width, height] {
-                let left = prepared.pad_x;
-                let top = prepared.pad_y;
-                let padding = (
-                    left as usize,
-                    (canvas_w - width - left) as usize,
-                    top as usize,
-                    (canvas_h - height - top) as usize,
-                );
-                input = input.pad(padding, PadMode::Constant(114.0));
-            }
-            return (prepared, input / 255.0);
+        if let Some(input) = gpu::prepare(
+            source,
+            [width, height],
+            [canvas_w, canvas_h],
+            [prepared.pad_x, prepared.pad_y],
+            device,
+        ) {
+            return (prepared, input);
         }
         let (canvas_w, canvas_h) = (canvas_w as usize, canvas_h as usize);
         let plane = canvas_w * canvas_h;
@@ -416,12 +390,15 @@ mod tests {
     #[test]
     fn dense_gpu_buffer_limit_includes_source_and_padded_canvas() {
         assert!(dense_gpu_buffers_fit([4, 3], [3, 4], 144));
-        assert!(!dense_gpu_buffers_fit([4, 3], [2, 2], 143));
+        assert!(dense_gpu_buffers_fit([4, 3], [1, 1], 36));
+        assert!(!dense_gpu_buffers_fit([4, 3], [1, 1], 35));
         assert!(!dense_gpu_buffers_fit([2, 2], [4, 3], 143));
         assert!(!dense_gpu_buffers_fit([0, 3], [2, 2], 144));
         assert!(!dense_gpu_buffers_fit([2, 2], [3, 0], 144));
-        assert!(!dense_gpu_buffers_fit([6000, 4000], [768, 512], 256 << 20));
+        assert!(dense_gpu_buffers_fit([6000, 4000], [768, 512], 256 << 20));
+        assert!(!dense_gpu_buffers_fit([10000; 2], [768; 2], 256 << 20));
         assert!(!dense_gpu_buffers_fit([u32::MAX; 2], [1, 1], u64::MAX));
+        assert!(!dense_gpu_buffers_fit([1 << 22, 1], [1024, 1], u64::MAX));
     }
 
     #[test]
@@ -516,6 +493,10 @@ mod tests {
             }));
             for size in [32, 33, 128] {
                 check(&source, size);
+            }
+            if (width, height) == (47, 81) {
+                check(&source.grayscale(), 32);
+                check(&DynamicImage::ImageRgba8(source.to_rgba8()), 33);
             }
         }
         if let Some(dir) = std::env::var_os("MONTGOMERY_DENSE_PARITY_IMAGES") {

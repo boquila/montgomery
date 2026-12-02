@@ -11,13 +11,13 @@ fn main() -> montgomery::Result<()> {
     if images.is_empty() {
         return Err("at least one image is required".into());
     }
-    let (device, _) = montgomery::default_wgpu_device();
-    let predictor = Predictor::new_on_device(weights, device)?;
+    let predictor = Predictor::new_on_gpu(weights)?;
     let save = output != std::path::Path::new("-");
     if save {
         fs::create_dir_all(&output)?;
     }
-    let mut times = Vec::new();
+    let mut priming = Vec::with_capacity(images.len());
+    let mut times = Vec::with_capacity(images.len() * 2);
     // Prime every input shape once, then time two passes in the same order.
     for pass in 0..3 {
         for (index, image) in images.iter().enumerate() {
@@ -50,14 +50,14 @@ fn main() -> montgomery::Result<()> {
                 }
                 _ => return Err("expected a semantic segmentation or depth model".into()),
             };
-            if pass != 0 {
-                times.push(elapsed.as_secs_f64() * 1000.0);
-            }
+            let samples = if pass == 0 { &mut priming } else { &mut times };
+            samples.push(elapsed.as_secs_f64() * 1000.0);
             if let Some(bytes) = bytes {
                 fs::write(output.join(format!("{index}.bin")), bytes)?;
             }
         }
     }
+    eprintln!("priming_ms {}", serde_json::to_string(&priming)?);
     println!("{}", serde_json::to_string(&times)?);
     Ok(())
 }

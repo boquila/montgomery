@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -24,6 +25,7 @@ def main() -> None:
         raise ValueError("could not decode an input image")
     if args.output != "-":
         Path(args.output).mkdir(parents=True, exist_ok=True)
+    priming = []
     times = []
     for repeat in range(3):
         for index, image in enumerate(images):
@@ -34,12 +36,12 @@ def main() -> None:
             elapsed = (time.perf_counter() - start) * 1000
             if data.shape != image.shape[:2]:
                 raise ValueError(f"unexpected map shape {data.shape} for {image.shape}")
-            if repeat:
-                times.append(elapsed)
+            (times if repeat else priming).append(elapsed)
             if repeat == 2 and args.output != "-":
                 dtype = "<u4" if model.task == "semantic" else "<f4"
                 np.asarray(data, dtype=dtype).tofile(Path(args.output) / f"{index}.bin")
             del result, data, output
+    print("priming_ms", json.dumps(priming, allow_nan=False), file=sys.stderr)
     print(json.dumps(times, allow_nan=False))
 
 

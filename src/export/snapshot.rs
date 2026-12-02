@@ -203,6 +203,8 @@ fn yolo26_seg_snapshot_contains_only_mapped_inference_tensors() {
             let device = burn::tensor::Device::flex();
             let model = crate::models::yolo26::Yolo26SegNConfig.init_with_classes(3, &device);
             let predictor = Predictor {
+                #[cfg(not(target_family = "wasm"))]
+                dense_graphs: None,
                 model_id: crate::ModelId::Yolo26NSeg,
                 model: RuntimeModel::Yolo26SegN(Box::new(model)),
                 device,

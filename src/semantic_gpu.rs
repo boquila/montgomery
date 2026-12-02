@@ -1,10 +1,10 @@
-//! Project semantic logits directly to source-image labels on the inference GPU.
+//! Project stride-resolution semantic logits or depth to source-image pixels.
 
 use burn::tensor::{DType, Tensor as BurnTensor, TensorData};
 use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
 use cubecl::prelude::*;
 
-use crate::SemanticMask;
+use crate::{DepthMap, SemanticMask};
 
 #[derive(CubeLaunch, CubeType)]
 struct CropAxis {
@@ -28,70 +28,102 @@ fn sample_axis(
     (lo, usize::min(lo + 1, input - 1), coord - lo as f32)
 }
 
-#[cube]
-fn interpolate(a: f32, b: f32, fraction: f32) -> f32 {
-    a * (1.0 - fraction) + b * fraction
+#[derive(Clone, Copy, CubeType)]
+#[expand(derive(Clone))]
+struct Samples {
+    lo: usize,
+    mid: usize,
+    hi: usize,
+    lo_weight: f32,
+    mid_weight: f32,
+    hi_weight: f32,
 }
 
 #[cube]
-fn sample_canvas(
-    logits: &Tensor<f32>,
-    plane: usize,
-    x: (usize, usize, f32),
-    y: (usize, usize, f32),
-) -> f32 {
-    let (left, right, fx) = x;
-    let (top, bottom, fy) = y;
-    let left = left * logits.stride(3);
-    let right = right * logits.stride(3);
-    let top = plane + top * logits.stride(2);
-    let bottom = plane + bottom * logits.stride(2);
-    let a = interpolate(logits[top + left], logits[top + right], fx);
-    let b = interpolate(logits[bottom + left], logits[bottom + right], fx);
-    interpolate(a, b, fy)
+fn samples(index: usize, output: usize, crop: CropAxis, input: usize, stride: usize) -> Samples {
+    let (a, b, f) = sample_axis(index, crop.canvas, crop.start, crop.extent, output);
+    let (lo, mid, fa) = sample_axis(a, input, 0, input, crop.canvas);
+    let (next, hi, fb) = sample_axis(b, input, 0, input, crop.canvas);
+    // Adjacent canvas pixels reach at most three original samples when the canvas upsamples
+    // the head. Combine both interpolation stages' weights once for every class.
+    let mut lo_weight = (1.0 - fa) * (1.0 - f);
+    let mut mid_weight = fa * (1.0 - f) + (1.0 - fb) * f;
+    let mut hi_weight = fb * f;
+    if next == lo {
+        mid_weight = fa * (1.0 - f) + fb * f;
+        lo_weight = 1.0 - mid_weight;
+        hi_weight = 0.0;
+    }
+    Samples {
+        lo: lo * stride,
+        mid: mid * stride,
+        hi: hi * stride,
+        lo_weight,
+        mid_weight,
+        hi_weight,
+    }
+}
+
+#[cube]
+fn sample_row(logits: &Tensor<f32>, row: usize, x: &Samples) -> f32 {
+    let mut value = logits[row + x.lo] * x.lo_weight + logits[row + x.mid] * x.mid_weight;
+    if x.hi_weight != 0.0 {
+        value += logits[row + x.hi] * x.hi_weight;
+    }
+    value
+}
+
+#[cube]
+fn sample_plane(logits: &Tensor<f32>, plane: usize, x: &Samples, y: &Samples) -> f32 {
+    let mut value = sample_row(logits, plane + y.lo, x) * y.lo_weight
+        + sample_row(logits, plane + y.mid, x) * y.mid_weight;
+    if y.hi_weight != 0.0 {
+        value += sample_row(logits, plane + y.hi, x) * y.hi_weight;
+    }
+    value
 }
 
 #[cube(launch)]
-fn project_labels(logits: &Tensor<f32>, labels: &mut Tensor<u32>, x: CropAxis, y: CropAxis) {
+fn project_map<T: Numeric>(
+    logits: &Tensor<f32>,
+    out: &mut Tensor<T>,
+    x: CropAxis,
+    y: CropAxis,
+    #[comptime] depth: bool,
+) {
     let pixel = ABSOLUTE_POS;
-    if pixel >= labels.len() {
+    if pixel >= out.len() {
         terminate!();
     }
-    let width = labels.shape(1);
-    let (cx0, cx1, fx) = sample_axis(pixel % width, x.canvas, x.start, x.extent, width);
-    let (cy0, cy1, fy) = sample_axis(pixel / width, y.canvas, y.start, y.extent, labels.shape(0));
-    let logit_width = logits.shape(3);
-    let logit_height = logits.shape(2);
-    let x0 = sample_axis(cx0, logit_width, 0, logit_width, x.canvas);
-    let x1 = sample_axis(cx1, logit_width, 0, logit_width, x.canvas);
-    let y0 = sample_axis(cy0, logit_height, 0, logit_height, y.canvas);
-    let y1 = sample_axis(cy1, logit_height, 0, logit_height, y.canvas);
+    let width = out.shape(1);
+    let x = samples(pixel % width, width, x, logits.shape(3), logits.stride(3));
+    let y = samples(
+        pixel / width,
+        out.shape(0),
+        y,
+        logits.shape(2),
+        logits.stride(2),
+    );
+    if comptime!(depth) {
+        out[pixel] = T::cast_from(sample_plane(logits, 0, &x, &y));
+        terminate!();
+    }
 
     let classes = logits.shape(1);
     let mut best = f32::new(f64::NEG_INFINITY);
     let mut label = 0u32;
     for class in 0..classes {
         let plane = class * logits.stride(1);
-        let a = interpolate(
-            sample_canvas(logits, plane, x0, y0),
-            sample_canvas(logits, plane, x1, y0),
-            fx,
-        );
-        let b = interpolate(
-            sample_canvas(logits, plane, x0, y1),
-            sample_canvas(logits, plane, x1, y1),
-            fx,
-        );
-        let score = interpolate(a, b, fy);
+        let score = sample_plane(logits, plane, &x, &y);
         if score > best {
             best = score;
             label = class as u32;
         }
     }
-    labels[pixel] = if classes == 1 {
-        u32::cast_from(best > 0.0)
+    out[pixel] = if classes == 1 {
+        T::cast_from(best > 0.0)
     } else {
-        label
+        T::cast_from(label)
     };
 }
 
@@ -99,18 +131,51 @@ fn project_labels(logits: &Tensor<f32>, labels: &mut Tensor<u32>, x: CropAxis, y
 pub(crate) fn project(
     logits: &BurnTensor<4>,
     canvas: [usize; 2],
-    [left, top, crop_w, crop_h]: [usize; 4],
+    crop: [usize; 4],
     [width, height]: [u32; 2],
 ) -> crate::Result<Option<SemanticMask>> {
+    Ok(
+        project_values(logits, canvas, crop, [width, height])?.map(|data| SemanticMask {
+            width,
+            height,
+            data,
+        }),
+    )
+}
+
+pub(crate) fn project_depth(
+    depth: &BurnTensor<4>,
+    canvas: [usize; 2],
+    crop: [usize; 4],
+    [width, height]: [u32; 2],
+) -> crate::Result<Option<DepthMap>> {
+    Ok(
+        project_values(depth, canvas, crop, [width, height])?.map(|data| DepthMap {
+            width,
+            height,
+            data,
+        }),
+    )
+}
+
+fn project_values<T: Numeric + burn::tensor::Element>(
+    logits: &BurnTensor<4>,
+    canvas: [usize; 2],
+    [left, top, crop_w, crop_h]: [usize; 4],
+    [width, height]: [u32; 2],
+) -> crate::Result<Option<Vec<T>>> {
     let [batch, classes, h, w] = logits.dims();
+    let dtype = T::dtype();
+    let depth = dtype == DType::F32;
     if batch != 1
+        || (depth && classes != 1)
         || [classes, h, w, crop_w, crop_h].contains(&0)
         || left.checked_add(crop_w).is_none_or(|end| end > canvas[0])
         || top.checked_add(crop_h).is_none_or(|end| end > canvas[1])
         || width == 0
         || height == 0
     {
-        return Err("invalid semantic projection dimensions".into());
+        return Err("invalid dense projection dimensions".into());
     }
     let Some(bytes) = (width as usize)
         .checked_mul(height as usize)
@@ -118,7 +183,11 @@ pub(crate) fn project(
     else {
         return Ok(None);
     };
-    if logits.dtype() != DType::F32 || u32::try_from(bytes).is_err() {
+    if logits.dtype() != DType::F32
+        || u32::try_from(bytes).is_err()
+        || canvas[0] < w
+        || canvas[1] < h
+    {
         return Ok(None);
     }
     let Ok(fused) = logits.clone().try_into_primitive::<Wgpu>() else {
@@ -142,10 +211,10 @@ pub(crate) fn project(
         input.device.clone(),
         [height as usize, width as usize].into(),
         buffer.clone(),
-        DType::U32,
+        dtype,
     );
     let dim = CubeDim::new_1d(64);
-    project_labels::launch(
+    project_map::launch::<T>(
         &client,
         cubecl::calculate_cube_count_elemwise(&client, bytes / 4, dim),
         dim,
@@ -153,15 +222,12 @@ pub(crate) fn project(
         output.into_tensor_arg(),
         CropAxisLaunch::new(canvas[0], left, crop_w),
         CropAxisLaunch::new(canvas[1], top, crop_h),
+        depth,
     );
     let bytes = client.read_one(buffer)?;
-    let data = TensorData::from_bytes(bytes, [height as usize, width as usize], DType::U32)
-        .try_into_vec::<u32>()?;
-    Ok(Some(SemanticMask {
-        width,
-        height,
-        data,
-    }))
+    let data = TensorData::from_bytes(bytes, [height as usize, width as usize], dtype)
+        .try_into_vec::<T>()?;
+    Ok(Some(data))
 }
 
 #[cfg(test)]
@@ -215,5 +281,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(binary.data, [0, 0, 0, 0, 1, 1, 1]);
+
+        let depth = BurnTensor::<4>::from_floats([[[[-1.0, 4.0, 1.0], [2.0, -3.0, 5.0]]]], &device);
+        let map = project_depth(&depth, [7, 5], [1, 1, 5, 3], [6, 4])
+            .unwrap()
+            .unwrap();
+        let expected = [
+            -0.12857, 1.15714, 2.58571, 2.96071, 2.28214, 1.67143, 0.26429, 0.74643, 1.28214,
+            1.70179, 2.00536, 2.27857, 0.73571, 0.25357, -0.28214, 0.19107, 1.67321, 3.00714,
+            1.12857, -0.15714, -1.58571, -1.06786, 1.39643, 3.61429,
+        ];
+        assert_eq!([map.width, map.height], [6, 4]);
+        assert!(
+            map.data
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
     }
 }

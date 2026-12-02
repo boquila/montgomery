@@ -22,6 +22,8 @@ mod data;
 /// Dataset inspection and offline transformations, independent of model execution.
 #[cfg(feature = "pretrained")]
 pub mod dataset;
+#[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+mod dense_graph;
 #[cfg(feature = "onnx")]
 pub mod export;
 pub mod models;
@@ -1007,6 +1009,9 @@ enum RuntimeModel {
 /// for GPU inference (Vulkan/DX12 on Windows and Linux, Metal on macOS) when built with the `gpu`
 /// feature.
 pub struct Predictor {
+    // Drop the recorded graphs while their model weights and device are still live.
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    dense_graphs: Option<dense_graph::Session>,
     model_id: ModelId,
     model: RuntimeModel,
     device: Device,
@@ -1447,10 +1452,16 @@ fn run_model_loader(
     // and runs on the calling stack.
     #[cfg(not(target_arch = "wasm32"))]
     let model = {
+        let load = move || loader(&device);
+        #[cfg(feature = "gpu")]
+        let load = {
+            let stream = burn_fusion::custom::StreamId::current();
+            move || stream.executes(load)
+        };
         let worker = std::thread::Builder::new()
             .name("montgomery-model-loader".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || loader(&device))?;
+            .spawn(load)?;
         // `join` wraps the loader's own Result, hence the doubled `?`.
         worker
             .join()
@@ -2271,6 +2282,50 @@ impl Predictor {
         Self::with_options_on_device(checkpoint, device, PredictOptions::default())
     }
 
+    /// Load on the default GPU. Recurrent YOLO26n semantic and depth inputs can reuse a
+    /// captured graph on a private native Vulkan device acquired on the selected adapter.
+    #[cfg(all(feature = "gpu", feature = "pretrained"))]
+    pub fn new_on_gpu(checkpoint: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_gpu_options(checkpoint, PredictOptions::default())
+    }
+
+    /// Load on the default GPU with explicit prediction thresholds.
+    #[cfg(all(feature = "gpu", feature = "pretrained"))]
+    pub fn with_gpu_options(
+        checkpoint: impl Into<PathBuf>,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::with_options_on_device(checkpoint, default_wgpu_device().0, options)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let checkpoint = checkpoint.into();
+            let options = options.validate()?;
+            let metadata = Self::model_metadata(&checkpoint)?;
+            let model = metadata.model_id.expect("verified artifact architecture");
+            // Recording uses several forwards. Bound its temporary allocations to the
+            // model's native resolution when an artifact requests a larger canvas.
+            if metadata
+                .input_size
+                .is_some_and(|size| size > model.default_input_size())
+            {
+                return Self::load_from_metadata(
+                    checkpoint,
+                    default_wgpu_device().0,
+                    options,
+                    metadata,
+                );
+            }
+            let (mut predictor, graphs) = dense_graph::Session::load(model, |device| {
+                Self::load_from_metadata(checkpoint, device, options, metadata)
+            })?;
+            predictor.dense_graphs = graphs;
+            Ok(predictor)
+        }
+    }
+
     /// Load an artifact on an explicit device with explicit prediction thresholds.
     #[cfg(feature = "pretrained")]
     pub fn with_options_on_device(
@@ -2280,8 +2335,14 @@ impl Predictor {
     ) -> Result<Self> {
         let options = options.validate()?;
         let checkpoint = checkpoint.into();
-        require_burnpack_path(&checkpoint)?;
-        let metadata = artifact_metadata(&checkpoint)?;
+        let metadata = Self::model_metadata(&checkpoint)?;
+        Self::load_from_metadata(checkpoint, device, options, metadata)
+    }
+
+    #[cfg(feature = "pretrained")]
+    fn model_metadata(checkpoint: &Path) -> Result<ArtifactMetadata> {
+        require_burnpack_path(checkpoint)?;
+        let metadata = artifact_metadata(checkpoint)?;
         if metadata.model_id.is_none() {
             return Err(
                 "Burnpack artifact is missing montgomery.model metadata; repack it or use \
@@ -2289,7 +2350,7 @@ impl Predictor {
                     .into(),
             );
         }
-        Self::load_from_metadata(checkpoint, device, options, metadata)
+        Ok(metadata)
     }
 
     /// Load a native Burnpack artifact held in memory, inferring its architecture from
@@ -2355,6 +2416,8 @@ impl Predictor {
             .unwrap_or_else(|| catalog_input_size(model_id));
         let model = load_model_checkpoint(model_id, checkpoint, device.clone(), class_names.len())?;
         Ok(Self {
+            #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+            dense_graphs: None,
             model_id,
             model,
             device,
@@ -2385,6 +2448,8 @@ impl Predictor {
         let model =
             load_model_checkpoint_bytes(model_id, artifact, device.clone(), class_names.len())?;
         Ok(Self {
+            #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+            dense_graphs: None,
             model_id,
             model,
             device,
@@ -2971,6 +3036,21 @@ impl Predictor {
         ))
     }
 
+    fn dense_prediction<T>(
+        &self,
+        image: &DynamicImage,
+        forward: impl Fn(Tensor<4>) -> Tensor<4>,
+        project: impl FnOnce(LetterboxedImage, [usize; 2], Tensor<4>) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+        if let Some(session) = &self.dense_graphs {
+            return session.predict(|| self.dense_input(image), forward, project);
+        }
+        let (prepared, input) = self.dense_input(image)?;
+        let [_, _, h, w] = input.dims();
+        project(prepared, [w, h], forward(input))
+    }
+
     /// Run semantic segmentation on an already-decoded image.
     ///
     /// Returns the dense source-image class map (one class id per pixel, argmaxed over the
@@ -2983,16 +3063,26 @@ impl Predictor {
         if self.task() != ModelTask::Semantic {
             return Err(format!("{} is not a semantic-segmentation model", self.model_id).into());
         }
-        let (prepared, input) = self.dense_input(image)?;
-        let [_, _, canvas_height, canvas_width] = input.dims();
-        let logits = match &self.model {
-            RuntimeModel::Yolo26SemN(model) => model.forward(input).logits,
-            RuntimeModel::Yolo26SemS(model) => model.forward(input).logits,
-            RuntimeModel::Yolo26SemM(model) => model.forward(input).logits,
-            RuntimeModel::Yolo26SemL(model) => model.forward(input).logits,
-            RuntimeModel::Yolo26SemX(model) => model.forward(input).logits,
-            _ => unreachable!("checked model task"),
-        };
+        self.dense_prediction(
+            image,
+            |input| match &self.model {
+                RuntimeModel::Yolo26SemN(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemS(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemM(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemL(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemX(model) => model.forward(input).logits,
+                _ => unreachable!("checked model task"),
+            },
+            |prepared, canvas, logits| self.semantic_output(prepared, canvas, logits),
+        )
+    }
+
+    fn semantic_output(
+        &self,
+        prepared: LetterboxedImage,
+        [canvas_width, canvas_height]: [usize; 2],
+        logits: Tensor<4>,
+    ) -> Result<SemanticMask> {
         let [batch, num_classes, height, width] = logits.dims();
         debug_assert_eq!(batch, 1);
         if num_classes != self.class_names.len() {
@@ -3046,18 +3136,37 @@ impl Predictor {
         if self.task() != ModelTask::Depth {
             return Err(format!("{} is not a depth-estimation model", self.model_id).into());
         }
-        let (prepared, input) = self.dense_input(image)?;
-        let [_, _, canvas_height, canvas_width] = input.dims();
-        let depth = match &self.model {
-            RuntimeModel::Yolo26DepthN(model) => model.forward(input).depth,
-            RuntimeModel::Yolo26DepthS(model) => model.forward(input).depth,
-            RuntimeModel::Yolo26DepthM(model) => model.forward(input).depth,
-            RuntimeModel::Yolo26DepthL(model) => model.forward(input).depth,
-            RuntimeModel::Yolo26DepthX(model) => model.forward(input).depth,
-            _ => unreachable!("checked model task"),
-        };
+        self.dense_prediction(
+            image,
+            |input| match &self.model {
+                RuntimeModel::Yolo26DepthN(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthS(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthM(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthL(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthX(model) => model.forward(input).depth,
+                _ => unreachable!("checked model task"),
+            },
+            Self::depth_output,
+        )
+    }
+
+    fn depth_output(
+        prepared: LetterboxedImage,
+        [canvas_width, canvas_height]: [usize; 2],
+        depth: Tensor<4>,
+    ) -> Result<DepthMap> {
         let [batch, channels, height, width] = depth.dims();
         debug_assert_eq!([batch, channels], [1, 1]);
+        #[cfg(feature = "gpu")]
+        {
+            let canvas = [canvas_width, canvas_height];
+            let (w, h) = prepared.source_dimensions();
+            if let Some(map) =
+                semantic_gpu::project_depth(&depth, canvas, source_crop(&prepared, canvas), [w, h])?
+            {
+                return Ok(map);
+            }
+        }
         let depth = DepthMapCpu {
             width,
             height,
@@ -3489,6 +3598,23 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
     static DEVICE: OnceLock<(Device, String)> = OnceLock::new();
     DEVICE
         .get_or_init(|| {
+            #[cfg(all(
+                feature = "pretrained",
+                not(target_os = "macos"),
+                not(target_family = "wasm")
+            ))]
+            let device = Device::wgpu_options()
+                .init_with_setup()
+                .map(|(device, setup)| {
+                    let _ = DEFAULT_GPU_SETUP.set(setup);
+                    device
+                })
+                .unwrap_or_else(|_| Device::wgpu(DeviceKind::DefaultDevice));
+            #[cfg(not(all(
+                feature = "pretrained",
+                not(target_os = "macos"),
+                not(target_family = "wasm")
+            )))]
             let device = Device::wgpu(DeviceKind::DefaultDevice);
             let description = device.identity().map_or_else(
                 || format!("{device:?}"),
@@ -3497,6 +3623,26 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
             (device, description)
         })
         .clone()
+}
+
+#[cfg(all(
+    feature = "gpu",
+    feature = "pretrained",
+    not(target_os = "macos"),
+    not(target_family = "wasm")
+))]
+static DEFAULT_GPU_SETUP: std::sync::OnceLock<burn::tensor::wgpu::WgpuSetup> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(
+    feature = "gpu",
+    feature = "pretrained",
+    not(target_os = "macos"),
+    not(target_family = "wasm")
+))]
+fn default_gpu_setup() -> Option<&'static burn::tensor::wgpu::WgpuSetup> {
+    default_wgpu_device();
+    DEFAULT_GPU_SETUP.get()
 }
 
 /// Draw labeled detection rectangles on a copy of the image.

@@ -25,46 +25,56 @@ pub struct Conv {
     #[cfg(all(feature = "pretrained", feature = "gpu"))]
     #[module(skip)]
     use_unit_conv: bool,
+    #[cfg(all(feature = "pretrained", feature = "gpu"))]
+    #[module(skip)]
+    winograd_weight: Option<Tensor<3>>,
 }
 
 impl Conv {
-    fn convolve(&self, input: Tensor<4>) -> Tensor<4> {
+    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
         #[cfg(all(feature = "pretrained", feature = "gpu"))]
         if self.use_unit_conv
             && let Some(bias) = &self.conv.bias
-            && let Some(output) =
-                super::dense_conv::conv3x3(&input, self.conv.weight.val(), bias.val())
+            && let Some(output) = super::dense_conv::conv3x3(
+                &input,
+                self.conv.weight.val(),
+                bias.val(),
+                self.conv.stride[0],
+                self.act,
+                self.winograd_weight.clone(),
+            )
         {
             return output;
         }
-        self.conv.forward(input)
-    }
-
-    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
+        let x = self.conv.forward(input);
         // Checkpoint convolutions are bias-free. The predictor installs a bias
         // when it folds this layer's inference batch normalization into the weights.
         if self.conv.bias.is_some() {
-            let x = self.convolve(input);
             // The prepared FP32 inference graph can express SiLU directly, avoiding
             // the extra log and exp used by Burn's general sigmoid implementation.
-            return if self.act {
-                x.clone() / ((-x).exp() + 1.0)
-            } else {
-                x
-            };
+            if !self.act {
+                return x;
+            }
+            #[cfg(all(feature = "pretrained", feature = "gpu"))]
+            return super::dense_activation::silu(x);
+            #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
+            return x.clone() / ((-x).exp() + 1.0);
         }
-        let x = self.bn.forward(self.conv.forward(input));
+        let x = self.bn.forward(x);
         if self.act { silu(x) } else { x }
     }
 
-    /// Prepare a convolution in the depth or semantic head for inference.
+    /// Prepare a dense predictor convolution. The wide heads also benefit at stride one.
     #[cfg(feature = "pretrained")]
-    pub(super) fn prepare_dense_head_conv(&mut self) {
+    pub(super) fn prepare_dense_conv(&mut self, wide_head: bool) {
         self.fold_batch_norm();
+        #[cfg(not(feature = "gpu"))]
+        let _ = wide_head;
         #[cfg(feature = "gpu")]
         if !self.use_unit_conv
             && self.conv.kernel_size == [3, 3]
-            && self.conv.stride == [1, 1]
+            && ((wide_head && self.conv.stride == [1, 1])
+                || (self.conv.stride == [2, 2] && self.conv.weight.val().dims()[1] >= 16))
             && self.conv.dilation == [1, 1]
             && matches!(self.conv.padding, PaddingConfig2d::Explicit(1, 1, 1, 1))
             && self.conv.groups == 1
@@ -79,6 +89,9 @@ impl Conv {
                     .reshape([outputs, h * w * channels])
                     .reshape([outputs, h, w, channels])
                     .permute([0, 3, 1, 2]);
+                if wide_head && self.act && self.conv.stride == [1, 1] {
+                    self.winograd_weight = Some(super::dense_conv::winograd_weight(&packed));
+                }
                 self.conv.weight = burn::module::Param::from_tensor(packed);
                 self.use_unit_conv = true;
             }
@@ -211,6 +224,8 @@ impl ConvConfig {
             act: self.act,
             #[cfg(all(feature = "pretrained", feature = "gpu"))]
             use_unit_conv: false,
+            #[cfg(all(feature = "pretrained", feature = "gpu"))]
+            winograd_weight: None,
         }
     }
 }
@@ -237,7 +252,7 @@ pub(super) mod inference {
 
     impl PrepareForInference for Conv {
         fn prepare_for_inference(&mut self) {
-            Conv::fold_batch_norm(self);
+            self.prepare_dense_conv(false);
         }
     }
 
@@ -927,8 +942,8 @@ mod tests {
             layer.bn.running_mean = RunningState::new(Tensor::from_floats([0.75, -0.5], &device));
             layer.bn.running_var = RunningState::new(Tensor::from_floats([2.0, 0.125], &device));
             let expected = layer.forward(input.clone()).into_data();
-            layer.prepare_dense_head_conv();
-            layer.prepare_dense_head_conv();
+            layer.prepare_dense_conv(true);
+            layer.prepare_dense_conv(true);
             let actual = layer.forward(input.clone()).into_data();
             for (a, e) in actual
                 .as_slice::<f32>()

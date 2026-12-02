@@ -262,7 +262,7 @@ macro_rules! sem_model {
             #[cfg(feature = "pretrained")]
             pub(crate) fn prepare_for_inference(&mut self) {
                 self.body.prepare_for_inference();
-                self.head.classifier_0.prepare_dense_head_conv();
+                self.head.classifier_0.prepare_dense_conv(true);
             }
 
             pub fn forward(&self, input: Tensor<4>) -> SemanticOutput {

@@ -136,7 +136,7 @@ impl DepthHead {
             &mut self.head_0,
             &mut self.head_2,
         ] {
-            conv.prepare_dense_head_conv();
+            conv.prepare_dense_conv(true);
         }
     }
 }
