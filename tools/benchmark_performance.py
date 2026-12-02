@@ -178,7 +178,7 @@ def publish(directory):
     matched = counted - len(infer["object_count_differences"])
     report = f"""# Montgomery vs Ultralytics
 
-{gpu.split(",")[0]} · {infer["host"]["platform"].split("-")[0]} · FP32 tensors · Montgomery (Burn WGPU) and Ultralytics (PyTorch CUDA).
+Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. Both ran with FP32 tensors on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
 
 ## Training
 

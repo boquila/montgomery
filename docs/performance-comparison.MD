@@ -1,6 +1,6 @@
 # Montgomery vs Ultralytics
 
-NVIDIA GeForce RTX 5080 · Windows · FP32 tensors · Montgomery (Burn WGPU) and Ultralytics (PyTorch CUDA).
+Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. Both ran with FP32 tensors on NVIDIA GeForce RTX 5080 (Windows).
 
 ## Training
 

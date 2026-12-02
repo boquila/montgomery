@@ -11,7 +11,10 @@ from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
 
-FRAMEWORKS = {"native": ("Montgomery", "#16796d"), "ultralytics": ("Ultralytics", "#5754a5")}
+FRAMEWORKS = {
+    "native": ("Montgomery (Burn / WGPU)", "#33DA72"),
+    "ultralytics": ("Ultralytics (PyTorch / CUDA)", "#5754a5"),
+}
 TASKS = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation",
          "semantic": "Semantic segmentation", "depth": "Depth estimation"}
 MEMORY = [("ram", "Peak RAM · GiB"), ("vram", "Peak dedicated VRAM · GiB")]
