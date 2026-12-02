@@ -118,6 +118,9 @@ pub(super) fn prepare(
     let [sw, sh] = upload.map(|v| v as usize);
     let bytes = if resize_on_host {
         super::resize_opencv_linear(source, w, h).into_raw()
+    } else if let Some(rgb) = source.as_rgb8() {
+        // ImageBuffer permits backing storage past its last visible row.
+        rgb.as_raw()[..sw * sh * 3].to_vec()
     } else {
         source.to_rgb8().into_raw()
     };

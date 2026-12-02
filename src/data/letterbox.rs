@@ -46,7 +46,11 @@ fn resize_opencv_linear_into(
     };
     if source_width == width && source_height == height {
         if width != 0 {
-            for (y, row) in source_raw.chunks_exact(width as usize * 3).enumerate() {
+            for (y, row) in source_raw
+                .chunks_exact(width as usize * 3)
+                .take(height as usize)
+                .enumerate()
+            {
                 for (x, &rgb) in row.as_chunks::<3>().0.iter().enumerate() {
                     write(x, y, rgb);
                 }
@@ -455,6 +459,19 @@ mod tests {
             assert_eq!(canvas.dimensions(), (32, 32));
             assert_eq!(canvas.pixels().filter(|pixel| **pixel == color).count(), 32);
         }
+    }
+
+    #[test]
+    fn identity_resize_ignores_trailing_image_storage() {
+        let visible = vec![51; 2 * 3 * 3];
+        let mut backing = visible.clone();
+        backing.extend_from_slice(&[199; 2 * 3]);
+        let image = DynamicImage::ImageRgb8(RgbImage::from_raw(2, 3, backing).unwrap());
+        assert_eq!(resize_opencv_linear(&image, 2, 3).into_raw(), visible);
+        let (_, actual) = LetterboxedImage::detection_tensor(&image, 3, &Device::flex());
+        let packed = DynamicImage::ImageRgb8(RgbImage::from_raw(2, 3, visible).unwrap());
+        let (_, expected) = LetterboxedImage::detection_tensor(&packed, 3, &Device::flex());
+        assert_eq!(actual.into_data(), expected.into_data());
     }
 
     #[cfg(feature = "gpu")]
