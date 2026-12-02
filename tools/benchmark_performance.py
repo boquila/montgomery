@@ -154,7 +154,7 @@ Three epochs at batch 2 with four workers, including startup and resumable check
 | --- | ---: | ---: | ---: |
 {chr(10).join(table)}
 
-![Three-epoch wall time in seconds. Each dot is one run. Labels give the two-run range.](assets/trial-repeatability.png)
+![Median three-epoch training time in seconds. Paired bars compare the frameworks for each workload. Whiskers span the two runs.](assets/trial-repeatability.png)
 
 ![Peak RAM and dedicated VRAM in GiB for 21 training workloads.](assets/training-memory.png)
 
@@ -168,7 +168,7 @@ Batch 1 on eight predecoded COCO8 photos. Median and p95 cover 32 predictions pe
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 
-[Training data and build ID](assets/training-benchmark-results.json) · [Inference data and build ID](assets/inference-benchmark-results.json)
+[Raw training and inference measurements and build IDs (JSON)](performance-comparison.json)
 
 `uv run --locked --project tools tools/benchmark_performance.py`
 """
@@ -181,17 +181,17 @@ Memory peaks come from separate runs sampled every 100 ms. RAM sums process work
     train["source"]["native_binary"] = train["source"]["native_binary"].replace("\\", "/").rsplit("/", 1)[-1]
     train["source"]["runtime_tree"] = infer["source"]["runtime_tree"]
     train["source"]["cubecl_environment"] = infer["source"]["cubecl_environment"]
-    for result, name in ((train, "training"), (infer, "inference")):
+    for result in (train, infer):
         result["source"]["tags"] = tags
         result["source"]["uv_lock_sha256"] = infer["source"]["uv_lock_sha256"]
         result["source"]["ultralytics_origin"] = infer["source"]["ultralytics_origin"]
         result["source"]["build_features"] = ["training"]
-        (assets / f"{name}-benchmark-results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n",
-                                                               encoding="utf-8")
+    raw = stage / "performance-comparison.json"
+    raw.write_text(json.dumps({"training": train, "inference": infer}, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     document = stage / "performance-comparison.MD"
     document.write_text(report, encoding="utf-8")
     charts = ("trial-repeatability.png", "training-memory.png", "inference-latency.png", "inference-memory.png")
-    outputs = [assets / name for name in (*charts, "training-benchmark-results.json", "inference-benchmark-results.json")]
+    outputs = [raw, *(assets / name for name in charts)]
     if not all(path.is_file() for path in outputs):
         raise ValueError("the report is missing a measured chart or results file")
     for file in [*outputs, document]:

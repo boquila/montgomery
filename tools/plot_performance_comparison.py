@@ -36,16 +36,15 @@ def chart_rows(entries):
     return rows, groups
 
 
-def canvas(rows, groups, titles, title, *, legend):
+def canvas(rows, groups, titles, title):
     height = 1.15 + 0.40 * (rows[-1][0] + 1)
     fig, axes = plt.subplots(1, len(titles), figsize=(10.5, height), sharey=True, squeeze=False)
     axes = list(axes[0])
     fig.subplots_adjust(left=0.235, right=0.98, top=1 - 0.96 / height, bottom=0.36 / height, wspace=0.17)
     fig.patch.set_facecolor("white")
     fig.text(0.012, 1 - 0.12 / height, title, fontsize=16, fontweight="bold", va="top", color="#172633")
-    if legend:
-        fig.legend(handles=[Patch(color=color, label=name) for name, color in FRAMEWORKS.values()],
-                   loc="upper right", ncol=2, frameon=False, bbox_to_anchor=(0.99, 1 - 0.08 / height))
+    fig.legend(handles=[Patch(color=color, label=name) for name, color in FRAMEWORKS.values()],
+               loc="upper right", ncol=2, frameon=False, bbox_to_anchor=(0.99, 1 - 0.08 / height))
     for axis, heading in zip(axes, titles):
         axis.set_facecolor("white")
         axis.set_title(heading, fontsize=11, loc="left", fontweight="bold", pad=6)
@@ -75,31 +74,9 @@ def save(fig, path):
     plt.close(fig)
 
 
-def training_times(entries, path):
-    if not entries:
-        return
-    rows, groups = chart_rows([dict(e["scenario"], trials=e["trials"]) for e in entries])
-    fig, axes = canvas(rows, groups, [f"{name} · seconds" for name, _ in FRAMEWORKS.values()],
-                       "Training time · individual runs", legend=False)
-    maximum = 0
-    for axis, (key, (_, color)) in zip(axes, FRAMEWORKS.items()):
-        for y, row in rows:
-            times = [trial["wall_seconds"] for trial in row["trials"][key]]
-            low, high = min(times), max(times)
-            maximum = max(maximum, high)
-            axis.barh(y, statistics.median(times), height=0.32, color=color, alpha=0.25)
-            axis.hlines(y, low, high, color=color, lw=2)
-            axis.scatter(times, [y] * len(times), color=color, s=12, zorder=3)
-            label = f"{low:.2f}–{high:.2f}" if len(times) > 1 else f"{low:.2f}"
-            axis.annotate(label, (high, y), (4, 0), textcoords="offset points", va="center", fontsize=8.5)
-    for axis in axes:
-        axis.set_xlim(0, maximum * 1.30)
-    save(fig, path)
-
-
-def paired_metrics(entries, columns, path, title):
+def paired_metrics(entries, columns, path, title, *, show_range=False):
     rows, groups = chart_rows(entries)
-    fig, axes = canvas(rows, groups, [heading for _, heading in columns], title, legend=True)
+    fig, axes = canvas(rows, groups, [heading for _, heading in columns], title)
     for axis, (metric, _) in zip(axes, columns):
         maximum = 0
         for y, row in rows:
@@ -108,29 +85,44 @@ def paired_metrics(entries, columns, path, title):
                 if value is None:
                     axis.text(0, y + offset, "n/a", va="center", color=color, fontsize=8)
                     continue
-                maximum = max(maximum, value)
-                axis.barh(y + offset, value, height=0.32, color=color)
-                axis.annotate(f"{value:.2f}", (value, y + offset), (3, 0),
+                row_y = y + offset
+                axis.barh(row_y, value, height=0.32, color=color)
+                label_x = value
+                if show_range:
+                    low, high = row[key]["range"]
+                    axis.hlines(row_y, low, high, color="#263742", linewidth=1)
+                    axis.vlines([low, high], row_y - 0.07, row_y + 0.07, color="#263742", linewidth=1)
+                    label_x = high
+                maximum = max(maximum, label_x)
+                axis.annotate(f"{value:.2f}", (label_x, row_y), (3, 0),
                               textcoords="offset points", va="center", fontsize=8)
         axis.set_xlim(0, maximum * 1.23 if maximum else 1)
     save(fig, path)
 
 
 def training_charts(training, output):
-    training_times(training, output / "trial-repeatability.png")
+    if not training:
+        return
     train_rows = []
+    memory_rows = []
     for entry in training:
         row = dict(entry["scenario"])
         for key in FRAMEWORKS:
+            times = [trial["wall_seconds"] for trial in entry["trials"][key]]
             resources = entry["summary"][key].get("resources", {})
             row[key] = {
                 name: gib((resources.get(metric) or {}).get("median"))
                 for name, metric in (("ram", "peak_rss_bytes"), ("vram", "peak_gpu_dedicated_bytes"))
             }
-        if any(value is not None for key in FRAMEWORKS for value in row[key].values()):
-            train_rows.append(row)
-    if train_rows:
-        paired_metrics(train_rows, MEMORY, output / "training-memory.png", "Training memory")
+            row[key]["seconds"] = statistics.median(times)
+            row[key]["range"] = (min(times), max(times))
+        train_rows.append(row)
+        if any(row[key][metric] is not None for key in FRAMEWORKS for metric, _ in MEMORY):
+            memory_rows.append(row)
+    paired_metrics(train_rows, [("seconds", "Median wall time · seconds (whiskers show min–max)")], output / "trial-repeatability.png",
+                   "Training time", show_range=True)
+    if memory_rows:
+        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory")
 
 
 def comparison_charts(training, inference, output):
