@@ -3037,5 +3037,1087 @@
     "peak_named_atlas_cpu_percent_of_machine": 31.498220969234325,
     "peak_named_atlas_gpu_engine_percent": 0,
     "scope": "Counter deltas for processes with atlas in the name, on Windows, during later controls. Not a continuous instrument for the main matrix."
+  },
+  "followup_detection_and_segmentation": {
+    "source": {
+      "revision": "f741d0c027118e6952af1fcb7c4ab4c17fed6e14",
+      "checkout_describe": "v0.1.0-25-gf741d0c",
+      "dirty": false,
+      "native_version": "montgomery 0.1.0",
+      "native_binary_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
+      "cargo_lock_sha256": "dedc94bb568d1590927cc6b1fe009ff43462426936b9cbbe30131d540e3ee1a2",
+      "build_command": "cargo build --locked --release --features training -j 4",
+      "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+      "dependencies": {
+        "burn": "0.23.0-pre.1",
+        "burn-wgpu": "0.23.0-pre.1",
+        "cubecl": "0.12.0-pre.1",
+        "cubek": "0.4.0-pre.1",
+        "wgpu": "30.0.1"
+      },
+      "benchmark_tag": "benchmarks/training-2026-12-02-loss-optimizations",
+      "cargo_lock_git_blob_sha256": "50c8873a44f80751288f37dc6071b0ce1face402901c752b4c062d5e9707bb88"
+    },
+    "previous_source": "2e1153d670de1afc9cc8b560e1f20286c386218c",
+    "method": "One untimed prime and one timed unprofiled CLI launch per framework, build and workload. Serial RTX 5080 runs with the same inputs and CubeCL named cache, FP32 tensors, batch 2, four workers, three epochs and full configured checkpointing. Wall time includes process startup and shutdown. Earlier primes may populate the named cache. No resource sampler in timed trials.",
+    "reference": "Ultralytics 8.4.117, torch 2.11.0+cu130",
+    "trial_order": "1280 segmentation followed by 640 detection; original branch then Ultralytics for each, then the new branch in the same workload order.",
+    "loss_comparison": "Format v5 omits Ultralytics L1/semantic loss for YOLO26. Format v6 keeps all reported native components. The two frameworks report different dual-head diagnostics.",
+    "tal_oracle": {
+      "revision": "461196cf09175b64c9b9bd8babebf081c0540520",
+      "comparisons": 768,
+      "ownership_differences": 0,
+      "max_abs_error": 2.39e-07,
+      "tie_policy": "Native picks the lower anchor index for equal metrics. The ordering of PyTorch topk ties is unspecified."
+    },
+    "gpu_cpu_criterion_check": {
+      "device": "RTX 5080 WGPU vs Flex",
+      "cases": "batch 2, 8 classes, 6 anchors; direct and 16-bin DFL, with empty and nonempty batches",
+      "same_positive_owners": true,
+      "max_abs_loss_or_gradient_difference": 7.6293945e-06
+    },
+    "confirmation": "Second warmed YOLO26n-seg 1280 comparison reversed the trial order, Montgomery then Ultralytics.",
+    "trials": [
+      {
+        "scenario": "yolov8n-detect",
+        "framework": "native",
+        "label": "before-prime",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\dep-pre1-artifacts\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolov8n.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "640",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolov8n-detect",
+          "--name",
+          "before-prime",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 15.08914559999539,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "5dd99f34cc7ed4e95c3fc508e737789219b0c65f48acaf33b28abbe14247ec53",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "961fc4a59ae346039fff0147abffd03af90218c78ca2aaa77f4bf6b365228ff0",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          13.173285,
+          14.493968,
+          11.28772
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolov8n-detect",
+        "framework": "native",
+        "label": "before-timed",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\dep-pre1-artifacts\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolov8n.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "640",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolov8n-detect",
+          "--name",
+          "before-timed",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 8.94572160000098,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "5dd99f34cc7ed4e95c3fc508e737789219b0c65f48acaf33b28abbe14247ec53",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "961fc4a59ae346039fff0147abffd03af90218c78ca2aaa77f4bf6b365228ff0",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          13.035425,
+          13.930624,
+          10.449789
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolov8n-detect",
+        "framework": "ultralytics",
+        "label": "before-prime",
+        "command": [
+          "<repo>\\tools\\.venv\\Scripts\\python.exe",
+          "<repo>\\tools\\bench_ultralytics_train.py",
+          "<repo>\\target\\yolov8n.pt",
+          "<repo>\\target\\performance-comparison\\data\\coco8.yaml",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\ultralytics\\yolov8n-detect",
+          "--name",
+          "before-prime",
+          "--task",
+          "detect",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "640",
+          "--workers",
+          "4",
+          "--seed",
+          "0"
+        ],
+        "wall_seconds": 17.919180800003232,
+        "framework_metadata": {
+          "ultralytics": "8.4.117",
+          "torch": "2.11.0+cu130",
+          "device": "NVIDIA GeForce RTX 5080",
+          "task": "detect",
+          "epochs": 3,
+          "batch": 2,
+          "imgsz": 640,
+          "workers": 4,
+          "seed": 0,
+          "amp": false,
+          "float32_matmul_precision": "highest",
+          "cudnn_conv_fp32_precision": "tf32",
+          "validation": false,
+          "forced_final_validation_disabled": true,
+          "checkpoints_remain_resumable": true,
+          "seconds": 15.500492600011057
+        },
+        "binary_sha256": null,
+        "cubecl_environment": null,
+        "loss_curve": [
+          8.850249999999999,
+          7.85155,
+          6.42572
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolov8n-detect",
+        "framework": "ultralytics",
+        "label": "before-timed",
+        "command": [
+          "<repo>\\tools\\.venv\\Scripts\\python.exe",
+          "<repo>\\tools\\bench_ultralytics_train.py",
+          "<repo>\\target\\yolov8n.pt",
+          "<repo>\\target\\performance-comparison\\data\\coco8.yaml",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\ultralytics\\yolov8n-detect",
+          "--name",
+          "before-timed",
+          "--task",
+          "detect",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "640",
+          "--workers",
+          "4",
+          "--seed",
+          "0"
+        ],
+        "wall_seconds": 17.541520899991156,
+        "framework_metadata": {
+          "ultralytics": "8.4.117",
+          "torch": "2.11.0+cu130",
+          "device": "NVIDIA GeForce RTX 5080",
+          "task": "detect",
+          "epochs": 3,
+          "batch": 2,
+          "imgsz": 640,
+          "workers": 4,
+          "seed": 0,
+          "amp": false,
+          "float32_matmul_precision": "highest",
+          "cudnn_conv_fp32_precision": "tf32",
+          "validation": false,
+          "forced_final_validation_disabled": true,
+          "checkpoints_remain_resumable": true,
+          "seconds": 14.996000099999947
+        },
+        "binary_sha256": null,
+        "cubecl_environment": null,
+        "loss_curve": [
+          8.850249999999999,
+          7.85155,
+          6.42572
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolov8n-detect",
+        "framework": "native",
+        "label": "after-prime",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\followup-build\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolov8n.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "640",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolov8n-detect",
+          "--name",
+          "after-prime",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 7.668641299998853,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "5dd99f34cc7ed4e95c3fc508e737789219b0c65f48acaf33b28abbe14247ec53",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          7.2467527,
+          7.677745,
+          6.3677473
+        ],
+        "loss_components": {
+          "train/box_loss": [
+            0.24640271,
+            0.28335208,
+            0.24290594
+          ],
+          "train/cls_loss": [
+            6.5823693,
+            6.077552,
+            4.9322534
+          ],
+          "train/dfl_loss": [
+            1.4050318,
+            1.6758854,
+            1.3865507
+          ]
+        },
+        "loss_reader_format": 6
+      },
+      {
+        "scenario": "yolov8n-detect",
+        "framework": "native",
+        "label": "after-timed",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\followup-build\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolov8n.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "640",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolov8n-detect",
+          "--name",
+          "after-timed",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 5.094346300000325,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "5dd99f34cc7ed4e95c3fc508e737789219b0c65f48acaf33b28abbe14247ec53",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          7.5270762,
+          8.364443,
+          6.490288
+        ],
+        "loss_components": {
+          "train/box_loss": [
+            0.25854218,
+            0.31875578,
+            0.2676619
+          ],
+          "train/cls_loss": [
+            6.6860013,
+            6.374636,
+            4.4323926
+          ],
+          "train/dfl_loss": [
+            1.4966729,
+            1.8576379,
+            1.511085
+          ]
+        },
+        "loss_reader_format": 6
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "native",
+        "label": "before-prime",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\dep-pre1-artifacts\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolo26n-seg.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolo26n-segment-1280px",
+          "--name",
+          "before-prime",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 55.71324440000171,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "b9fd072ab356e8923ca8d690423fd49aab2bcf35482e686570efb98c22c895e7",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "961fc4a59ae346039fff0147abffd03af90218c78ca2aaa77f4bf6b365228ff0",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          15.208281,
+          12.156135,
+          9.942791
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "native",
+        "label": "before-timed",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\dep-pre1-artifacts\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolo26n-seg.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolo26n-segment-1280px",
+          "--name",
+          "before-timed",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 22.60602329998801,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "b9fd072ab356e8923ca8d690423fd49aab2bcf35482e686570efb98c22c895e7",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "961fc4a59ae346039fff0147abffd03af90218c78ca2aaa77f4bf6b365228ff0",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          15.485456,
+          12.235414,
+          9.421502
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "ultralytics",
+        "label": "before-prime",
+        "command": [
+          "<repo>\\tools\\.venv\\Scripts\\python.exe",
+          "<repo>\\tools\\bench_ultralytics_train.py",
+          "<repo>\\target\\yolo26n-seg.pt",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\ultralytics\\yolo26n-segment-1280px",
+          "--name",
+          "before-prime",
+          "--task",
+          "segment",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--seed",
+          "0"
+        ],
+        "wall_seconds": 21.115275300006033,
+        "framework_metadata": {
+          "ultralytics": "8.4.117",
+          "torch": "2.11.0+cu130",
+          "device": "NVIDIA GeForce RTX 5080",
+          "task": "segment",
+          "epochs": 3,
+          "batch": 2,
+          "imgsz": 1280,
+          "workers": 4,
+          "seed": 0,
+          "amp": false,
+          "float32_matmul_precision": "highest",
+          "cudnn_conv_fp32_precision": "tf32",
+          "validation": false,
+          "forced_final_validation_disabled": true,
+          "checkpoints_remain_resumable": true,
+          "seconds": 18.911800599991693
+        },
+        "binary_sha256": null,
+        "cubecl_environment": null,
+        "loss_curve": [
+          11.133750000000001,
+          9.25339,
+          8.33157
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "ultralytics",
+        "label": "before-timed",
+        "command": [
+          "<repo>\\tools\\.venv\\Scripts\\python.exe",
+          "<repo>\\tools\\bench_ultralytics_train.py",
+          "<repo>\\target\\yolo26n-seg.pt",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\ultralytics\\yolo26n-segment-1280px",
+          "--name",
+          "before-timed",
+          "--task",
+          "segment",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--seed",
+          "0"
+        ],
+        "wall_seconds": 21.386335999995936,
+        "framework_metadata": {
+          "ultralytics": "8.4.117",
+          "torch": "2.11.0+cu130",
+          "device": "NVIDIA GeForce RTX 5080",
+          "task": "segment",
+          "epochs": 3,
+          "batch": 2,
+          "imgsz": 1280,
+          "workers": 4,
+          "seed": 0,
+          "amp": false,
+          "float32_matmul_precision": "highest",
+          "cudnn_conv_fp32_precision": "tf32",
+          "validation": false,
+          "forced_final_validation_disabled": true,
+          "checkpoints_remain_resumable": true,
+          "seconds": 18.853108499999507
+        },
+        "binary_sha256": null,
+        "cubecl_environment": null,
+        "loss_curve": [
+          11.133750000000001,
+          9.25339,
+          8.33157
+        ],
+        "loss_reader_format": 5
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "native",
+        "label": "after-prime",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\followup-build\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolo26n-seg.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolo26n-segment-1280px",
+          "--name",
+          "after-prime",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 31.52144209999824,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "b9fd072ab356e8923ca8d690423fd49aab2bcf35482e686570efb98c22c895e7",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          12.539125,
+          8.722599,
+          7.1606445
+        ],
+        "loss_components": {
+          "train/one_to_many_box_loss": [
+            0.29725614,
+            0.26669925,
+            0.21295258
+          ],
+          "train/one_to_many_cls_loss": [
+            9.302471,
+            4.9581475,
+            3.9808805
+          ],
+          "train/one_to_many_l1_loss": [
+            0.016071223,
+            0.013531413,
+            0.012195577
+          ],
+          "train/one_to_many_mask_loss": [
+            0.66158825,
+            0.53332037,
+            0.4223332
+          ],
+          "train/one_to_many_semantic_loss": [
+            0.08476211,
+            0.021384755,
+            0.021601966
+          ],
+          "train/one_to_one_box_loss": [
+            0.3067163,
+            0.26583114,
+            0.2451321
+          ],
+          "train/one_to_one_cls_loss": [
+            9.834165,
+            5.122354,
+            4.1282
+          ],
+          "train/one_to_one_l1_loss": [
+            0.017066155,
+            0.0137340585,
+            0.014936867
+          ],
+          "train/one_to_one_mask_loss": [
+            0.640972,
+            0.5383999,
+            0.4131549
+          ],
+          "train/one_to_one_semantic_loss": [
+            0.08476211,
+            0.021384755,
+            0.021601966
+          ]
+        },
+        "loss_reader_format": 6
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "native",
+        "label": "after-timed",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\followup-build\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolo26n-seg.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolo26n-segment-1280px",
+          "--name",
+          "after-timed",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 19.906707100002677,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "b9fd072ab356e8923ca8d690423fd49aab2bcf35482e686570efb98c22c895e7",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          12.25581,
+          8.494382,
+          6.890255
+        ],
+        "loss_components": {
+          "train/one_to_many_box_loss": [
+            0.30444393,
+            0.28341267,
+            0.2327834
+          ],
+          "train/one_to_many_cls_loss": [
+            9.116271,
+            4.512347,
+            3.4882915
+          ],
+          "train/one_to_many_l1_loss": [
+            0.016413184,
+            0.015411078,
+            0.014766236
+          ],
+          "train/one_to_many_mask_loss": [
+            0.6272516,
+            0.51460546,
+            0.4191749
+          ],
+          "train/one_to_many_semantic_loss": [
+            0.08490579,
+            0.022902757,
+            0.020159964
+          ],
+          "train/one_to_one_box_loss": [
+            0.28152794,
+            0.2901889,
+            0.2631626
+          ],
+          "train/one_to_one_cls_loss": [
+            10.069443,
+            4.813959,
+            3.318166
+          ],
+          "train/one_to_one_l1_loss": [
+            0.01575759,
+            0.016409473,
+            0.01661519
+          ],
+          "train/one_to_one_mask_loss": [
+            0.6191165,
+            0.50162745,
+            0.4120747
+          ],
+          "train/one_to_one_semantic_loss": [
+            0.08490579,
+            0.022902757,
+            0.020159964
+          ]
+        },
+        "loss_reader_format": 6
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "native",
+        "label": "confirm",
+        "command": [
+          "<repo>\\target\\performance-comparison-522ac54\\followup-build\\release\\montgomery.exe",
+          "train",
+          "--model",
+          "<repo>\\target\\yolo26n-seg.bpk",
+          "--data",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--prefetch",
+          "2",
+          "--seed",
+          "0",
+          "--project",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\native\\yolo26n-segment-1280px",
+          "--name",
+          "confirm",
+          "--no-val",
+          "--no-export",
+          "--save-period",
+          "1"
+        ],
+        "wall_seconds": 20.030761000001803,
+        "framework_metadata": {
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "arithmetic": "backend-default",
+          "backend": "burn-wgpu",
+          "crate_version": "0.1.0",
+          "dataset_fingerprint": "b9fd072ab356e8923ca8d690423fd49aab2bcf35482e686570efb98c22c895e7",
+          "format": "montgomery-training-run-v1",
+          "references": {
+            "ultralytics": {
+              "commit": "461196cf0",
+              "license": "AGPL-3.0",
+              "version": "8.4.117"
+            },
+            "yolox": {
+              "license": "Apache-2.0",
+              "version": "0.1.1rc0"
+            }
+          },
+          "tensor_storage": "f32"
+        },
+        "binary_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
+        "cubecl_environment": "montgomery-chosen-pre1-4f28426",
+        "loss_curve": [
+          12.365072,
+          9.009166,
+          7.640593
+        ],
+        "loss_components": {
+          "train/one_to_many_box_loss": [
+            0.29683632,
+            0.30020174,
+            0.24311313
+          ],
+          "train/one_to_many_cls_loss": [
+            9.338178,
+            5.0431604,
+            3.7602527
+          ],
+          "train/one_to_many_l1_loss": [
+            0.016282255,
+            0.017072262,
+            0.014120651
+          ],
+          "train/one_to_many_mask_loss": [
+            0.63248795,
+            0.5394258,
+            0.44559225
+          ],
+          "train/one_to_many_semantic_loss": [
+            0.0843013,
+            0.021819517,
+            0.021097718
+          ],
+          "train/one_to_one_box_loss": [
+            0.29126582,
+            0.28545246,
+            0.2698786
+          ],
+          "train/one_to_one_cls_loss": [
+            10.261416,
+            5.269736,
+            4.243977
+          ],
+          "train/one_to_one_l1_loss": [
+            0.015992105,
+            0.015895803,
+            0.016278284
+          ],
+          "train/one_to_one_mask_loss": [
+            0.6228122,
+            0.53957784,
+            0.44774142
+          ],
+          "train/one_to_one_semantic_loss": [
+            0.0843013,
+            0.021819517,
+            0.021097718
+          ]
+        },
+        "loss_reader_format": 6
+      },
+      {
+        "scenario": "yolo26n-segment-1280px",
+        "framework": "ultralytics",
+        "label": "confirm",
+        "command": [
+          "<repo>\\tools\\.venv\\Scripts\\python.exe",
+          "<repo>\\tools\\bench_ultralytics_train.py",
+          "<repo>\\target\\yolo26n-seg.pt",
+          "<repo>\\target\\performance-comparison\\data\\coco8-seg.yaml",
+          "<repo>\\target\\performance-comparison-522ac54\\followup\\runs\\ultralytics\\yolo26n-segment-1280px",
+          "--name",
+          "confirm",
+          "--task",
+          "segment",
+          "--epochs",
+          "3",
+          "--batch",
+          "2",
+          "--imgsz",
+          "1280",
+          "--workers",
+          "4",
+          "--seed",
+          "0"
+        ],
+        "wall_seconds": 20.55871839998872,
+        "framework_metadata": {
+          "ultralytics": "8.4.117",
+          "torch": "2.11.0+cu130",
+          "device": "NVIDIA GeForce RTX 5080",
+          "task": "segment",
+          "epochs": 3,
+          "batch": 2,
+          "imgsz": 1280,
+          "workers": 4,
+          "seed": 0,
+          "amp": false,
+          "float32_matmul_precision": "highest",
+          "cudnn_conv_fp32_precision": "tf32",
+          "validation": false,
+          "forced_final_validation_disabled": true,
+          "checkpoints_remain_resumable": true,
+          "seconds": 17.864310500008287
+        },
+        "binary_sha256": null,
+        "cubecl_environment": null,
+        "loss_curve": [
+          11.715290000000001,
+          9.677079999999998,
+          8.71792
+        ],
+        "loss_components": {
+          "train/box_loss": [
+            2.47261,
+            2.33509,
+            2.12999
+          ],
+          "train/seg_loss": [
+            4.60184,
+            4.23574,
+            3.71624
+          ],
+          "train/cls_loss": [
+            4.0593,
+            2.68256,
+            2.48534
+          ],
+          "train/l1_loss": [
+            0.04518,
+            0.04037,
+            0.034
+          ],
+          "train/sem_loss": [
+            0.53636,
+            0.38332,
+            0.35235
+          ]
+        },
+        "loss_reader_format": 6
+      }
+    ]
   }
 }

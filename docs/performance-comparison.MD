@@ -1,6 +1,17 @@
 # Montgomery vs Ultralytics training performance
 
-This RTX 5080 benchmark measures the time from launching the training command through three epochs and the final resumable checkpoint. Each row also has a separately sampled peak for process-tree RAM and dedicated GPU memory.
+This RTX 5080 benchmark measures the time from launching the training command through three epochs and the final resumable checkpoint. The full 21-workload matrix also includes separately sampled peaks for process-tree RAM and dedicated GPU memory.
+
+## Follow-up on the published branch
+
+These two RTX 5080 workloads exercise the classic DFL detector and the dual-head segmentation model. Each cell is one warmed, unprofiled three-epoch command, including startup and resumable checkpoints. All runs used the same batch size, images, input resolution and precision settings as the December matrix.
+
+| Workload | Previous branch | Revised branch | Ultralytics, same session | Change from previous branch |
+| --- | ---: | ---: | ---: | ---: |
+| YOLOv8n detection, 640 px | 8.95 s | 5.09 s | 17.54 s | -43.1% |
+| YOLO26n segmentation, 1280 px | 22.61 s | 19.91 s | 21.39 s | -11.9% |
+
+The previous branch is tagged `benchmarks/training-2026-12-02-optimized`. The revised branch is tagged `benchmarks/training-2026-12-02-loss-optimizations` at `f741d0c`. A second warmed segmentation comparison in reverse order took 20.03 s for Montgomery and 20.56 s for Ultralytics. Across both trials the medians were 19.97 s and 20.97 s. The two Ultralytics medians in the full matrix were 12.00 s and 16.25 s respectively. The difference between sessions matters when interpreting these short runs. Each workload received a prime before timing. The named cache was shared between compatible builds, so prime times depend on what was already cached. Validation and memory sampling were disabled during timing. [Exact commands, binary hashes and prime times](assets/training-benchmark-controls.json)
 
 ## Change since September 2026
 
@@ -39,7 +50,7 @@ After Atlas stopped, the original executable still took 23.25 seconds. Rebuildin
 | December main, timed median | 23.18 | 63.88 |
 | Isolated Windows fix, first / warmed | 47.57 / 2.15 | 105.12 / 32.99 |
 | Burn 0.23.0-pre.2, first / warmed | 203.97 / 2.55 | 289.31 / 17.47 |
-| **Branch pin, Burn 0.23.0-pre.1, first / warmed** | **32.51 / 2.05** | Unmeasured |
+| **Branch pin, Burn 0.23.0-pre.1, first / warmed** | **32.51 / 2.05** | 55.71 / 22.61 (follow-up) |
 
 The branch pins Burn `0.23.0-pre.1` and CubeCL `0.12.0-pre.1`. This upstream release contains the cache fix and retains the earlier matrix-multiplication tuner. Its first classification run took 32.51 s and the next took 2.05 s, 11.3× faster than December main’s median. Pre.2 also recovered warm performance, but initializing a new cache took 203.97 s for classification. These targeted controls used one first run and one warmed run per cell, except the isolated classification fix, whose warm value is the median of two runs. First runs include any compilation and tuning for kernels missing from that build’s named cache.
 
@@ -115,13 +126,19 @@ The nine points of comparison in the trial chart cover YOLOv8n, YOLO11n and YOLO
 
 - **Segmentation batch preparation.** An overlap mask stores one owner per pixel. One pass now fills dense instance masks, semantic classes and coverage. The previous loop reconstructed and rescanned one temporary image per object. At batch 2 and a 320 × 320 mask resolution, eight objects per image took 2.31 ms before and 0.62 ms after. With 32 objects it fell from 17.04 to 1.12 ms. All six CPU cases produced bit-identical outputs. These timings cover just mask collation. [Measurements](assets/training-benchmark-controls.json)
 - **Image and polygon preprocessing.** The loader consumes the RGB buffer, swaps red and blue in place, and reuses the buffer when the size already matches. Polygon rasterization reuses one scanline buffer, fills contiguous spans, and thresholds resized masks in place. These changes avoid full-image temporaries before the GPU sees a batch.
-- **Assignment and loss preparation.** TAL keeps the bounded top-k candidates and resolves ownership in a single result vector. Across 24,576 generated cases against the original implementation, match order, score bits and errors were identical. YOLO26 also skips a DFL target it never consumes, avoiding 2.05 MiB of host allocation per dual-head update at batch 2 and 1280 px.
+- **Detector assignment.** Only classes present in a batch cross from the GPU to the host. At 1280 px and batch 2, copying all 80 classes took 20.51 MiB per head. The seven classes in these fixtures put the new upper bound at 1.80 MiB per head. Empty batches copy zero score bytes. Classification BCE still trains every class.
+- **Classic DFL.** The 16-bin regression loss now works on matched anchors. Each match uploads 256 bytes of weighted targets and 16 bytes of indices. The old 1280 px target occupied 16.41 MiB per head at batch 2. Tests compare all logit gradients with a dense reference.
+- **GPU synchronization.** Training now waits after backward only when profiling. The trainer still checks finite losses before each update and bounds the optimizer/EMA queue at the end of each step.
+
+### Training correctness
+
+The earlier tag reproduced its previous TAL implementation on 24,576 generated inputs. The revised branch instead checks target assignment against the pinned Ultralytics implementation. It uses CIoU, expands small candidate regions, resolves ownership before normalizing scores and retains one final anchor per target for the one-to-one head. An independent CPU comparison matched foreground indices and owners in 768 trials, with a maximum score or overlap difference of 2.39 × 10⁻⁷. Montgomery chooses the lower anchor index for tied scores. PyTorch leaves that ordering unspecified. [Pinned assigner](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/tal.py)
+
+The revised detector averages four DFL sides, measures normalized YOLO26 side errors in pixels, and matches the reference gradients for coincident box edges. YOLOv10 and YOLO26 train with the same decaying dual-head weights. Segmentation computes auxiliary BCE/Dice at the semantic head resolution with per-image, per-class reduction and branch-specific foreground checks. Detection and segmentation scale backward by the actual microbatch size while reporting the unscaled loss. These corrections change the objective relative to the previous native tag. On the RTX 5080, four direct and DFL loss checks agreed with the Flex CPU backend on all positive anchors. The largest absolute difference across loss values and raw-logit gradients was 7.63 ? 10??. Timing differences combine changes to the objective and implementation. Convergence and validation accuracy require separate measurements. [Pinned losses](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/loss.py)
 
 ### Remaining opportunities
 
-The largest identified GPU-to-CPU copy is in detector assignment. At batch 2 and 1280 px, 80 class scores for 33,600 anchors amount to 20.51 MiB per head. The benchmark fixtures contain seven distinct classes in total, so gathering only classes present in a batch could reduce this to at most 1.80 MiB per head. The gather needs its own timing and tests for class IDs, empty batches and tie ordering. Other candidates include uploading RGB as bytes before normalization and compacting the 16-bin DFL targets for classic detectors. Their end-to-end effects are unmeasured.
-
-The runs measure speed and memory. In addition to differing warm-up schedules, the native classic DFL sums four side losses where the pinned Ultralytics loss averages them. The native YOLO26 distance loss also lacks the per-anchor stride factor in Ultralytics' image-size normalization. These existing differences affect gradients and deserve a separate numerical comparison. [Pinned Ultralytics loss](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/loss.py)
+The loader expands RGB bytes to FP32 before transfer. At batch 2 and 1280 px that is 37.5 MiB per batch, versus 9.38 MiB for RGB bytes. Device normalization and overlapping loader refills with GPU work are candidates for a sustained-throughput benchmark. Their end-to-end effects are unmeasured.
 
 ## Results and reproduction
 
@@ -135,4 +152,10 @@ Restore the weights and dataset inputs listed by SHA-256 in the December results
 
 ```console
 uv run --locked --project tools tools/benchmark_training.py --docs-matrix --output target/performance-comparison-rerun
+```
+
+To compare just the two follow-up workloads, check out `benchmarks/training-2026-12-02-loss-optimizations`, restore the same inputs, and run:
+
+```console
+uv run --locked --project tools tools/benchmark_training.py --scenario yolov8n-detect --scenario yolo26n-segment-1280px --repeats 1 --segmentation-repeats 2 --no-resource-monitor --output target/performance-comparison-followup
 ```
