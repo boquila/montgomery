@@ -78,7 +78,7 @@ impl Conv {
         if self.folded && !self.use_prepared_conv && self.conv.dilation == [1, 1] {
             let weight = self.conv.weight.val();
             let [outputs, channels, h, w] = weight.dims();
-            let pointwise = policy == inference::KernelPolicy::Detection
+            let pointwise = policy == inference::KernelPolicy::SpatialWithPointwise
                 && self.act
                 && self.conv.groups == 1
                 && self.conv.stride == [1, 1]
@@ -296,15 +296,19 @@ pub(crate) mod inference {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum KernelPolicy {
         Standard,
-        Detection,
-        InstanceSegmentation,
+        Spatial,
+        SpatialWithPointwise,
     }
 
-    impl From<crate::ModelTask> for KernelPolicy {
-        fn from(task: crate::ModelTask) -> Self {
-            match task {
-                crate::ModelTask::Detection => Self::Detection,
-                crate::ModelTask::Segmentation => Self::InstanceSegmentation,
+    impl From<crate::ModelId> for KernelPolicy {
+        fn from(model: crate::ModelId) -> Self {
+            // Only YOLO26n detection benefited consistently from packed 1×1 filters
+            // across rectangular inputs. Other spatial models keep Burn's 1×1 path.
+            if model == crate::ModelId::Yolo26N {
+                return Self::SpatialWithPointwise;
+            }
+            match model.task() {
+                crate::ModelTask::Detection | crate::ModelTask::Segmentation => Self::Spatial,
                 _ => Self::Standard,
             }
         }

@@ -634,8 +634,8 @@ mod tests {
         let values = (0..280).map(|i| (i % 23) as f32 * 0.125 - 1.0).collect();
         let input = Tensor::from_data(TensorData::new(values, [2, 4, 5, 7]), &device);
         let expected = block.forward(input.clone()).into_data();
-        block.prepare_for_inference(crate::models::KernelPolicy::Detection);
-        block.prepare_for_inference(crate::models::KernelPolicy::Detection);
+        block.prepare_for_inference(crate::ModelId::Yolov10N.into());
+        block.prepare_for_inference(crate::ModelId::Yolov10N.into());
         assert!(block.fused);
         let actual = block.forward(input).into_data();
         for (&a, &b) in actual

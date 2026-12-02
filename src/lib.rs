@@ -1341,7 +1341,7 @@ fn run_model_loader(
                     <$config>::default().init_with_classes(num_classes, device),
                     factory(),
                     device,
-                    |model| model.prepare_for_inference(model_id.task().into()),
+                    |model| model.prepare_for_inference(model_id.into()),
                 )?;
                 Ok($variant(Box::new(model)))
             }
