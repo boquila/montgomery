@@ -10,6 +10,11 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 
+if __package__:
+    from .plot_performance_comparison import training_charts
+else:
+    from plot_performance_comparison import training_charts
+
 
 NATIVE = "#33da72"
 ULTRA = "#0284c7"
@@ -273,116 +278,6 @@ def all_scenarios(entries: dict[str, dict], output: Path) -> None:
     finish(figure, output / "all-scenarios-speedup.png")
 
 
-def trial_ranges(entries: dict[str, dict], output: Path) -> None:
-    selected = [
-        entries[key]
-        for key in (f"{family}-{task}" for family in FAMILIES for task in TASKS)
-        if key in entries
-    ]
-    labels = []
-    for entry in selected:
-        scenario = entry["scenario"]
-        model = scenario["id"].split("-")[0].replace("yolov", "YOLOv").replace("yolo", "YOLO")
-        labels.append(f"{model} — {scenario['task'].title()} ({scenario['imgsz']} px)")
-
-    figure, axis = plt.subplots(figsize=(15, max(7.5, len(labels) * 0.62)))
-    offsets = {"native": -0.20, "ultralytics": 0.20}
-    styles = (
-        ("native", NATIVE, "Montgomery / Burn-WGPU"),
-        ("ultralytics", ULTRA, "Ultralytics / PyTorch-CUDA"),
-    )
-    for index, entry in enumerate(selected):
-        if index % 2 == 0:
-            axis.axhspan(index - 0.5, index + 0.5, color="#eef2f7", zorder=0)
-        medians = {framework: median(entry, framework) for framework, _, _ in styles}
-        axis.plot(
-            [medians["native"], medians["ultralytics"]],
-            [index + offsets["native"], index + offsets["ultralytics"]],
-            color="#cbd5e1",
-            linewidth=1.2,
-            zorder=1,
-        )
-        for framework, color, legend_label in styles:
-            row = index + offsets[framework]
-            samples = [float(trial["wall_seconds"]) for trial in entry["trials"][framework]]
-            sample_median = medians[framework]
-            axis.plot(
-                [min(samples), max(samples)],
-                [row, row],
-                color=color,
-                linewidth=4,
-                alpha=0.5,
-                solid_capstyle="round",
-                zorder=2,
-            )
-            axis.scatter(
-                samples,
-                [row] * len(samples),
-                color=color,
-                edgecolor="white",
-                linewidth=0.7,
-                s=42,
-                alpha=0.75,
-                zorder=3,
-            )
-            axis.scatter(
-                [sample_median],
-                [row],
-                color=color,
-                edgecolor=TEXT,
-                linewidth=0.9,
-                marker="D",
-                s=66,
-                label=legend_label if index == 0 else None,
-                zorder=4,
-            )
-            axis.annotate(
-                f"{sample_median:.2f}s",
-                (sample_median, row),
-                xytext=(-7, -6) if framework == "native" else (7, 6),
-                textcoords="offset points",
-                ha="right" if framework == "native" else "left",
-                va="center",
-                color=TEXT,
-                fontsize=8.5,
-                fontweight="bold",
-                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.78, "pad": 0.8},
-            )
-
-    axis.set_yticks(range(len(labels)), labels)
-    axis.set_ylim(len(labels) - 0.45, -0.55)
-    axis.set_xlabel("External command wall time (seconds; lower is better)")
-    axis.grid(axis="x")
-    axis.grid(axis="y", visible=False)
-    axis.spines[["top", "right", "left"]].set_visible(False)
-    axis.tick_params(axis="y", length=0, pad=8)
-    handles, legend_labels = axis.get_legend_handles_labels()
-    figure.legend(
-        handles,
-        legend_labels,
-        frameon=False,
-        ncol=2,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.925),
-    )
-    figure.suptitle(
-        "Trial repeatability",
-        x=0.04,
-        y=0.99,
-        ha="left",
-        fontsize=20,
-        fontweight="bold",
-    )
-    figure.text(
-        0.04,
-        0.945,
-        "Each workload is one aligned row. Circles are trials, diamonds are medians, and thick lines span min–max.",
-        color="#475569",
-        fontsize=10,
-    )
-    finish(figure, output / "trial-repeatability.png", rect=(0, 0.02, 1, 0.87))
-
-
 def convergence(entries: dict[str, dict], output: Path) -> None:
     figure, axes = plt.subplots(1, 3, figsize=(14, 4.8))
     found = False
@@ -522,7 +417,7 @@ def main() -> None:
         "resolution-vram.png",
     )
     all_scenarios(entries, args.output)
-    trial_ranges(entries, args.output)
+    training_charts([entry for entry in entries.values() if entry["scenario"]["group"] in {"family-task", "resolution"}], args.output)
     convergence(entries, args.output)
     first_vs_warm(entries, args.output)
     effective_throughput(entries, args.output)
