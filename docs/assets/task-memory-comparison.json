@@ -8,12 +8,14 @@
   "tags": {
     "training": "benchmarks/training-2026-12-02-loss-optimizations",
     "inference": "benchmarks/inference-2026-12-02-dense-maps",
-    "dense_gpu_inference": "benchmarks/inference-2026-12-02-dense-gpu"
+    "dense_gpu_inference": "benchmarks/inference-2026-12-02-dense-gpu",
+    "dense_replay_inference": "benchmarks/inference-2026-12-02-dense-replay"
   },
   "revisions": {
     "training_and_previous_dense": "f741d0c027118e6952af1fcb7c4ab4c17fed6e14",
     "revised_dense": "4ae5768a93df800dff952785e211e2f0610c13e8",
-    "dense_gpu_inference": "2e8e766e7889a79477f816e593d1678421e23a94"
+    "dense_gpu_inference": "2e8e766e7889a79477f816e593d1678421e23a94",
+    "dense_replay_inference": "b0cdb8149a8b17b45735c673a2e15f2634bf5754"
   },
   "training_executable_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
   "cubecl_environment": "montgomery-chosen-pre1-4f28426",
@@ -3680,6 +3682,660 @@
         "unit_convolutions": 6
       },
       "changed_activations": 28
+    }
+  },
+  "dense_replay_inference": {
+    "tag": "benchmarks/inference-2026-12-02-dense-replay",
+    "commit": "b0cdb8149a8b17b45735c673a2e15f2634bf5754",
+    "previous": "2e8e766e7889a79477f816e593d1678421e23a94",
+    "ultralytics_commit": "461196cf09175b64c9b9bd8babebf081c0540520",
+    "backend": {
+      "native": "Burn 0.23.0-pre.1, CubeCL 0.12.0-pre.1, Vulkan on RTX 5080",
+      "ultralytics": "8.4.117, PyTorch 2.11.0+cu130, cuDNN 91900, convolution TF32 allowed with half=False",
+      "rustc": "1.100.0 (0ef1bc386 2026-11-09)"
+    },
+    "method": "YOLO26n, batch one, eight predecoded COCO8 photos in inference_inputs order. The public Rust GPU predictor uses Vulkan. Ultralytics uses PyTorch CUDA. FP32 inputs and full-size host outputs. Each fresh process primes all eight images once, then times two ordered passes. Timing runs exclude process startup, decoding and file writes. Priming times are included separately. Memory sampled every 100 ms in separate launches using the same inputs and workload. Windows desktop under normal shared machine load. No benchmark process overlapped another.",
+    "tasks": {
+      "yolo26n-sem": {
+        "native": {
+          "runs": [
+            {
+              "times_ms": [
+                4.2417,
+                3.9965,
+                4.1682999999999995,
+                3.8129,
+                4.2596,
+                4.1184,
+                4.1353,
+                17.6434,
+                4.175,
+                4.3952,
+                4.0564,
+                4.1164000000000005,
+                4.1425,
+                4.0442,
+                3.9972999999999996,
+                4.023
+              ],
+              "median_ms": 4.12685,
+              "priming_ms": [
+                1844.0472,
+                811.4816999999999,
+                17.9981,
+                6.8168999999999995,
+                136.2945,
+                17.437,
+                18.6887,
+                20.1095
+              ],
+              "weights_sha256": "2fac1184f06a83494d8aa4631a2e38962a0e97fd9c0a89da4f74f4d6d31e0919",
+              "exe_sha256": "2ae640b1ac5ef115a32fc8d4d4d86e327df2186a0f6ece566619179272aac817"
+            },
+            {
+              "times_ms": [
+                4.2205,
+                4.4561,
+                3.8834999999999997,
+                3.7219,
+                4.17,
+                4.1008,
+                4.0124,
+                17.8444,
+                4.123500000000001,
+                4.431,
+                3.9658999999999995,
+                3.8205999999999998,
+                4.5369,
+                4.233899999999999,
+                4.0895,
+                4.2562
+              ],
+              "median_ms": 4.146750000000001,
+              "priming_ms": [
+                1849.6414,
+                808.5515,
+                17.715700000000002,
+                6.6446,
+                150.7358,
+                17.5468,
+                18.4894,
+                21.3021
+              ],
+              "weights_sha256": "2fac1184f06a83494d8aa4631a2e38962a0e97fd9c0a89da4f74f4d6d31e0919",
+              "exe_sha256": "2ae640b1ac5ef115a32fc8d4d4d86e327df2186a0f6ece566619179272aac817"
+            }
+          ],
+          "median_ms": 4.1294,
+          "p95_ms": 10.434824999999991,
+          "peak_memory": {
+            "schema": "montgomery-process-resources-v1",
+            "sampling": {
+              "interval_ms": 100.0,
+              "effective_interval_ms": 100.00636666672742,
+              "interval_semantics": "target sample start-to-start interval",
+              "duration_seconds": 3.50225250000949,
+              "sample_count": 35,
+              "scheduled_sample_count": 34,
+              "monitoring_errors": []
+            },
+            "process_tree": {
+              "memory_scope": "root process plus recursive descendants, sampled simultaneously",
+              "private_metric": "private_bytes",
+              "samples_with_processes": 34,
+              "peak_process_count": 1,
+              "peak_rss_bytes": 463798272,
+              "peak_private_bytes": 904392704
+            },
+            "gpu": {
+              "available": true,
+              "provider": "windows-pdh",
+              "description": "Windows GPU Process Memory counters; dedicated bytes are VRAM and shared bytes are system memory mapped for GPU use",
+              "per_process_attribution": "reported by Windows counter instance PID",
+              "samples_succeeded": 34,
+              "peak_dedicated_bytes": 414511104,
+              "peak_shared_bytes": 117858304,
+              "initialization_note": null,
+              "provider_warnings": [],
+              "sampling_errors": []
+            },
+            "processes": [
+              {
+                "pid": 24476,
+                "name": "bench_dense_predict.exe",
+                "role": "root",
+                "peak_rss_bytes": 463798272,
+                "peak_private_bytes": 904392704,
+                "peak_gpu_dedicated_bytes": 414511104,
+                "peak_gpu_shared_bytes": 117858304
+              }
+            ]
+          }
+        },
+        "ultralytics": {
+          "runs": [
+            {
+              "times_ms": [
+                5.772899996372871,
+                5.135799990966916,
+                6.853600003523752,
+                5.048999999416992,
+                5.358099995646626,
+                5.283199992845766,
+                5.13890000001993,
+                5.426899995654821,
+                5.694400009815581,
+                5.145699993590824,
+                5.128300006617792,
+                5.117799999425188,
+                5.539099991437979,
+                5.264299994450994,
+                5.310299995471723,
+                5.609800005913712
+              ],
+              "median_ms": 5.296749994158745,
+              "priming_ms": [
+                1272.9870000039227,
+                24.677900000824593,
+                5.361999996239319,
+                5.098299996461719,
+                17.590200004633516,
+                5.493000004207715,
+                5.307400002493523,
+                17.43680000072345
+              ],
+              "weights_sha256": "f3f293cca764de1f93044030d8d5612de9c5ffbf37c9c8ea1b69418b73038999",
+              "exe_sha256": null
+            },
+            {
+              "times_ms": [
+                5.807399997138418,
+                5.100299997138791,
+                5.5954999988898635,
+                4.923899992718361,
+                5.39310000021942,
+                5.302500008838251,
+                5.423499998869374,
+                7.144000002881512,
+                6.988299996010028,
+                6.43090000085067,
+                5.4066000011516735,
+                5.067699996288866,
+                5.348000006051734,
+                5.288400003337301,
+                5.342200005543418,
+                5.403999995905906
+              ],
+              "median_ms": 5.398549998062663,
+              "priming_ms": [
+                1293.38230000576,
+                25.866099997074343,
+                5.33230000291951,
+                5.119199995533563,
+                17.690599997877143,
+                5.421800000476651,
+                5.306100007146597,
+                16.5123000042513
+              ],
+              "weights_sha256": "f3f293cca764de1f93044030d8d5612de9c5ffbf37c9c8ea1b69418b73038999",
+              "exe_sha256": null
+            }
+          ],
+          "median_ms": 5.35305000084918,
+          "p95_ms": 6.914215000142576,
+          "peak_memory": {
+            "schema": "montgomery-process-resources-v1",
+            "sampling": {
+              "interval_ms": 100.0,
+              "effective_interval_ms": 100.04096764682532,
+              "interval_semantics": "target sample start-to-start interval",
+              "duration_seconds": 3.493030199999339,
+              "sample_count": 36,
+              "scheduled_sample_count": 35,
+              "monitoring_errors": []
+            },
+            "process_tree": {
+              "memory_scope": "root process plus recursive descendants, sampled simultaneously",
+              "private_metric": "private_bytes",
+              "samples_with_processes": 35,
+              "peak_process_count": 2,
+              "peak_rss_bytes": 1470083072,
+              "peak_private_bytes": 3383005184
+            },
+            "gpu": {
+              "available": true,
+              "provider": "windows-pdh",
+              "description": "Windows GPU Process Memory counters; dedicated bytes are VRAM and shared bytes are system memory mapped for GPU use",
+              "per_process_attribution": "reported by Windows counter instance PID",
+              "samples_succeeded": 35,
+              "peak_dedicated_bytes": 590905344,
+              "peak_shared_bytes": 85983232,
+              "initialization_note": null,
+              "provider_warnings": [],
+              "sampling_errors": []
+            },
+            "processes": [
+              {
+                "pid": 12072,
+                "name": "python.exe",
+                "role": "descendant",
+                "peak_rss_bytes": 1465888768,
+                "peak_private_bytes": 3382153216,
+                "peak_gpu_dedicated_bytes": 590905344,
+                "peak_gpu_shared_bytes": 85983232
+              },
+              {
+                "pid": 28240,
+                "name": "python.exe",
+                "role": "root",
+                "peak_rss_bytes": 4194304,
+                "peak_private_bytes": 851968,
+                "peak_gpu_dedicated_bytes": null,
+                "peak_gpu_shared_bytes": null
+              }
+            ]
+          }
+        },
+        "outputs_vs_ultralytics": [
+          {
+            "input": "000000000009.png",
+            "pixels": 307200,
+            "native_sha256": "fde474eee58af295f35e31176b186bcbbe98b772179411a2c78dd05dad136f1a",
+            "ultralytics_sha256": "211c032f1d75e5eedc20a867c0ca7a3319b71f8c374c33f4a6e2a4a2769db942",
+            "changed": 782
+          },
+          {
+            "input": "000000000025.png",
+            "pixels": 272640,
+            "native_sha256": "18e1263d8cedf62af994a379d80d4b385dcd82dc97bad836aa77d199f20edf17",
+            "ultralytics_sha256": "6d148fd85f289679c2197a3ab6baba00206d438efb9778260c51976929a0310f",
+            "changed": 212
+          },
+          {
+            "input": "000000000030.png",
+            "pixels": 273920,
+            "native_sha256": "aa607a7db0999611078d92c7c64985ae0698a40c5bf9b19bd483232a4801a091",
+            "ultralytics_sha256": "ec329d2779972295314e45a4a739084bcd23bebed1edac7fc570e743e2dcf076",
+            "changed": 1462
+          },
+          {
+            "input": "000000000034.png",
+            "pixels": 272000,
+            "native_sha256": "47e38a347246662c81c3ad73c249564be433c17adecdfe42f29cd6fe4f98fab5",
+            "ultralytics_sha256": "632aca5d9fc920bd77617fed2ea974d1c6c1995ce5275314bddc3e70d8354ce3",
+            "changed": 317
+          },
+          {
+            "input": "000000000036.png",
+            "pixels": 307840,
+            "native_sha256": "26b4411fc89c8410d95125e60fafac21b46053c52c37539b0349c9631bf93a73",
+            "ultralytics_sha256": "15a009d3d7a7cbd3ed6d7caca22c785105f68bb30cb1a3cdb48c45b2a5efff64",
+            "changed": 1015
+          },
+          {
+            "input": "000000000042.png",
+            "pixels": 305920,
+            "native_sha256": "90b8a8a4a893f229e078498570df213037030777c8748ac2fc195b281a28bab0",
+            "ultralytics_sha256": "a08ac2bc0797e8132580313f45710e33f349a794cd9a7b6532ce05e1ac5a4113",
+            "changed": 2625
+          },
+          {
+            "input": "000000000049.png",
+            "pixels": 190500,
+            "native_sha256": "4730eacd2485d2d52925ca9bd69f8f14291bdf49a0d21e27da6137eceb4e9073",
+            "ultralytics_sha256": "c04dc875a336ffaed7426d52826c4d4825840b94a901c10ba40e95475c2c2eb0",
+            "changed": 226
+          },
+          {
+            "input": "000000000061.png",
+            "pixels": 312320,
+            "native_sha256": "57e7c0f6e1bcb42569fe93c64133dbd8f8a8ae58b428a2f774e5519c402bf81a",
+            "ultralytics_sha256": "7e58718a12b605b991e505cd6d159bee307f91fc744d1fd2ac911d2bbe0e1606",
+            "changed": 105
+          }
+        ],
+        "paired_map_parity": {
+          "tagged": {
+            "pixels": 2242340,
+            "changed": 110,
+            "agreement": 0.9999509441030352
+          },
+          "ultralytics": {
+            "pixels": 2242340,
+            "changed": 6744,
+            "agreement": 0.9969924275533595
+          }
+        }
+      },
+      "yolo26n-depth": {
+        "native": {
+          "runs": [
+            {
+              "times_ms": [
+                10.9396,
+                5.7943,
+                10.258,
+                5.6141000000000005,
+                6.056500000000001,
+                5.9139,
+                5.8919999999999995,
+                9.7865,
+                5.8525,
+                6.1141,
+                11.562899999999999,
+                5.7586,
+                6.7099,
+                6.0298,
+                5.9956000000000005,
+                11.3985
+              ],
+              "median_ms": 6.043150000000001,
+              "priming_ms": [
+                2343.6944,
+                674.8543,
+                132.2806,
+                85.40559999999999,
+                179.53289999999998,
+                45.9106,
+                41.717400000000005,
+                70.69019999999999
+              ],
+              "weights_sha256": "1be9425de1b6770a3a19bcab99cba3b999b893647d7f01ca06a1ea950bd8a50b",
+              "exe_sha256": "2ae640b1ac5ef115a32fc8d4d4d86e327df2186a0f6ece566619179272aac817"
+            },
+            {
+              "times_ms": [
+                8.59,
+                5.8933,
+                9.4155,
+                6.0873,
+                6.5316,
+                6.2513000000000005,
+                6.704899999999999,
+                9.392199999999999,
+                6.347799999999999,
+                6.1677,
+                9.2452,
+                6.0676000000000005,
+                6.1370000000000005,
+                5.8829,
+                6.2763,
+                9.5047
+              ],
+              "median_ms": 6.312049999999999,
+              "priming_ms": [
+                2415.1938,
+                614.654,
+                122.1353,
+                74.601,
+                153.88379999999998,
+                42.4737,
+                39.695800000000006,
+                59.9979
+              ],
+              "weights_sha256": "1be9425de1b6770a3a19bcab99cba3b999b893647d7f01ca06a1ea950bd8a50b",
+              "exe_sha256": "2ae640b1ac5ef115a32fc8d4d4d86e327df2186a0f6ece566619179272aac817"
+            }
+          ],
+          "median_ms": 6.2095,
+          "p95_ms": 11.146105,
+          "peak_memory": {
+            "schema": "montgomery-process-resources-v1",
+            "sampling": {
+              "interval_ms": 100.0,
+              "effective_interval_ms": 100.02834680880311,
+              "interval_semantics": "target sample start-to-start interval",
+              "duration_seconds": 4.706428000004962,
+              "sample_count": 49,
+              "scheduled_sample_count": 48,
+              "monitoring_errors": []
+            },
+            "process_tree": {
+              "memory_scope": "root process plus recursive descendants, sampled simultaneously",
+              "private_metric": "private_bytes",
+              "samples_with_processes": 47,
+              "peak_process_count": 1,
+              "peak_rss_bytes": 489721856,
+              "peak_private_bytes": 1491337216
+            },
+            "gpu": {
+              "available": true,
+              "provider": "windows-pdh",
+              "description": "Windows GPU Process Memory counters; dedicated bytes are VRAM and shared bytes are system memory mapped for GPU use",
+              "per_process_attribution": "reported by Windows counter instance PID",
+              "samples_succeeded": 47,
+              "peak_dedicated_bytes": 804470784,
+              "peak_shared_bytes": 117858304,
+              "initialization_note": null,
+              "provider_warnings": [],
+              "sampling_errors": []
+            },
+            "processes": [
+              {
+                "pid": 7324,
+                "name": "bench_dense_predict.exe",
+                "role": "root",
+                "peak_rss_bytes": 489721856,
+                "peak_private_bytes": 1491337216,
+                "peak_gpu_dedicated_bytes": 804470784,
+                "peak_gpu_shared_bytes": 117858304
+              }
+            ]
+          }
+        },
+        "ultralytics": {
+          "runs": [
+            {
+              "times_ms": [
+                6.690799986245111,
+                6.323699999484234,
+                6.335800004308112,
+                6.194000001414679,
+                6.50350000069011,
+                6.445200007874519,
+                6.39610001235269,
+                6.510699997306801,
+                6.814699998358265,
+                11.178300002939068,
+                10.833899999852292,
+                10.930699994787574,
+                11.145399999804795,
+                10.927800001809373,
+                11.065799990319647,
+                11.157600005390123
+              ],
+              "median_ms": 6.752749992301688,
+              "priming_ms": [
+                1282.0560999971349,
+                29.692600000998937,
+                21.442800003569573,
+                6.418899996788241,
+                22.117700005765073,
+                6.565999996382743,
+                6.407399996533059,
+                22.01939999940805
+              ],
+              "weights_sha256": "befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9",
+              "exe_sha256": null
+            },
+            {
+              "times_ms": [
+                6.650499999523163,
+                6.2609000015072525,
+                6.209099999978207,
+                6.20859999617096,
+                6.4504000038141385,
+                6.4104000048246235,
+                6.232999992789701,
+                6.414399991626851,
+                6.406800006516278,
+                6.193299996084534,
+                6.2750999932177365,
+                6.135399991762824,
+                6.440099998144433,
+                6.456300005083904,
+                6.3590999925509095,
+                6.444099999498576
+              ],
+              "median_ms": 6.382949999533594,
+              "priming_ms": [
+                1335.9273000096437,
+                29.260899988003075,
+                21.385900006862357,
+                6.430199995520525,
+                21.530300000449643,
+                6.557100001373328,
+                6.378999998560175,
+                21.53559999715071
+              ],
+              "weights_sha256": "befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9",
+              "exe_sha256": null
+            }
+          ],
+          "median_ms": 6.442099998821504,
+          "p95_ms": 11.150890002318192,
+          "peak_memory": {
+            "schema": "montgomery-process-resources-v1",
+            "sampling": {
+              "interval_ms": 100.0,
+              "effective_interval_ms": 100.09100277764243,
+              "interval_semantics": "target sample start-to-start interval",
+              "duration_seconds": 3.770377599998028,
+              "sample_count": 38,
+              "scheduled_sample_count": 37,
+              "monitoring_errors": []
+            },
+            "process_tree": {
+              "memory_scope": "root process plus recursive descendants, sampled simultaneously",
+              "private_metric": "private_bytes",
+              "samples_with_processes": 37,
+              "peak_process_count": 2,
+              "peak_rss_bytes": 1649426432,
+              "peak_private_bytes": 3505467392
+            },
+            "gpu": {
+              "available": true,
+              "provider": "windows-pdh",
+              "description": "Windows GPU Process Memory counters; dedicated bytes are VRAM and shared bytes are system memory mapped for GPU use",
+              "per_process_attribution": "reported by Windows counter instance PID",
+              "samples_succeeded": 37,
+              "peak_dedicated_bytes": 481849344,
+              "peak_shared_bytes": 85983232,
+              "initialization_note": null,
+              "provider_warnings": [],
+              "sampling_errors": []
+            },
+            "processes": [
+              {
+                "pid": 4184,
+                "name": "python.exe",
+                "role": "root",
+                "peak_rss_bytes": 4198400,
+                "peak_private_bytes": 847872,
+                "peak_gpu_dedicated_bytes": null,
+                "peak_gpu_shared_bytes": null
+              },
+              {
+                "pid": 22736,
+                "name": "python.exe",
+                "role": "descendant",
+                "peak_rss_bytes": 1645228032,
+                "peak_private_bytes": 3504619520,
+                "peak_gpu_dedicated_bytes": 481849344,
+                "peak_gpu_shared_bytes": 85983232
+              }
+            ]
+          }
+        },
+        "outputs_vs_ultralytics": [
+          {
+            "input": "000000000009.png",
+            "pixels": 307200,
+            "native_sha256": "7fac10585ff895c936822148993c6e5af5af3b808acce77fbdd2136b9af72b64",
+            "ultralytics_sha256": "d1554876d496903538a2f64d056de0beeadc9fd58484e431761bda155d0e76f3",
+            "mae_m": 0.0008166939239405717,
+            "p99_m": 0.0022025126218795793,
+            "max_m": 0.0030466318130493164
+          },
+          {
+            "input": "000000000025.png",
+            "pixels": 272640,
+            "native_sha256": "86824d5dc5dc4c9f381b12bde3252b9e7d82ef8b8a11e54d5a232eed54091ca2",
+            "ultralytics_sha256": "cdb9b1f912f3979abcc37da67bcfbab2b14974016fe2764f24b837ba9de3acba",
+            "mae_m": 0.013871017735049198,
+            "p99_m": 0.032034873962402344,
+            "max_m": 0.0865030288696289
+          },
+          {
+            "input": "000000000030.png",
+            "pixels": 273920,
+            "native_sha256": "641fc21f63abfcd41621a0d989aab6cb0870ad5867b21100ae954c0a4ea5019e",
+            "ultralytics_sha256": "b474f008416d31dc7a90c704ae02419ddfb75006d2ab224ceda4dfdf990b0d01",
+            "mae_m": 0.011090835977223849,
+            "p99_m": 0.019344619512557983,
+            "max_m": 0.02958810329437256
+          },
+          {
+            "input": "000000000034.png",
+            "pixels": 272000,
+            "native_sha256": "cbbe732d95e309493915c54e71326bdcce1d54755533782b8c53bd8116edba1c",
+            "ultralytics_sha256": "509fe5f14a089b1cb3853b7ac5ffef4b17eb9965c7c7e299399c9c52f0bc8b3a",
+            "mae_m": 0.0011479117103359278,
+            "p99_m": 0.004277479648590099,
+            "max_m": 0.028071165084838867
+          },
+          {
+            "input": "000000000036.png",
+            "pixels": 307840,
+            "native_sha256": "0842412096f08b74116a8a8edc6fd5e7c22c2b7ff6f7620de77dcb5ab0fa313a",
+            "ultralytics_sha256": "e25756cef39cf3a6bc3c2513612acd569c37f8c0fd251b16dc2e6f42797d4617",
+            "mae_m": 0.006705516344614001,
+            "p99_m": 0.026887754201889033,
+            "max_m": 0.03949737548828125
+          },
+          {
+            "input": "000000000042.png",
+            "pixels": 305920,
+            "native_sha256": "06da6f4687c50c1a438ae9b873caef26bc0f54ab092f0b192f82c42539e90eb5",
+            "ultralytics_sha256": "e9efc3448a58a5260f3f59a39af6c4971ac72b4f1074c690fbcb1405397c9dcd",
+            "mae_m": 0.0010603346070859223,
+            "p99_m": 0.003903258442878723,
+            "max_m": 0.005055069923400879
+          },
+          {
+            "input": "000000000049.png",
+            "pixels": 190500,
+            "native_sha256": "303d017a155961665572688d8e683271886fb8315d918e849eb907cff1e4bf38",
+            "ultralytics_sha256": "de028fe20cdfc4e972f2a1108cd66a46af5fc9cf45b33da529417367e17de9f2",
+            "mae_m": 0.019045932435613918,
+            "p99_m": 0.11585657119751014,
+            "max_m": 0.26721954345703125
+          },
+          {
+            "input": "000000000061.png",
+            "pixels": 312320,
+            "native_sha256": "9426527c51f14c831bd5cfc07a45502b18d4b11905c1d32822b03528ef01757c",
+            "ultralytics_sha256": "67ae55e43dab2d61d634068c2b70efc96498da933f7ca1c9898c8aefb1a44df0",
+            "mae_m": 0.0022452088924063765,
+            "p99_m": 0.013470559120178222,
+            "max_m": 0.019524574279785156
+          }
+        ],
+        "paired_map_parity": {
+          "tagged": {
+            "pixels": 2242340,
+            "mae_m": 0.00026498479264068113,
+            "p99_m": 0.0015118122100830078,
+            "max_m": 0.013205528259277344
+          },
+          "ultralytics": {
+            "pixels": 2242340,
+            "mae_m": 0.006288517312092456,
+            "p99_m": 0.03908729553222656,
+            "max_m": 0.26721954345703125
+          }
+        }
+      }
     }
   }
 }

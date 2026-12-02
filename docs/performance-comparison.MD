@@ -26,6 +26,32 @@ Classification used all ten ImageNet10 classes, with 12 distinct training images
 
 ### YOLO26 per-pixel inference on the RTX 5080
 
+The native Vulkan predictor and Ultralytics CUDA ran YOLO26n on the same eight predecoded COCO8 photos. Both returned the complete source-resolution map to the host before the timer stopped. Each framework ran in two fresh processes per task, with one priming pass and two measured passes per process. The table pools the 32 measured calls per framework and task. The first pair ran Montgomery first and the second ran Ultralytics first.
+
+| Task | Montgomery median / p95 | Ultralytics median / p95 | Lower median latency with Montgomery |
+| --- | ---: | ---: | ---: |
+| Semantic segmentation, 1024 px | 4.13 / 10.43 ms | 5.35 / 6.91 ms | 22.9% |
+| Depth estimation, 768 px | 6.21 / 11.15 ms | 6.44 / 11.15 ms | 3.6% |
+
+The previous native tag measured 5.92 ms for semantic segmentation and 16.09 ms for depth. The new build led on median latency in both paired comparisons. Depth's pooled lead was 0.23 ms. Recording the fourth semantic canvas on its second encounter took 17.6 and 17.8 ms, raising Montgomery's p95.
+
+The first prediction in each fresh process also favored Ultralytics. Semantic segmentation took 1.84–1.85 s with Montgomery and 1.27–1.29 s with Ultralytics. Depth took 2.34–2.42 s and 1.28–1.34 s respectively. These times start with the first image after the model constructor returns.
+
+| Task | Montgomery peak RAM / dedicated VRAM | Ultralytics peak RAM / dedicated VRAM |
+| --- | ---: | ---: |
+| Semantic segmentation, 1024 px | 0.432 / 0.386 GiB | 1.369 / 0.550 GiB |
+| Depth estimation, 768 px | 0.456 / 0.749 GiB | 1.536 / 0.449 GiB |
+
+System RAM is the process-tree working set. Dedicated VRAM is the Windows per-process GPU counter. Both were sampled every 100 ms in separate launches that included model loading and prediction. The FP32 Winograd convolution and retained command graphs trade device memory for latency.
+
+The GPU predictor records recurring canvases on a private Vulkan device on the selected adapter. One stream serializes these predictions through host readback. A shared cache retains up to four graphs across predictors. A graph is admitted when the allocator reports at most 512 MiB reserved, or one eighth of device capacity on smaller adapters. Recording can temporarily exceed that threshold. New shapes run eagerly first. The GPU CLI and `Predictor::new_on_gpu` use this path for YOLO26n semantic and depth at up to their native resolution. Explicitly supplied devices and default devices already initialized by another library use ordinary eager execution.
+
+Both measured native processes produced identical maps. Across 2,242,340 pixels, class IDs agreed with Ultralytics on 99.699% of pixels, and mean absolute depth disagreement was 0.00629 m (99th percentile 0.03909 m). These photos have no semantic or depth ground truth. The asset includes raw priming and measured latencies, executable and weight hashes, per-image output comparisons and memory samples. [Benchmark data](assets/task-memory-comparison.json)
+
+Montgomery used Burn 0.23.0-pre.1 and CubeCL 0.12.0-pre.1. Ultralytics used 8.4.117 with PyTorch 2.11.0+cu130 and FP32 inputs. The measured Montgomery commit is `b0cdb814`. [Tagged source](https://github.com/boquila/montgomery/tree/benchmarks/inference-2026-12-02-dense-replay)
+
+#### Earlier GPU runtime
+
 Semantic segmentation assigns a class to each pixel. Depth estimation assigns a distance in meters to each pixel. On each of eight predecoded COCO8 photos, we measured from the call to the predictor until the full source-resolution map was available on the host. Each process loaded its model, warmed the eight inputs, then timed two passes at batch one. The table reports the median of those 16 calls. Atlas was active during the comparison.
 
 | Task | Previous Montgomery | Revised Montgomery | Ultralytics | Previous / revised / Ultralytics peak RAM | Previous / revised / Ultralytics peak VRAM |
