@@ -24,9 +24,33 @@ Classification used all ten ImageNet10 classes, with 12 distinct training images
 
 **Loader controls.** Four requested Ultralytics workers produced a peak of nine processes for YOLOv8n classification on Windows. With zero workers it peaked at two processes and 1.70 GiB RAM, down from 5.95 GiB. Montgomery used one process. Changing Montgomery's 1280 px segmentation settings from four workers and two prefetched batches to one of each saved about 11 MiB of working set. VRAM was 4.64 GiB in that run. Lower prefetch had little effect on this workload.
 
-### Semantic segmentation and depth inference
+### YOLO26 per-pixel inference on the RTX 5080
 
-Montgomery supports these two YOLO26 tasks for prediction. We used all eight distinct COCO8 photographs, with the same decoded RGB pixels on each side. Each process loaded its model and images, warmed every input shape once, then timed two passes at batch 1. Time covers preprocessing through a complete source-resolution map on the host. A separate process measured peak memory without saving maps.
+Semantic segmentation assigns a class to each pixel. Depth estimation assigns a distance in meters to each pixel. On each of eight predecoded COCO8 photos, we measured from the call to the predictor until the full source-resolution map was available on the host. Each process loaded its model, warmed the eight inputs, then timed two passes at batch one. The table reports the median of those 16 calls. Atlas was active during the comparison.
+
+| Task | Previous Montgomery | Revised Montgomery | Ultralytics | Previous / revised / Ultralytics peak RAM | Previous / revised / Ultralytics peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Semantic, 1024 px | 34.34 ms | 5.92 ms | 5.42 ms | 0.250 / 0.254 / 1.369 GiB | 0.174 / 0.185 / 0.550 GiB |
+| Depth, 768 px | 39.97 ms | 16.09 ms | 6.57 ms | 0.246 / 0.289 / 1.534 GiB | 0.228 / 0.227 / 0.449 GiB |
+
+Montgomery ran semantic segmentation 5.8 times as fast and depth 2.5 times as fast as its previous runtime. Ultralytics finished 0.49 ms sooner for semantic segmentation and 9.52 ms sooner for depth. Montgomery's peak RAM grew by 4 MiB and 44 MiB respectively.
+
+The previous runtime was `4ae5768`. The revised runtime is tagged `benchmarks/inference-2026-12-02-dense-gpu` at `2e8e766e`. The Ultralytics run used 8.4.117 with PyTorch 2.11.0+cu130 and FP32. Memory was sampled every 100 ms in separate launches. The previous and Ultralytics peaks come from the earlier runs on this machine.
+
+Across 2,242,340 output pixels, revised Montgomery agreed with Ultralytics on 99.700% of pixel class IDs. Their depth maps differed by 0.00618 m on average and 0.03870 m at the 99th percentile. Against previous Montgomery, 130 semantic pixels changed, and the mean absolute depth change was 0.00034 m. COCO8 supplies neither semantic ground truth nor measured depth for these photos. [Per-image comparisons, timings, hashes and memory samples](assets/task-memory-comparison.json)
+
+On supported devices the predictor uploads RGB bytes and resizes and normalizes them on the GPU. It folds batch normalization into FP32 convolution weights when loading the model. The semantic output kernel performs both bilinear resizes and selects the class per pixel without allocating a source-sized plane for each class. A direct FP32 SiLU calculation removed 84 GPU launches from a profiled depth prediction on the 640×480 photo.
+
+For wide FP32 convolutions on Vulkan adapters lacking a suitable matrix instruction, the predictor uses CubeK's tiled Unit convolution. It reads image patches directly. On the RTX 5080, one 256-to-256-channel depth convolution went from 8.78 to 0.99 ms and produced identical FP32 output. [Ultralytics model fusion](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/nn/tasks.py#L236) · [Ultralytics semantic predictor](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/models/yolo/semantic/predict.py)
+
+To repeat the timed runs, use the same eight PNG paths in the order recorded in the results. Both harnesses accept a model, an output directory (use `-` for timing only) and the image paths. Substitute the corresponding depth weights to measure depth. [Rust harness](../tools/bench_dense_predict.rs) · [Ultralytics harness](../tools/bench_dense_predict.py)
+
+```console
+cargo run --locked --release --features training --example bench_dense_predict -- yolo26n-sem.bpk - <eight PNG paths>
+uv run --project tools tools/bench_dense_predict.py target/yolo26n-sem.pt - <eight PNG paths>
+```
+
+#### Earlier CPU postprocessing optimization
 
 | Inference workload | Montgomery ms/image, before → after | Ultralytics ms/image | System RAM, before → after / U (GiB) | VRAM, after / U (GiB) |
 | --- | ---: | ---: | ---: | ---: |
@@ -37,7 +61,7 @@ The revised predictor retains two rows of intermediate pixels for both bilinear 
 
 Across 2,242,340 pixels, the old and revised native maps were bit-identical for both tasks. Against Ultralytics, semantic class IDs agreed on 99.70% of pixels. Mean absolute depth disagreement was 0.0062 m, with a 99th percentile of 0.0387 m. The photos have no Cityscapes semantic labels or measured depth in this fixture, so these numbers measure agreement between implementations. The revised runtime is tagged `benchmarks/inference-2026-12-02-dense-maps` at `4ae5768`. [Image and model hashes, raw timings and map comparisons](assets/task-memory-comparison.json)
 
-An instrumented run locates the remaining latency. For semantic segmentation, median image preparation and upload submission took 7.49 ms, model execution through host readback took 11.14 ms, and source-map assembly took 15.42 ms. For depth the same stages took 4.25, 34.53 and 0.58 ms. Semantic postprocessing is a candidate for device-side execution. The measured depth bottleneck is the model and its readback.
+An instrumented run of `4ae5768` located the latency before GPU postprocessing. For semantic segmentation, median image preparation and upload submission took 7.49 ms, model execution through host readback took 11.14 ms, and source-map assembly took 15.42 ms. For depth the same stages took 4.25, 34.53 and 0.58 ms. These measurements identified semantic postprocessing and depth model execution as the largest opportunities on that revision.
 
 ## Follow-up on the published branch
 

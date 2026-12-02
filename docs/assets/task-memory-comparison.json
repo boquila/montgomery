@@ -7,11 +7,13 @@
   },
   "tags": {
     "training": "benchmarks/training-2026-12-02-loss-optimizations",
-    "inference": "benchmarks/inference-2026-12-02-dense-maps"
+    "inference": "benchmarks/inference-2026-12-02-dense-maps",
+    "dense_gpu_inference": "benchmarks/inference-2026-12-02-dense-gpu"
   },
   "revisions": {
     "training_and_previous_dense": "f741d0c027118e6952af1fcb7c4ab4c17fed6e14",
-    "revised_dense": "4ae5768a93df800dff952785e211e2f0610c13e8"
+    "revised_dense": "4ae5768a93df800dff952785e211e2f0610c13e8",
+    "dense_gpu_inference": "2e8e766e7889a79477f816e593d1678421e23a94"
   },
   "training_executable_sha256": "9f8acfbc4e10af8a1e549c6eb3fefe5d8da6cdd3d0099bc2f4372bbf18c5fb6a",
   "cubecl_environment": "montgomery-chosen-pre1-4f28426",
@@ -2918,6 +2920,766 @@
           0.5785
         ]
       }
+    }
+  },
+  "dense_gpu_inference": {
+    "tag": "benchmarks/inference-2026-12-02-dense-gpu",
+    "commit": "2e8e766e7889a79477f816e593d1678421e23a94",
+    "previous": "4ae5768a93df800dff952785e211e2f0610c13e8",
+    "ultralytics_commit": "461196cf09175b64c9b9bd8babebf081c0540520",
+    "method": "Same eight predecoded COCO8 images, shapes primed once per process, batch 1. Timed from RGB image to a full source-resolution map on the host. One unmonitored process per framework and task, 16 observations each unless a repeat is listed. Memory sampled in a separate process every 100 ms. Atlas active. System RAM is process-tree RSS and dedicated VRAM is attributed to the process via Windows PDH.",
+    "conv_microbenchmark": {
+      "description": "RTX 5080, FP32 tensors, bias, 3x3 with stride 1 and one-pixel zero padding. Kernel timings are medians after warm-up over seven alternating samples of three calls, independent of the full-model measurements. Bitwise comparison consumed every output. Shape is [height,width,input channels,output channels].",
+      "results": [
+        {
+          "shape": [
+            72,
+            96,
+            256,
+            256
+          ],
+          "direct_ms": 8.781,
+          "unit_balanced_ms": 0.994,
+          "output_values": 1769472,
+          "changed_f32_bit_patterns": 0
+        },
+        {
+          "shape": [
+            72,
+            96,
+            256,
+            128
+          ],
+          "direct_ms": 3.269,
+          "unit_balanced_ms": 0.692,
+          "output_values": 884736,
+          "changed_f32_bit_patterns": 0
+        },
+        {
+          "shape": [
+            144,
+            192,
+            128,
+            64
+          ],
+          "direct_ms": 2.296,
+          "unit_balanced_ms": 0.51,
+          "output_values": 1769472,
+          "changed_f32_bit_patterns": 0
+        },
+        {
+          "shape": [
+            96,
+            128,
+            64,
+            64
+          ],
+          "direct_ms": 0.569,
+          "unit_balanced_ms": 0.225,
+          "output_values": 786432,
+          "changed_f32_bit_patterns": 0
+        }
+      ]
+    },
+    "tasks": {
+      "yolo26n-sem": {
+        "timing_runs": {
+          "previous": {
+            "timings_ms": [
+              35.535700000000006,
+              32.2799,
+              32.298300000000005,
+              32.6937,
+              36.0327,
+              35.1385,
+              33.532199999999996,
+              35.7287,
+              35.663599999999995,
+              33.0699,
+              32.272000000000006,
+              32.0151,
+              35.765699999999995,
+              35.2372,
+              32.9114,
+              36.1219
+            ],
+            "median_ms": 34.33535,
+            "resources": null,
+            "executable_sha256": "4b3055b13bf74ddf6c619e85f27d6e0de720632108e434b2593813030acaf9bc",
+            "weights_sha256": "2fac1184f06a83494d8aa4631a2e38962a0e97fd9c0a89da4f74f4d6d31e0919",
+            "compare": {
+              "native": {
+                "pixels": 2242340,
+                "different": 0,
+                "agreement": 1.0
+              },
+              "ultralytics": {
+                "pixels": 2242340,
+                "different": 6730,
+                "agreement": 0.9969986710311549
+              }
+            }
+          },
+          "revised": {
+            "timings_ms": [
+              5.9306,
+              5.6596,
+              5.4428,
+              5.9067,
+              5.9314,
+              5.9289,
+              5.7981,
+              5.9613000000000005,
+              5.7745,
+              5.8328,
+              5.6185,
+              5.6264,
+              5.9434,
+              7.1049,
+              6.5904,
+              6.2604999999999995
+            ],
+            "median_ms": 5.9178,
+            "resources": null,
+            "executable_sha256": "7a13a9b0bfd65da4d46dd82648c45ae54d5a41dd19258e2f377655b0b5e825c6",
+            "weights_sha256": "2fac1184f06a83494d8aa4631a2e38962a0e97fd9c0a89da4f74f4d6d31e0919",
+            "compare": {
+              "native": {
+                "pixels": 2242340,
+                "different": 130,
+                "agreement": 0.9999420248490416
+              },
+              "ultralytics": {
+                "pixels": 2242340,
+                "different": 6726,
+                "agreement": 0.9970004548819537
+              }
+            }
+          },
+          "ultralytics": {
+            "timings_ms": [
+              5.810899994685315,
+              6.039300002157688,
+              5.220099992584437,
+              5.428799995570444,
+              5.38560000131838,
+              5.412099999375641,
+              5.439300002763048,
+              5.376600005547516,
+              5.673400009982288,
+              5.119800000102259,
+              5.157999999937601,
+              5.126799995196052,
+              5.492199998116121,
+              5.629699997371063,
+              5.421199995907955,
+              5.498300000908785
+            ],
+            "median_ms": 5.424999995739199,
+            "resources": null,
+            "executable_sha256": null,
+            "weights_sha256": "f3f293cca764de1f93044030d8d5612de9c5ffbf37c9c8ea1b69418b73038999",
+            "compare": {
+              "native": {
+                "pixels": 2242340,
+                "different": 6730,
+                "agreement": 0.9969986710311549
+              },
+              "ultralytics": {
+                "pixels": 2242340,
+                "different": 0,
+                "agreement": 1.0
+              }
+            }
+          }
+        },
+        "peak_memory_revised": {
+          "schema": "montgomery-process-resources-v1",
+          "sampling": {
+            "interval_ms": 100.0,
+            "effective_interval_ms": 101.54575000099915,
+            "interval_semantics": "target sample start-to-start interval",
+            "duration_seconds": 0.6629283000074793,
+            "sample_count": 8,
+            "scheduled_sample_count": 7,
+            "monitoring_errors": []
+          },
+          "process_tree": {
+            "memory_scope": "root process plus recursive descendants, sampled simultaneously",
+            "private_metric": "private_bytes",
+            "samples_with_processes": 7,
+            "peak_process_count": 1,
+            "peak_rss_bytes": 273014784,
+            "peak_private_bytes": 444014592
+          },
+          "gpu": {
+            "available": true,
+            "provider": "windows-pdh",
+            "description": "Windows GPU Process Memory counters; dedicated bytes are VRAM and shared bytes are system memory mapped for GPU use",
+            "per_process_attribution": "reported by Windows counter instance PID",
+            "samples_succeeded": 7,
+            "peak_dedicated_bytes": 198664192,
+            "peak_shared_bytes": 53825536,
+            "initialization_note": null,
+            "provider_warnings": [],
+            "sampling_errors": []
+          },
+          "processes": [
+            {
+              "pid": 10536,
+              "name": "bench_dense_predict.exe",
+              "role": "root",
+              "peak_rss_bytes": 273014784,
+              "peak_private_bytes": 444014592,
+              "peak_gpu_dedicated_bytes": 198664192,
+              "peak_gpu_shared_bytes": 53825536
+            }
+          ]
+        },
+        "memory_run_times_ms": [
+          5.9391,
+          5.8764,
+          5.5627,
+          5.4002,
+          6.1436,
+          5.9784,
+          7.113,
+          6.0674,
+          5.780600000000001,
+          5.5943,
+          5.422599999999999,
+          5.4625,
+          5.8631,
+          5.6896,
+          6.0662,
+          5.988099999999999
+        ],
+        "maps": [
+          {
+            "input": "000000000009.jpg",
+            "width": 640,
+            "height": 480,
+            "output_sha256": {
+              "previous": "fde474eee58af295f35e31176b186bcbbe98b772179411a2c78dd05dad136f1a",
+              "revised": "fde474eee58af295f35e31176b186bcbbe98b772179411a2c78dd05dad136f1a",
+              "ultralytics": "211c032f1d75e5eedc20a867c0ca7a3319b71f8c374c33f4a6e2a4a2769db942"
+            },
+            "previous": {
+              "differing_pixels": 0,
+              "agreement": 1.0
+            },
+            "ultralytics": {
+              "differing_pixels": 782,
+              "agreement": 0.9974544270833333
+            }
+          },
+          {
+            "input": "000000000025.jpg",
+            "width": 640,
+            "height": 426,
+            "output_sha256": {
+              "previous": "05f0e60d60d7be5903db13dd8fc519022517ff703815758e280c8b7ccf69072a",
+              "revised": "b043308bbb9d1637e46074a40c08685de4634a3016427c384c017c0a087165de",
+              "ultralytics": "6d148fd85f289679c2197a3ab6baba00206d438efb9778260c51976929a0310f"
+            },
+            "previous": {
+              "differing_pixels": 12,
+              "agreement": 0.999955985915493
+            },
+            "ultralytics": {
+              "differing_pixels": 211,
+              "agreement": 0.9992260856807512
+            }
+          },
+          {
+            "input": "000000000030.jpg",
+            "width": 640,
+            "height": 428,
+            "output_sha256": {
+              "previous": "41758e27bd69e6525a7bf43db8171271755ac0e760fe0412f0febc99f648ed26",
+              "revised": "955b01af3c7da16dbf244841dcce05eb3513b02d6d607701197627707750e373",
+              "ultralytics": "ec329d2779972295314e45a4a739084bcd23bebed1edac7fc570e743e2dcf076"
+            },
+            "previous": {
+              "differing_pixels": 21,
+              "agreement": 0.9999233352803738
+            },
+            "ultralytics": {
+              "differing_pixels": 1457,
+              "agreement": 0.9946809287383177
+            }
+          },
+          {
+            "input": "000000000034.jpg",
+            "width": 640,
+            "height": 425,
+            "output_sha256": {
+              "previous": "47e38a347246662c81c3ad73c249564be433c17adecdfe42f29cd6fe4f98fab5",
+              "revised": "a1135cfd828b191db25a4f6d69b3802ac57a3eb6a4a673c41997b32a2d6a1721",
+              "ultralytics": "632aca5d9fc920bd77617fed2ea974d1c6c1995ce5275314bddc3e70d8354ce3"
+            },
+            "previous": {
+              "differing_pixels": 1,
+              "agreement": 0.9999963235294118
+            },
+            "ultralytics": {
+              "differing_pixels": 318,
+              "agreement": 0.9988308823529412
+            }
+          },
+          {
+            "input": "000000000036.jpg",
+            "width": 481,
+            "height": 640,
+            "output_sha256": {
+              "previous": "e7f2c7d48475e262f938a20e051b0a5f3556e80de5593dce1ad08d57e00ada09",
+              "revised": "063501b54f0610a6934e66fdfa6ed4dd25b7814b184c792a47177dce05e5dd58",
+              "ultralytics": "15a009d3d7a7cbd3ed6d7caca22c785105f68bb30cb1a3cdb48c45b2a5efff64"
+            },
+            "previous": {
+              "differing_pixels": 54,
+              "agreement": 0.9998245841995842
+            },
+            "ultralytics": {
+              "differing_pixels": 1007,
+              "agreement": 0.9967288201663201
+            }
+          },
+          {
+            "input": "000000000042.jpg",
+            "width": 640,
+            "height": 478,
+            "output_sha256": {
+              "previous": "da2fe9df4ed1ad7114259d6a9bfaf4df931802252a702d1c9f1ebd79006e0b01",
+              "revised": "c8e188dc41dcd2d809d7ba51046cc84682ca45cb3709645fdbdf97ba0e7d3477",
+              "ultralytics": "a08ac2bc0797e8132580313f45710e33f349a794cd9a7b6532ce05e1ac5a4113"
+            },
+            "previous": {
+              "differing_pixels": 41,
+              "agreement": 0.9998659780334728
+            },
+            "ultralytics": {
+              "differing_pixels": 2620,
+              "agreement": 0.991435669456067
+            }
+          },
+          {
+            "input": "000000000049.jpg",
+            "width": 381,
+            "height": 500,
+            "output_sha256": {
+              "previous": "4730eacd2485d2d52925ca9bd69f8f14291bdf49a0d21e27da6137eceb4e9073",
+              "revised": "4730eacd2485d2d52925ca9bd69f8f14291bdf49a0d21e27da6137eceb4e9073",
+              "ultralytics": "c04dc875a336ffaed7426d52826c4d4825840b94a901c10ba40e95475c2c2eb0"
+            },
+            "previous": {
+              "differing_pixels": 0,
+              "agreement": 1.0
+            },
+            "ultralytics": {
+              "differing_pixels": 226,
+              "agreement": 0.9988136482939632
+            }
+          },
+          {
+            "input": "000000000061.jpg",
+            "width": 640,
+            "height": 488,
+            "output_sha256": {
+              "previous": "5f2a7fea3dd63a81273f561787c9b15d98e3d018cd465f7ce00ff3e04a39e644",
+              "revised": "57e7c0f6e1bcb42569fe93c64133dbd8f8a8ae58b428a2f774e5519c402bf81a",
+              "ultralytics": "7e58718a12b605b991e505cd6d159bee307f91fc744d1fd2ac911d2bbe0e1606"
+            },
+            "previous": {
+              "differing_pixels": 1,
+              "agreement": 0.9999967981557377
+            },
+            "ultralytics": {
+              "differing_pixels": 105,
+              "agreement": 0.999663806352459
+            }
+          }
+        ],
+        "flex_file_and_byte_load": {
+          "input": "000000000009.jpg",
+          "file_vs_bytes_bit_identical": true,
+          "cpu_sha256": "fde474eee58af295f35e31176b186bcbbe98b772179411a2c78dd05dad136f1a",
+          "cpu_vs_wgpu": {
+            "class_agreement": 1.0
+          }
+        }
+      },
+      "yolo26n-depth": {
+        "timing_runs": {
+          "previous": {
+            "timings_ms": [
+              39.6117,
+              36.1925,
+              37.8871,
+              35.719,
+              42.547399999999996,
+              39.802200000000006,
+              42.7444,
+              43.2147,
+              40.145599999999995,
+              36.6446,
+              38.0339,
+              36.267,
+              42.6877,
+              40.5242,
+              43.922200000000004,
+              42.2354
+            ],
+            "median_ms": 39.9739,
+            "resources": null,
+            "executable_sha256": "4b3055b13bf74ddf6c619e85f27d6e0de720632108e434b2593813030acaf9bc",
+            "weights_sha256": "1be9425de1b6770a3a19bcab99cba3b999b893647d7f01ca06a1ea950bd8a50b",
+            "compare": {
+              "native": {
+                "pixels": 2242340,
+                "mae_m": 0.0,
+                "p99_m": 0.0,
+                "max_m": 0.0
+              },
+              "ultralytics": {
+                "pixels": 2242340,
+                "mae_m": 0.006184597034007311,
+                "p99_m": 0.038720130920410156,
+                "max_m": 0.2671937942504883
+              }
+            }
+          },
+          "revised": {
+            "timings_ms": [
+              18.061600000000002,
+              18.3611,
+              18.581899999999997,
+              16.6169,
+              15.6999,
+              15.601500000000001,
+              15.3302,
+              15.5549,
+              15.5292,
+              15.894100000000002,
+              20.6553,
+              15.6331,
+              16.0932,
+              16.3583,
+              16.0842,
+              22.3739
+            ],
+            "median_ms": 16.0887,
+            "resources": null,
+            "executable_sha256": "7a13a9b0bfd65da4d46dd82648c45ae54d5a41dd19258e2f377655b0b5e825c6",
+            "weights_sha256": "1be9425de1b6770a3a19bcab99cba3b999b893647d7f01ca06a1ea950bd8a50b",
+            "compare": {
+              "native": {
+                "pixels": 2242340,
+                "mae_m": 0.0003422264417167753,
+                "p99_m": 0.0022039413452148438,
+                "max_m": 0.029842376708984375
+              },
+              "ultralytics": {
+                "pixels": 2242340,
+                "mae_m": 0.006182281766086817,
+                "p99_m": 0.03870201110839844,
+                "max_m": 0.2669992446899414
+              }
+            }
+          },
+          "ultralytics": {
+            "timings_ms": [
+              7.030699998722412,
+              6.551099999342114,
+              6.576800005859695,
+              6.363999986206181,
+              6.491899999673478,
+              6.5639000094961375,
+              6.47459999890998,
+              6.586100003914908,
+              6.679199999780394,
+              6.537100009154528,
+              6.55840001127217,
+              6.452200002968311,
+              6.861500005470589,
+              6.816100009018555,
+              6.609800009755418,
+              6.6943999991053715
+            ],
+            "median_ms": 6.570350007677916,
+            "resources": null,
+            "executable_sha256": null,
+            "weights_sha256": "befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9",
+            "compare": {
+              "native": {
+                "pixels": 2242340,
+                "mae_m": 0.006184597034007311,
+                "p99_m": 0.038720130920410156,
+                "max_m": 0.2671937942504883
+              },
+              "ultralytics": {
+                "pixels": 2242340,
+                "mae_m": 0.0,
+                "p99_m": 0.0,
+                "max_m": 0.0
+              }
+            }
+          }
+        },
+        "peak_memory_revised": {
+          "schema": "montgomery-process-resources-v1",
+          "sampling": {
+            "interval_ms": 100.0,
+            "effective_interval_ms": 100.50576363573782,
+            "interval_semantics": "target sample start-to-start interval",
+            "duration_seconds": 1.2108286000002408,
+            "sample_count": 13,
+            "scheduled_sample_count": 12,
+            "monitoring_errors": []
+          },
+          "process_tree": {
+            "memory_scope": "root process plus recursive descendants, sampled simultaneously",
+            "private_metric": "private_bytes",
+            "samples_with_processes": 11,
+            "peak_process_count": 1,
+            "peak_rss_bytes": 310284288,
+            "peak_private_bytes": 527732736
+          },
+          "gpu": {
+            "available": true,
+            "provider": "windows-pdh",
+            "description": "Windows GPU Process Memory counters; dedicated bytes are VRAM and shared bytes are system memory mapped for GPU use",
+            "per_process_attribution": "reported by Windows counter instance PID",
+            "samples_succeeded": 11,
+            "peak_dedicated_bytes": 243585024,
+            "peak_shared_bytes": 53825536,
+            "initialization_note": null,
+            "provider_warnings": [],
+            "sampling_errors": []
+          },
+          "processes": [
+            {
+              "pid": 28096,
+              "name": "bench_dense_predict.exe",
+              "role": "root",
+              "peak_rss_bytes": 310284288,
+              "peak_private_bytes": 527732736,
+              "peak_gpu_dedicated_bytes": 243585024,
+              "peak_gpu_shared_bytes": 53825536
+            }
+          ]
+        },
+        "memory_run_times_ms": [
+          15.893799999999999,
+          16.2319,
+          15.788300000000001,
+          15.592699999999999,
+          15.5839,
+          15.7045,
+          15.66,
+          15.939100000000002,
+          16.023200000000003,
+          15.712299999999999,
+          15.811200000000001,
+          15.2142,
+          16.1403,
+          15.5634,
+          15.2736,
+          15.663300000000001
+        ],
+        "maps": [
+          {
+            "input": "000000000009.jpg",
+            "width": 640,
+            "height": 480,
+            "output_sha256": {
+              "previous": "e7588671d16433d3a3856bcab761ed3eacbab4fd1abee30cb020f30ab1cf70f5",
+              "revised": "a31fbceb62bd367db3e3a1caaf8a8e1f82516d262da1a3fa2118b5682de7353b",
+              "ultralytics": "d1554876d496903538a2f64d056de0beeadc9fd58484e431761bda155d0e76f3"
+            },
+            "previous": {
+              "mae_m": 0.00047679575548196834,
+              "p99_m": 0.0007126331329345703,
+              "max_m": 0.0008685588836669922
+            },
+            "ultralytics": {
+              "mae_m": 0.000720962310442701,
+              "p99_m": 0.0022336244583129883,
+              "max_m": 0.0031893253326416016
+            }
+          },
+          {
+            "input": "000000000025.jpg",
+            "width": 640,
+            "height": 426,
+            "output_sha256": {
+              "previous": "604cd5e1d1b71c771b85c47c04614879205c2d65c70bc84bba1f7aeed243d39b",
+              "revised": "05b42cd466ce47708764503fc49a3a28735c04a076d5941018b33db1e2610f14",
+              "ultralytics": "cdb9b1f912f3979abcc37da67bcfbab2b14974016fe2764f24b837ba9de3acba"
+            },
+            "previous": {
+              "mae_m": 0.00040795844695377796,
+              "p99_m": 0.003920555114746094,
+              "max_m": 0.029842376708984375
+            },
+            "ultralytics": {
+              "mae_m": 0.014130383110801939,
+              "p99_m": 0.03218489170074462,
+              "max_m": 0.08737945556640625
+            }
+          },
+          {
+            "input": "000000000030.jpg",
+            "width": 640,
+            "height": 428,
+            "output_sha256": {
+              "previous": "d709c6fa7fc1b58a51af918a93a31a360df7058c562bd8f00a5f98bdc32f7560",
+              "revised": "d904b2fa8b468984898f2a0957208728a164671a2229cc0dfc5b72feaebf483e",
+              "ultralytics": "b474f008416d31dc7a90c704ae02419ddfb75006d2ab224ceda4dfdf990b0d01"
+            },
+            "previous": {
+              "mae_m": 0.0005235952401324828,
+              "p99_m": 0.001169443130493164,
+              "max_m": 0.0029414892196655273
+            },
+            "ultralytics": {
+              "mae_m": 0.010217830861666213,
+              "p99_m": 0.01772534370422363,
+              "max_m": 0.027968406677246094
+            }
+          },
+          {
+            "input": "000000000034.jpg",
+            "width": 640,
+            "height": 425,
+            "output_sha256": {
+              "previous": "3d63c764368a85f7cbb582e22f85fa2d313e294410ebc2aed940cf9ec220ac12",
+              "revised": "45fca5f9814d21d8c9a02f6ed62912350dd327aac72a36a72e3db67246ec9924",
+              "ultralytics": "509fe5f14a089b1cb3853b7ac5ffef4b17eb9965c7c7e299399c9c52f0bc8b3a"
+            },
+            "previous": {
+              "mae_m": 0.00039103064335444394,
+              "p99_m": 0.0014586448669433594,
+              "max_m": 0.00606989860534668
+            },
+            "ultralytics": {
+              "mae_m": 0.0010238791664733606,
+              "p99_m": 0.0038135075569152854,
+              "max_m": 0.02864861488342285
+            }
+          },
+          {
+            "input": "000000000036.jpg",
+            "width": 481,
+            "height": 640,
+            "output_sha256": {
+              "previous": "0b7dd3b5187733811fc7330e38825d35157483050b2ba114a9ccf347eca6eeb3",
+              "revised": "56ee18570983737bba62f971dbce36a9d5f3911ecbfb57cfa76baf5cf01a5412",
+              "ultralytics": "e25756cef39cf3a6bc3c2513612acd569c37f8c0fd251b16dc2e6f42797d4617"
+            },
+            "previous": {
+              "mae_m": 0.0005976072797191614,
+              "p99_m": 0.0026991891860961847,
+              "max_m": 0.004472494125366211
+            },
+            "ultralytics": {
+              "mae_m": 0.006756755181059644,
+              "p99_m": 0.02758220076560973,
+              "max_m": 0.039520263671875
+            }
+          },
+          {
+            "input": "000000000042.jpg",
+            "width": 640,
+            "height": 478,
+            "output_sha256": {
+              "previous": "eeb9359ed61d42bf7c875000636b738cf125a8d719fe817ca7ad9a1c65c0c78c",
+              "revised": "86fdbd0526b8d6a1b99ca545dbcbaffc77ab6ec2ef66173e64c9d37486642f2c",
+              "ultralytics": "e9efc3448a58a5260f3f59a39af6c4971ac72b4f1074c690fbcb1405397c9dcd"
+            },
+            "previous": {
+              "mae_m": 7.364037544096364e-05,
+              "p99_m": 0.0002647525072097777,
+              "max_m": 0.00038230419158935547
+            },
+            "ultralytics": {
+              "mae_m": 0.0010430282127953847,
+              "p99_m": 0.0038169509172439574,
+              "max_m": 0.004976391792297363
+            }
+          },
+          {
+            "input": "000000000049.jpg",
+            "width": 381,
+            "height": 500,
+            "output_sha256": {
+              "previous": "a84f9efe048dc8dbe35f4f7e3f86f765876279545776a9da9feae32b07977cc5",
+              "revised": "cf8b9ab192d852f676077f1bc8262f93c8a9d308a993662f2288d556f7e2f2ad",
+              "ultralytics": "de028fe20cdfc4e972f2a1108cd66a46af5fc9cf45b33da529417367e17de9f2"
+            },
+            "previous": {
+              "mae_m": 0.00015939885049354372,
+              "p99_m": 0.0005579090118408292,
+              "max_m": 0.0022020339965820312
+            },
+            "ultralytics": {
+              "mae_m": 0.01891038342348234,
+              "p99_m": 0.11535087585449233,
+              "max_m": 0.2669992446899414
+            }
+          },
+          {
+            "input": "000000000061.jpg",
+            "width": 640,
+            "height": 488,
+            "output_sha256": {
+              "previous": "cbde61ee0734c5ab394b51523986cfe7a1ad5bb2733116b79b78321ac04f9681",
+              "revised": "02ab034af89e332f296b6cd40ac41932fda24d091dcda5622c523eb934c22cbb",
+              "ultralytics": "67ae55e43dab2d61d634068c2b70efc96498da933f7ca1c9898c8aefb1a44df0"
+            },
+            "previous": {
+              "mae_m": 7.379012312129384e-05,
+              "p99_m": 0.00027179718017578125,
+              "max_m": 0.0007426738739013672
+            },
+            "ultralytics": {
+              "mae_m": 0.0022730383128843836,
+              "p99_m": 0.013632411956787105,
+              "max_m": 0.019561290740966797
+            }
+          }
+        ],
+        "flex_file_and_byte_load": {
+          "input": "000000000009.jpg",
+          "file_vs_bytes_bit_identical": true,
+          "cpu_sha256": "7f8d1cf0a5064a430c9d911e064cb0686e245b2b6a1b2a2ea35072df60359723",
+          "cpu_vs_wgpu": {
+            "mae_m": 0.00047651826753281057,
+            "max_m": 0.0008680820465087891
+          }
+        }
+      }
+    },
+    "launches_on_reference_depth_image": {
+      "input": "000000000009.jpg",
+      "passes": 3,
+      "compared_pass": "last warmed pass",
+      "source_size": [
+        640,
+        480
+      ],
+      "input_size": 768,
+      "before_direct_silu": {
+        "commit": "a372942682c9f7e55866bf17a1936e1747fadda1",
+        "all_kernels": 527,
+        "unit_convolutions": 6
+      },
+      "revised": {
+        "commit": "2e8e766e7889a79477f816e593d1678421e23a94",
+        "all_kernels": 443,
+        "unit_convolutions": 6
+      },
+      "changed_activations": 28
     }
   }
 }
