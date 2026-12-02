@@ -94,7 +94,10 @@ where
                 self.error = Some("EMA and current parameter shapes differ");
                 return Param::from_mapped_value(id, tensor, mapper);
             }
-            let tensor = tensor.detach() * self.decay + current.detach() * (1.0 - self.decay);
+            // EMA weights are used for validation and checkpointing. Detaching a live leaf
+            // retains its gradient setting in Burn, which would record this blend for backward.
+            let tensor = tensor.without_autodiff() * self.decay
+                + current.without_autodiff() * (1.0 - self.decay);
             Param::from_mapped_value(id, tensor, mapper)
         }
     }
@@ -152,6 +155,39 @@ mod tests {
         let target = target.as_slice::<f32>().unwrap();
         assert!(after.iter().zip(target).all(|(a, b)| (a - b).abs() < 5e-3));
         assert_eq!(state.updates, 1);
+    }
+
+    #[test]
+    fn resumed_ema_preserves_values_and_parameter_training_state() {
+        use crate::training::checkpoint::{decode_record, encode_record};
+
+        let device = burn::tensor::Device::flex().autodiff();
+        let initial = LinearConfig::new(2, 1).init(&device);
+        let mut live = initial.clone();
+        live.weight = live
+            .weight
+            .map(|value| (value + 1.0).detach().require_grad());
+        let mut state = EmaState {
+            base_decay: 0.9999,
+            updates: 2000,
+        };
+        let ema = update_model(init_model(&initial), &live, &mut state).unwrap();
+        assert!(!ema.weight.val().is_autodiff());
+        assert!(live.weight.val().is_require_grad());
+
+        let bytes = encode_record(ema.clone().into_record()).unwrap();
+        let restored = init_model(&initial).load_record(decode_record(bytes, &device).unwrap());
+        let mut resumed_state = state.clone();
+        let expected = update_model(ema, &live, &mut state).unwrap();
+        let resumed = update_model(restored, &live, &mut resumed_state).unwrap();
+        assert_eq!(resumed_state, state);
+        assert_eq!(state.updates, 2002);
+        assert_eq!(resumed.weight.id, live.weight.id);
+        assert_eq!(
+            resumed.weight.val().into_data(),
+            expected.weight.val().into_data()
+        );
+        assert!(resumed.train().weight.val().is_require_grad());
     }
 
     #[test]
