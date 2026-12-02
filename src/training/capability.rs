@@ -30,8 +30,7 @@ impl Spike {
     }
 }
 
-/// Hardware-gated phase-0 smoke test. It compiles on every training build and can be run on the
-/// selected adapter with `cargo test --features training wgpu_autodiff_capability -- --ignored`.
+/// Exercise a WGPU forward pass, backward pass, optimizer update, and validation pass.
 #[test]
 #[ignore = "requires a local WGPU adapter"]
 fn wgpu_autodiff_capability() {
@@ -79,9 +78,6 @@ fn validation_backend_does_not_mutate_batch_norm_state() {
 }
 
 /// Batch-one depthwise backward exercises the gather path used by detector training.
-/// Run on a local adapter with:
-/// `cargo test --release --features training wgpu_depthwise_batch_one_backward -- --ignored`.
-/// Synthetic inputs keep this regression independent of model weights and training datasets.
 #[test]
 #[ignore = "requires a local WGPU adapter"]
 fn wgpu_depthwise_batch_one_backward() {

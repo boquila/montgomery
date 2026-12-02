@@ -13,7 +13,7 @@
 
 extern crate alloc;
 
-// Burn 0.22's RecordState derive resolves support symbols through the consuming crate.
+// Burn's RecordState derive resolves these symbols through the consuming crate.
 #[cfg(feature = "training")]
 #[doc(hidden)]
 pub use burn::optim::{RecordState, StateSink, StateSource, join_path};
@@ -1232,6 +1232,19 @@ type ModelLoader = Box<dyn FnOnce(&Device) -> Result<RuntimeModel> + Send>;
 #[cfg(feature = "pretrained")]
 type StoreFactory = Box<dyn FnOnce() -> burn_store::BurnpackStore + Send>;
 
+#[cfg(feature = "pretrained")]
+fn file_store(path: PathBuf) -> StoreFactory {
+    Box::new(move || burn_store::BurnpackStore::from_file(path))
+}
+
+#[cfg(feature = "pretrained")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    Inference,
+    #[cfg(feature = "onnx")]
+    Export,
+}
+
 /// Native inference artifacts omit the one-to-many heads and the auxiliary mask-training tower.
 #[cfg(feature = "pretrained")]
 fn keep_inference_tensor(path: &str, _container: &str) -> bool {
@@ -1277,38 +1290,6 @@ fn apply_burnpack<M: burn::module::Module>(
     Ok(result)
 }
 
-/// Construct the requested model inside a large-stack worker and load its native Burnpack
-/// artifact from a file path.
-///
-/// Deep module construction overflows the small default main-thread stack on Windows in debug
-/// builds, so the graph is built in the worker thread.
-#[cfg(feature = "pretrained")]
-fn load_model_checkpoint(
-    model_id: ModelId,
-    checkpoint: PathBuf,
-    device: Device,
-    num_classes: usize,
-) -> Result<RuntimeModel> {
-    let factory: StoreFactory = Box::new(move || burn_store::BurnpackStore::from_file(&checkpoint));
-    run_model_loader(model_id, num_classes, factory, device)
-}
-
-/// Construct the requested model and load its native Burnpack artifact from in-memory bytes.
-///
-/// WebAssembly has no filesystem, and embedded hosts keep the artifact resident; both share
-/// this path with the file-backed loader.
-#[cfg(feature = "pretrained")]
-fn load_model_checkpoint_bytes(
-    model_id: ModelId,
-    artifact: burn::tensor::Bytes,
-    device: Device,
-    num_classes: usize,
-) -> Result<RuntimeModel> {
-    let factory: StoreFactory =
-        Box::new(move || burn_store::BurnpackStore::from_bytes(Some(artifact)));
-    run_model_loader(model_id, num_classes, factory, device)
-}
-
 /// Build the graph for `model_id` on `device` and load its weights through a deferred Burnpack
 /// store.
 ///
@@ -1320,6 +1301,7 @@ fn run_model_loader(
     num_classes: usize,
     factory: StoreFactory,
     device: Device,
+    mode: LoadMode,
 ) -> Result<RuntimeModel> {
     use crate::models::PrepareForInference;
 
@@ -1337,12 +1319,15 @@ fn run_model_loader(
     macro_rules! prepared {
         ($config:ty, $variant:path) => {
             move |device: &Device| -> Result<RuntimeModel> {
-                let model = inference_burnpack::load(
-                    <$config>::default().init_with_classes(num_classes, device),
-                    factory(),
-                    device,
-                    |model| model.prepare_for_inference(model_id.into()),
-                )?;
+                let model = <$config>::default().init_with_classes(num_classes, device);
+                let model = if mode == LoadMode::Inference {
+                    inference_burnpack::load(model, factory(), device, |model| {
+                        model.prepare_for_inference(model_id.into())
+                    })?
+                } else {
+                    // The ONNX bridge loads these parameters into the original, unfused graph.
+                    load_burnpack(model, factory())?
+                };
                 Ok($variant(Box::new(model)))
             }
         };
@@ -2260,11 +2245,13 @@ impl Predictor {
                     .into(),
             );
         }
-        Self::load_from_metadata_bytes(
-            burn::tensor::Bytes::from_bytes_vec(artifact.to_vec()),
+        let bytes = burn::tensor::Bytes::from_bytes_vec(artifact.to_vec());
+        Self::from_store(
+            Box::new(move || burn_store::BurnpackStore::from_bytes(Some(bytes))),
             device,
             options,
             metadata,
+            LoadMode::Inference,
         )
     }
 
@@ -2275,36 +2262,22 @@ impl Predictor {
         options: PredictOptions,
         metadata: ArtifactMetadata,
     ) -> Result<Self> {
-        let options = options.validate()?;
-        let model_id = metadata
-            .model_id
-            .ok_or("internal error: artifact architecture was not resolved")?;
-        let class_names = metadata
-            .class_names
-            .unwrap_or_else(|| catalog_class_names(model_id));
-        let input_size = metadata
-            .input_size
-            .unwrap_or_else(|| catalog_input_size(model_id));
-        let model = load_model_checkpoint(model_id, checkpoint, device.clone(), class_names.len())?;
-        Ok(Self {
-            #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
-            dense_graphs: None,
-            model_id,
-            model,
+        Self::from_store(
+            file_store(checkpoint),
             device,
             options,
-            class_names,
-            input_size,
-        })
+            metadata,
+            LoadMode::Inference,
+        )
     }
 
-    /// Build the graph described by artifact metadata and load its weights from in-memory bytes.
     #[cfg(feature = "pretrained")]
-    fn load_from_metadata_bytes(
-        artifact: burn::tensor::Bytes,
+    fn from_store(
+        store: StoreFactory,
         device: Device,
         options: PredictOptions,
         metadata: ArtifactMetadata,
+        mode: LoadMode,
     ) -> Result<Self> {
         let options = options.validate()?;
         let model_id = metadata
@@ -2316,8 +2289,7 @@ impl Predictor {
         let input_size = metadata
             .input_size
             .unwrap_or_else(|| catalog_input_size(model_id));
-        let model =
-            load_model_checkpoint_bytes(model_id, artifact, device.clone(), class_names.len())?;
+        let model = run_model_loader(model_id, class_names.len(), store, device.clone(), mode)?;
         Ok(Self {
             #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
             dense_graphs: None,
@@ -2348,8 +2320,24 @@ impl Predictor {
         device: Device,
         options: PredictOptions,
     ) -> Result<Self> {
+        Self::from_checkpoint_with_mode(
+            model_id,
+            checkpoint.into(),
+            device,
+            options,
+            LoadMode::Inference,
+        )
+    }
+
+    #[cfg(feature = "pretrained")]
+    fn from_checkpoint_with_mode(
+        model_id: ModelId,
+        checkpoint: PathBuf,
+        device: Device,
+        options: PredictOptions,
+        mode: LoadMode,
+    ) -> Result<Self> {
         let options = options.validate()?;
-        let checkpoint = checkpoint.into();
         require_burnpack_path(&checkpoint)?;
         let mut metadata = artifact_metadata(&checkpoint)?;
         if metadata
@@ -2363,7 +2351,7 @@ impl Predictor {
             .into());
         }
         metadata.model_id = Some(model_id);
-        Self::load_from_metadata(checkpoint, device, options, metadata)
+        Self::from_store(file_store(checkpoint), device, options, metadata, mode)
     }
 
     /// Load a native artifact exported from a training checkpoint, using its embedded ordered

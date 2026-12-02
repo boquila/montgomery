@@ -5,7 +5,6 @@ edition = "2024"
 description = "Native YOLO inference and training in Rust with Burn"
 license = "AGPL-3.0"
 repository = "https://github.com/boquila/montgomery"
-homepage = "https://github.com/boquila/montgomery"
 readme = "README.md"
 keywords = ["computer-vision", "yolo", "burn", "inference", "training"]
 categories = ["computer-vision", "science"]
@@ -22,7 +21,7 @@ training = [
     "gpu",
     "burn/autodiff",
     "burn/optim",
-    # burn-optim 0.22.0 only compiles with std.
+    # Burn's optimizer requires std.
     "burn/std",
     "dep:rand",
     "dep:rand_chacha",
@@ -34,8 +33,7 @@ training = [
 cpu-simd = ["burn-flex/simd", "burn-flex/x86-v4"]
 
 [dependencies]
-# Burn 0.22 gates its Flex CPU backend behind `burn/flex`; without it `Device::flex()` and the
-# default CPU device are unavailable.
+# Flex provides Montgomery's default CPU device.
 burn = { version = "=0.23.0-pre.1", default-features = false, features = ["flex"] }
 burn-flex = "=0.23.0-pre.1"
 burn-store = { version = "=0.23.0-pre.1", default-features = false, features = ["std", "pytorch", "memmap"], optional = true }

@@ -110,7 +110,7 @@ pub fn assign(
     assign_inner(ground_truth, predictions, anchors, top_k, false)
 }
 
-/// YOLO26 selects one aligned anchor per target after overlapping targets resolve ownership.
+/// Select one aligned anchor per target after overlapping targets resolve ownership.
 pub(crate) fn assign_one_to_one(
     ground_truth: &[TalGroundTruth],
     predictions: TalPredictions<'_>,

@@ -308,10 +308,7 @@ impl Trainer {
             self.state.accumulation_position = 0;
             let after_step_started = Instant::now();
             after_step(&model, self.state.optimizer_step).map_err(EngineError)?;
-            // Burn 0.22 can otherwise accumulate a very deep asynchronous optimizer/EMA queue
-            // for light segmentation batches. Closing each completed optimizer step bounds the
-            // queue; heavier batches naturally hide this, but 640 px segmentation regresses
-            // sharply without the boundary.
+            // Bound queued optimizer and EMA work to one completed step.
             group_device
                 .as_ref()
                 .expect("a training group has a device")
