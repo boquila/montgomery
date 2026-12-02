@@ -1,8 +1,10 @@
-# Montgomery vs Ultralytics training performance
+# Montgomery vs Ultralytics training and inference performance
 
-This RTX 5080 benchmark measures the time from launching the training command through three epochs and the final resumable checkpoint. The full 21-workload matrix also includes separately sampled peaks for process-tree RAM and dedicated GPU memory.
+On the RTX 5080, Montgomery's latest YOLO26n inference benchmark at `b0cdb814` measured 22.9% lower median latency for semantic segmentation and 3.6% lower for depth. Ultralytics had faster first predictions and used less GPU memory for depth. [Inference timings, memory and output agreement](#yolo26-per-pixel-inference-on-the-rtx-5080)
 
-## Classification, other tasks and memory
+The seven training comparisons below use `f741d0c`. The full 21-workload training matrix and its charts use December main at `522ac54`. Training timings include process startup, three epochs and the final resumable checkpoint. [Training matrix and build details](#builds-and-workload)
+
+## Training follow-up on classification, detection and instance segmentation
 
 Montgomery finished all seven sampled training workloads sooner and used less system RAM in each. Classification used 0.33–0.40 GiB of system RAM and 0.22–0.23 GiB of GPU memory. Two vision workloads used more GPU memory than Ultralytics.
 
@@ -24,7 +26,7 @@ Classification used all ten ImageNet10 classes, with 12 distinct training images
 
 **Loader controls.** Four requested Ultralytics workers produced a peak of nine processes for YOLOv8n classification on Windows. With zero workers it peaked at two processes and 1.70 GiB RAM, down from 5.95 GiB. Montgomery used one process. Changing Montgomery's 1280 px segmentation settings from four workers and two prefetched batches to one of each saved about 11 MiB of working set. VRAM was 4.64 GiB in that run. Lower prefetch had little effect on this workload.
 
-### YOLO26 per-pixel inference on the RTX 5080
+## YOLO26 per-pixel inference on the RTX 5080
 
 The native Vulkan predictor and Ultralytics CUDA ran YOLO26n on the same eight predecoded COCO8 photos. Both returned the complete source-resolution map to the host before the timer stopped. Each framework ran in two fresh processes per task, with one priming pass and two measured passes per process. The table pools the 32 measured calls per framework and task. The first pair ran Montgomery first and the second ran Ultralytics first.
 
@@ -46,11 +48,11 @@ System RAM is the process-tree working set. Dedicated VRAM is the Windows per-pr
 
 The GPU predictor records recurring canvases on a private Vulkan device on the selected adapter. One stream serializes these predictions through host readback. A shared cache retains up to four graphs across predictors. A graph is admitted when the allocator reports at most 512 MiB reserved, or one eighth of device capacity on smaller adapters. Recording can temporarily exceed that threshold. New shapes run eagerly first. The GPU CLI and `Predictor::new_on_gpu` use this path for YOLO26n semantic and depth at up to their native resolution. Explicitly supplied devices and default devices already initialized by another library use ordinary eager execution.
 
-Both measured native processes produced identical maps. Across 2,242,340 pixels, class IDs agreed with Ultralytics on 99.699% of pixels, and mean absolute depth disagreement was 0.00629 m (99th percentile 0.03909 m). These photos have no semantic or depth ground truth. The asset includes raw priming and measured latencies, executable and weight hashes, per-image output comparisons and memory samples. [Benchmark data](assets/task-memory-comparison.json)
+Both measured native processes produced identical maps. Across 2,242,340 pixels, class IDs agreed with Ultralytics on 99.699% of pixels, and mean absolute depth disagreement was 0.00629 m (99th percentile 0.03909 m). These photos have no semantic or depth ground truth. The asset includes raw priming and measured latencies, executable and weight hashes, per-image output comparisons and sampled memory peaks. [Benchmark data](assets/task-memory-comparison.json)
 
 Montgomery used Burn 0.23.0-pre.1 and CubeCL 0.12.0-pre.1. Ultralytics used 8.4.117 with PyTorch 2.11.0+cu130 and FP32 inputs. The measured Montgomery commit is `b0cdb814`. [Tagged source](https://github.com/boquila/montgomery/tree/benchmarks/inference-2026-12-02-dense-replay)
 
-#### Earlier GPU runtime
+### Earlier GPU runtime
 
 Semantic segmentation assigns a class to each pixel. Depth estimation assigns a distance in meters to each pixel. On each of eight predecoded COCO8 photos, we measured from the call to the predictor until the full source-resolution map was available on the host. Each process loaded its model, warmed the eight inputs, then timed two passes at batch one. The table reports the median of those 16 calls. Atlas was active during the comparison.
 
@@ -69,14 +71,7 @@ On supported devices the predictor uploads RGB bytes and resizes and normalizes 
 
 For wide FP32 convolutions on Vulkan adapters lacking a suitable matrix instruction, the predictor uses CubeK's tiled Unit convolution. It reads image patches directly. On the RTX 5080, one 256-to-256-channel depth convolution went from 8.78 to 0.99 ms and produced identical FP32 output. [Ultralytics model fusion](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/nn/tasks.py#L236) · [Ultralytics semantic predictor](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/models/yolo/semantic/predict.py)
 
-To repeat the timed runs, use the same eight PNG paths in the order recorded in the results. Both harnesses accept a model, an output directory (use `-` for timing only) and the image paths. Substitute the corresponding depth weights to measure depth. [Rust harness](../tools/bench_dense_predict.rs) · [Ultralytics harness](../tools/bench_dense_predict.py)
-
-```console
-cargo run --locked --release --features training --example bench_dense_predict -- yolo26n-sem.bpk - <eight PNG paths>
-uv run --project tools tools/bench_dense_predict.py target/yolo26n-sem.pt - <eight PNG paths>
-```
-
-#### Earlier CPU postprocessing optimization
+### Earlier CPU postprocessing optimization
 
 | Inference workload | Montgomery ms/image, before → after | Ultralytics ms/image | System RAM, before → after / U (GiB) | VRAM, after / U (GiB) |
 | --- | ---: | ---: | ---: | ---: |
@@ -223,7 +218,7 @@ The nine points of comparison in the trial chart cover YOLOv8n, YOLO11n and YOLO
 
 The earlier tag reproduced its previous TAL implementation on 24,576 generated inputs. The revised branch instead checks target assignment against the pinned Ultralytics implementation. It uses CIoU, expands small candidate regions, resolves ownership before normalizing scores and retains one final anchor per target for the one-to-one head. An independent CPU comparison matched foreground indices and owners in 768 trials, with a maximum score or overlap difference of 2.39 × 10⁻⁷. Montgomery chooses the lower anchor index for tied scores. PyTorch leaves that ordering unspecified. [Pinned assigner](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/tal.py)
 
-The revised detector averages four DFL sides, measures normalized YOLO26 side errors in pixels, and matches the reference gradients for coincident box edges. YOLOv10 and YOLO26 train with the same decaying dual-head weights. Segmentation computes auxiliary BCE/Dice at the semantic head resolution with per-image, per-class reduction and branch-specific foreground checks. Detection and segmentation scale backward by the actual microbatch size while reporting the unscaled loss. These corrections change the objective relative to the previous native tag. On the RTX 5080, four direct and DFL loss checks agreed with the Flex CPU backend on all positive anchors. The largest absolute difference across loss values and raw-logit gradients was 7.63 ? 10??. Timing differences combine changes to the objective and implementation. Convergence and validation accuracy require separate measurements. [Pinned losses](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/loss.py)
+The revised detector averages four DFL sides, measures normalized YOLO26 side errors in pixels, and matches the reference gradients for coincident box edges. YOLOv10 and YOLO26 train with the same decaying dual-head weights. Segmentation computes auxiliary BCE/Dice at the semantic head resolution with per-image, per-class reduction and branch-specific foreground checks. Detection and segmentation scale backward by the actual microbatch size while reporting the unscaled loss. These corrections change the objective relative to the previous native tag. On the RTX 5080, four direct and DFL loss checks agreed with the Flex CPU backend on all positive anchors. The largest absolute difference across loss values and raw-logit gradients was 7.63 × 10⁻⁶. Timing differences combine changes to the objective and implementation. Convergence and validation accuracy require separate measurements. [Measured differences](assets/training-benchmark-controls.json) · [Pinned losses](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/loss.py)
 
 ### Remaining opportunities
 
@@ -237,7 +232,7 @@ The raw files preserve timings, memory summaries, task settings and failed attem
 
 All 114 timed commands, 42 warm-ups and 42 memory runs completed with three finite epoch losses each. The 42 resource passes collected 11,716 samples with GPU attribution and no reported monitoring errors. Montgomery's path-and-length dataset fingerprints matched September. Independent byte comparisons matched all 204 prepared image and label files to their source archives. Atlas was reported stopped during the 14th case, YOLOv8n segmentation at 1280 px, and restarted after five tag cases. During later controls, ten-second samples attributed up to 31.5% of machine CPU and no GPU-engine activity to processes named Atlas. CPU contention can affect these end-to-end times. The September dirty checkout and the intervening application changes prevent assigning the entire historical delta to dependencies.
 
-Restore the weights and dataset inputs listed by SHA-256 in the December results. The benchmark expects the official `.pt` and converted `.bpk` pairs under `target/` and the ImageNet10, COCO8 and COCO8-seg source fixtures under `target/training-quality/`. From the measured checkout, run the documented matrix with the locked tools environment.
+Restore the weights and dataset inputs listed by SHA-256 in the December results. The benchmark expects the official `.pt` and converted `.bpk` pairs under `target/` and the ImageNet10, COCO8 and COCO8-seg source fixtures under `target/training-quality/`. From `benchmarks/training-2026-12-02-main` (`522ac54`), run the matrix with the locked tools environment.
 
 ```console
 uv run --locked --project tools tools/benchmark_training.py --docs-matrix --output target/performance-comparison-rerun
@@ -249,10 +244,21 @@ To compare just the two follow-up workloads, check out `benchmarks/training-2026
 uv run --locked --project tools tools/benchmark_training.py --scenario yolov8n-detect --scenario yolo26n-segment-1280px --repeats 1 --segmentation-repeats 2 --no-resource-monitor --output target/performance-comparison-followup
 ```
 
-For the dense predictors, use the eight COCO8 train and validation files listed in the task-memory results. Decode each JPEG once to RGB8 and save lossless PNGs under `target/dense-coco8` with the original stems. Run both predictors on the sorted PNGs. These PowerShell commands time semantic segmentation with host output. Substitute the corresponding depth weights to time depth estimation.
+For the latest dense inference comparison, use `benchmarks/inference-2026-12-02-dense-replay` (`b0cdb814`). Restore `yolo26n-sem.bpk` and `yolo26n-depth.bpk` in the repository root and their official `.pt` counterparts under `target/`. Decode the eight COCO8 JPEGs in `inference_inputs` to RGB8 PNGs under `target/dense-coco8`, retaining their original stems. The results list each PNG's SHA-256 and the model hashes. [Inputs and hashes](assets/task-memory-comparison.json)
+
+These PowerShell commands reproduce the two timed pairs. Each invocation prints eight priming times to stderr and 16 measured times in milliseconds to stdout. Pool the 32 measured times per framework and task for the median and p95. Each harness saves the full maps after timing for output comparison. [Rust harness](../tools/bench_dense_predict.rs) · [Ultralytics harness](../tools/bench_dense_predict.py)
 
 ```powershell
+$env:CUBECL_ENVIRONMENT = 'montgomery-chosen-pre1-4f28426'
 $frames = (Get-ChildItem target/dense-coco8 -Filter *.png | Sort-Object Name).FullName
-cargo run --locked --release --features training --example bench_dense_predict -- yolo26n-sem.bpk - @frames
-uv run --locked --project tools tools/bench_dense_predict.py target/yolo26n-sem.pt - @frames
+function Measure-Montgomery($task, $pair) {
+    cargo run --locked --release --features training --example bench_dense_predict -- "yolo26n-$task.bpk" "target/dense-results/native-$pair-$task" @frames
+}
+function Measure-Ultralytics($task, $pair) {
+    uv run --locked --project tools tools/bench_dense_predict.py "target/yolo26n-$task.pt" "target/dense-results/ultralytics-$pair-$task" @frames
+}
+foreach ($task in 'sem', 'depth') { Measure-Montgomery $task 'a' }
+foreach ($task in 'depth', 'sem') { Measure-Ultralytics $task 'a' }
+foreach ($task in 'sem', 'depth') { Measure-Ultralytics $task 'b' }
+foreach ($task in 'depth', 'sem') { Measure-Montgomery $task 'b' }
 ```
