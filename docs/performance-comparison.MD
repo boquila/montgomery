@@ -13,6 +13,8 @@ These two RTX 5080 workloads exercise the classic DFL detector and the dual-head
 
 The previous branch is tagged `benchmarks/training-2026-12-02-optimized`. The revised branch is tagged `benchmarks/training-2026-12-02-loss-optimizations` at `f741d0c`. A second warmed segmentation comparison in reverse order took 20.03 s for Montgomery and 20.56 s for Ultralytics. Across both trials the medians were 19.97 s and 20.97 s. The two Ultralytics medians in the full matrix were 12.00 s and 16.25 s respectively. The difference between sessions matters when interpreting these short runs. Each workload received a prime before timing. The named cache was shared between compatible builds, so prime times depend on what was already cached. Validation and memory sampling were disabled during timing. [Exact commands, binary hashes and prime times](assets/training-benchmark-controls.json)
 
+The revised build's untimed primes took 7.67 s for detection and 31.52 s for segmentation. Ultralytics took 17.92 s and 21.12 s. Ultralytics finished segmentation sooner on the first launch. With seed 0, the revised native segmentation runs ended at reported losses of 7.16, 6.89 and 7.64. GPU training varied across launches even with the same input fingerprint.
+
 ## Change since September 2026
 
 Ultralytics finished sooner than the original December main build in all 21 workloads. Montgomery previously won 13, including all classification and 640 px cases. Montgomery still used less host RAM in every case. The largest percentage increase was YOLOv8n classification, from 3.74 to 23.18 seconds.
@@ -154,7 +156,7 @@ Restore the weights and dataset inputs listed by SHA-256 in the December results
 uv run --locked --project tools tools/benchmark_training.py --docs-matrix --output target/performance-comparison-rerun
 ```
 
-To compare just the two follow-up workloads, check out `benchmarks/training-2026-12-02-loss-optimizations`, restore the same inputs, and run:
+To compare just the two follow-up workloads, check out `benchmarks/training-2026-12-02-loss-optimizations`, restore the same inputs, and run the smaller matrix.
 
 ```console
 uv run --locked --project tools tools/benchmark_training.py --scenario yolov8n-detect --scenario yolo26n-segment-1280px --repeats 1 --segmentation-repeats 2 --no-resource-monitor --output target/performance-comparison-followup
