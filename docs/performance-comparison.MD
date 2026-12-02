@@ -2,6 +2,43 @@
 
 This RTX 5080 benchmark measures the time from launching the training command through three epochs and the final resumable checkpoint. The full 21-workload matrix also includes separately sampled peaks for process-tree RAM and dedicated GPU memory.
 
+## Classification, other tasks and memory
+
+Montgomery finished all seven sampled training workloads sooner and used less system RAM in each. Classification used 0.33–0.40 GiB of system RAM and 0.22–0.23 GiB of GPU memory. Two vision workloads used more GPU memory than Ultralytics.
+
+Each cell gives **Montgomery / Ultralytics** on the RTX 5080. Training times cover three epochs, including process startup and checkpoints. System RAM is peak process-tree working set. VRAM is peak dedicated GPU memory attributed to the same processes. Memory comes from separate runs sampled every 100 ms. Shared pages can count in more than one process's working set. The raw results also include private bytes, process counts and sampling intervals. [Commands, samples and build identities](assets/task-memory-comparison.json)
+
+| Training workload | Wall time (s) | System RAM (GiB) | VRAM (GiB) |
+| --- | ---: | ---: | ---: |
+| YOLOv8n classify, 224 px | 2.21 / 13.21 | 0.33 / 5.95 | 0.22 / 0.44 |
+| YOLO11n classify, 224 px | 3.88 / 15.44 | 0.33 / 6.02 | 0.23 / 0.44 |
+| YOLO26n classify, 224 px | 3.08 / 14.14 | 0.40 / 6.02 | 0.23 / 0.44 |
+| YOLOv8n detect, 640 px | 5.09 / 17.54 | 0.40 / 4.69 | 0.88 / 0.84 |
+| YOLO26n detect, 640 px | 9.50 / 16.43 | 0.46 / 4.67 | 1.00 / 1.01 |
+| YOLO26n instance segment, 640 px | 11.34 / 16.03 | 0.48 / 4.72 | 1.26 / 1.62 |
+| YOLO26n instance segment, 1280 px | 19.97 / 20.97 | 0.53 / 5.35 | 4.61 / 4.38 |
+
+Classification used all ten ImageNet10 classes, with 12 distinct training images repeated four times per epoch. COCO8 and COCO8-seg used four distinct training images repeated eight times. The three classifiers and both new 640 px YOLO26 rows each received one prime, one unmonitored timing and one memory pass per framework. The other two rows reuse the earlier unmonitored timings and have fresh memory passes. All seven used the tagged `f741d0c` executable, batch 2 and four requested workers. The small repeated datasets measure short-run cost. Validation was disabled.
+
+**Change from earlier Montgomery builds.** YOLOv8n classification went from 0.37 GiB RAM / 2.19 GiB VRAM on December main to 0.33 / 0.22. YOLO26n instance segmentation at 1280 px went from 0.59 / 6.73 on main to 0.57 / 5.05 on the first optimized tag, then to 0.53 / 4.61 on the loss-optimization tag.
+
+**Loader controls.** Four requested Ultralytics workers produced a peak of nine processes for YOLOv8n classification on Windows. With zero workers it peaked at two processes and 1.70 GiB RAM, down from 5.95 GiB. Montgomery used one process. Changing Montgomery's 1280 px segmentation settings from four workers and two prefetched batches to one of each saved about 11 MiB of working set. VRAM was 4.64 GiB in that run. Lower prefetch had little effect on this workload.
+
+### Semantic segmentation and depth inference
+
+Montgomery supports these two YOLO26 tasks for prediction. We used all eight distinct COCO8 photographs, with the same decoded RGB pixels on each side. Each process loaded its model and images, warmed every input shape once, then timed two passes at batch 1. Time covers preprocessing through a complete source-resolution map on the host. A separate process measured peak memory without saving maps.
+
+| Inference workload | Montgomery ms/image, before → after | Ultralytics ms/image | System RAM, before → after / U (GiB) | VRAM, after / U (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| YOLO26n semantic, 1024 px | 55.15 → 34.15 | 5.36 | 0.297 → 0.250 / 1.369 | 0.17 / 0.55 |
+| YOLO26n depth, 768 px | 40.16 → 39.61 | 6.56 | 0.251 → 0.246 / 1.534 | 0.23 / 0.45 |
+
+The revised predictor retains two rows of intermediate pixels for both bilinear resizes. For a square 1024 px semantic input, the 19-class float canvas alone used to occupy 76 MiB. The two rows occupy 152 KiB, alongside coordinate tables and the source-size result. The first unmonitored semantic timings varied substantially. Two additional paired launches in opposite orders gave 55.15 / 34.15 ms and 54.74 / 34.08 ms for the previous / revised build. The table uses the median of the three process medians. Depth and Ultralytics timings use one process median of 16 calls each. The small depth latency difference is within run-to-run variation.
+
+Across 2,242,340 pixels, the old and revised native maps were bit-identical for both tasks. Against Ultralytics, semantic class IDs agreed on 99.70% of pixels. Mean absolute depth disagreement was 0.0062 m, with a 99th percentile of 0.0387 m. The photos have no Cityscapes semantic labels or measured depth in this fixture, so these numbers measure agreement between implementations. The revised runtime is tagged `benchmarks/inference-2026-12-02-dense-maps` at `4ae5768`. [Image and model hashes, raw timings and map comparisons](assets/task-memory-comparison.json)
+
+An instrumented run locates the remaining latency. For semantic segmentation, median image preparation and upload submission took 7.49 ms, model execution through host readback took 11.14 ms, and source-map assembly took 15.42 ms. For depth the same stages took 4.25, 34.53 and 0.58 ms. Semantic postprocessing is a candidate for device-side execution. The measured depth bottleneck is the model and its readback.
+
 ## Follow-up on the published branch
 
 These two RTX 5080 workloads exercise the classic DFL detector and the dual-head segmentation model. Each cell is one warmed, unprofiled three-epoch command, including startup and resumable checkpoints. All runs used the same batch size, images, input resolution and precision settings as the December matrix.
@@ -160,4 +197,12 @@ To compare just the two follow-up workloads, check out `benchmarks/training-2026
 
 ```console
 uv run --locked --project tools tools/benchmark_training.py --scenario yolov8n-detect --scenario yolo26n-segment-1280px --repeats 1 --segmentation-repeats 2 --no-resource-monitor --output target/performance-comparison-followup
+```
+
+For the dense predictors, use the eight COCO8 train and validation files listed in the task-memory results. Decode each JPEG once to RGB8 and save lossless PNGs under `target/dense-coco8` with the original stems. Run both predictors on the sorted PNGs. These PowerShell commands time semantic segmentation with host output. Substitute the corresponding depth weights to time depth estimation.
+
+```powershell
+$frames = (Get-ChildItem target/dense-coco8 -Filter *.png | Sort-Object Name).FullName
+cargo run --locked --release --features training --example bench_dense_predict -- yolo26n-sem.bpk - @frames
+uv run --locked --project tools tools/bench_dense_predict.py target/yolo26n-sem.pt - @frames
 ```
