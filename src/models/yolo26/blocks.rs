@@ -22,55 +22,59 @@ pub struct Conv {
     conv: Conv2d,
     bn: BatchNorm,
     act: bool,
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "pretrained", feature = "gpu"))]
     #[module(skip)]
-    depth_patch_matmul: bool,
+    use_unit_conv: bool,
 }
 
-#[cfg(feature = "gpu")]
-const DEPTH_PATCH_ELEMENTS: usize = 8 * 1024 * 1024;
-
 impl Conv {
+    fn convolve(&self, input: Tensor<4>) -> Tensor<4> {
+        #[cfg(all(feature = "pretrained", feature = "gpu"))]
+        if self.use_unit_conv
+            && let Some(bias) = &self.conv.bias
+            && let Some(output) =
+                super::dense_conv::conv3x3(&input, self.conv.weight.val(), bias.val())
+        {
+            return output;
+        }
+        self.conv.forward(input)
+    }
+
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let x = self.conv.forward(input);
-        // Checkpoint convolutions are bias-free. A bias is installed only when the
-        // predictor folds this layer's inference batch normalization into its weights.
+        // Checkpoint convolutions are bias-free. The predictor installs a bias
+        // when it folds this layer's inference batch normalization into the weights.
         let x = if self.conv.bias.is_some() {
-            x
+            self.convolve(input)
         } else {
-            self.bn.forward(x)
+            self.bn.forward(self.conv.forward(input))
         };
         if self.act { silu(x) } else { x }
     }
 
-    /// Stride-one 3x3 layers in the fixed-width depth decoder. CubeCL can fall back
-    /// to scalar direct convolution here even when its matrix multiply is fast.
-    pub(super) fn forward_depth_3x3(&self, input: Tensor<4>) -> Tensor<4> {
-        #[cfg(feature = "gpu")]
-        if let Some(bias) = &self.conv.bias
-            && self.depth_patch_matmul
-            && depth_patch_fits(input.dims())
-        {
-            let x = depth_conv3x3(
-                input,
-                self.conv.weight.val(),
-                bias.val(),
-                DEPTH_PATCH_ELEMENTS,
-            );
-            return silu(x);
-        }
-        self.forward(input)
-    }
-
+    /// Prepare a convolution in the depth or semantic head for inference.
     #[cfg(feature = "pretrained")]
-    pub(super) fn prepare_depth_conv(&mut self) {
+    pub(super) fn prepare_dense_head_conv(&mut self) {
         self.fold_batch_norm();
         #[cfg(feature = "gpu")]
-        if self.conv.kernel_size == [3, 3] && self.conv.bias.is_some() && !self.depth_patch_matmul {
+        if !self.use_unit_conv
+            && self.conv.kernel_size == [3, 3]
+            && self.conv.stride == [1, 1]
+            && self.conv.dilation == [1, 1]
+            && matches!(self.conv.padding, PaddingConfig2d::Explicit(1, 1, 1, 1))
+            && self.conv.groups == 1
+            && self.conv.bias.is_some()
+        {
             let weight = self.conv.weight.val();
-            if needs_depth_patch_matmul(&weight) {
-                self.conv.weight = burn::module::Param::from_tensor(pack_depth_weight(weight));
-                self.depth_patch_matmul = true;
+            if super::dense_conv::supported(&weight) {
+                let [outputs, channels, h, w] = weight.dims();
+                // Materialize the channels-last kernel once; preserve Conv2d's logical OIHW axes.
+                let packed = weight
+                    .permute([0, 2, 3, 1])
+                    .reshape([outputs, h * w * channels])
+                    .reshape([outputs, h, w, channels])
+                    .permute([0, 3, 1, 2]);
+                self.conv.weight = burn::module::Param::from_tensor(packed);
+                self.use_unit_conv = true;
             }
         }
     }
@@ -100,96 +104,6 @@ impl Conv {
         self.conv.weight = Param::from_tensor(weight.detach());
         self.conv.bias = Some(Param::from_tensor(bias.detach()));
     }
-}
-
-#[cfg(feature = "gpu")]
-fn depth_patch_fits([batch, channels, height, width]: [usize; 4]) -> bool {
-    let row_elements = batch
-        .checked_mul(channels)
-        .and_then(|n| n.checked_mul(width))
-        .and_then(|n| n.checked_mul(9));
-    height > 0 && matches!(row_elements, Some(1..=DEPTH_PATCH_ELEMENTS))
-}
-
-#[cfg(all(feature = "pretrained", feature = "gpu"))]
-fn needs_depth_patch_matmul(input: &Tensor<4>) -> bool {
-    use burn::{backend::DispatchDevice, tensor::DType};
-    use cubecl::ir::{ElemType, FloatKind};
-
-    let device = input.device();
-    let DispatchDevice::Cube(device) = device.as_dispatch() else {
-        return false;
-    };
-    let client = device.client();
-    // CubeK's fp32 implicit-GEMM convolution candidates require either an f32
-    // or a TF32 matrix instruction. Keep native selection wherever one exists.
-    let f32_type = ElemType::Float(FloatKind::F32);
-    let matrix = &client.properties().features.matmul;
-    input.dtype() == DType::F32
-        && client.name() == "wgpu<spirv>"
-        && !matrix.cmma.iter().chain(&matrix.mma).any(|tile| {
-            matches!(
-                tile.a_type,
-                ElemType::Float(FloatKind::F32 | FloatKind::TF32)
-            ) && tile.a_type == tile.b_type
-                && tile.cd_type == f32_type
-        })
-}
-
-#[cfg(any(all(feature = "pretrained", feature = "gpu"), test))]
-fn pack_depth_weight(weight: Tensor<4>) -> Tensor<4> {
-    let [outputs, channels, h, w] = weight.dims();
-    // Materialize the patch matrix once, then retain OIHW logical axes for Conv2d.
-    weight
-        .permute([0, 2, 3, 1])
-        .reshape([outputs, h * w * channels])
-        .reshape([outputs, h, w, channels])
-        .permute([0, 3, 1, 2])
-}
-
-/// Pad once, then form a dense matrix of 3x3 patches for one output band at a
-/// time. The workspace limit is measured in elements (32 MiB for fp32 by default).
-#[cfg(any(feature = "gpu", test))]
-fn depth_conv3x3(
-    input: Tensor<4>,
-    weight: Tensor<4>,
-    bias: Tensor<1>,
-    workspace: usize,
-) -> Tensor<4> {
-    let [batch, channels, height, width] = input.dims();
-    let [output_channels, _, _, _] = weight.dims();
-    let patch = channels * 9;
-    let rows = (workspace / (batch * width * patch)).clamp(1, height);
-    let padded = input
-        .permute([0, 2, 3, 1])
-        .pad([(1, 1), (1, 1), (0, 0)], 0.0);
-    let weight = weight
-        .permute([0, 2, 3, 1])
-        .reshape([1, output_channels, patch])
-        .swap_dims(1, 2);
-    let convolve = |input: Tensor<4>, h: usize| {
-        let patches = input
-            .unfold::<5, _>(1, 3, 1)
-            .unfold::<6, _>(2, 3, 1)
-            .permute([0, 1, 2, 4, 5, 3])
-            .reshape([batch, h * width, patch]);
-        patches
-            .matmul(weight.clone())
-            .reshape([batch, h, width, output_channels])
-    };
-    let output = if rows == height {
-        convolve(padded, height)
-    } else {
-        let bands = (0..height)
-            .step_by(rows)
-            .map(|start| {
-                let end = (start + rows).min(height);
-                convolve(padded.clone().slice_dim(1, start..end + 2), end - start)
-            })
-            .collect();
-        Tensor::cat(bands, 1)
-    };
-    (output + bias.reshape([1, 1, 1, output_channels])).permute([0, 3, 1, 2])
 }
 
 /// Batch-normalization flavor of a `Conv` module.
@@ -289,8 +203,8 @@ impl ConvConfig {
             conv,
             bn,
             act: self.act,
-            #[cfg(feature = "gpu")]
-            depth_patch_matmul: false,
+            #[cfg(all(feature = "pretrained", feature = "gpu"))]
+            use_unit_conv: false,
         }
     }
 }
@@ -983,45 +897,6 @@ pub(super) fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn depth_patch_matmul_matches_padded_convolution_across_bands() {
-        use burn::module::Param;
-        use burn::tensor::TensorData;
-
-        let device = Device::flex();
-        let values = |n: usize| (0..n).map(|i| (i * 3 % 17) as f32 * 0.125 - 1.0).collect();
-        let mut conv = Conv2dConfig::new([2, 3], [3, 3])
-            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
-            .init(&device);
-        conv.weight = Param::from_tensor(Tensor::from_data(
-            TensorData::new(values(54), [3, 2, 3, 3]),
-            &device,
-        ));
-        let bias = Tensor::from_floats([0.5, -0.75, 0.25], &device);
-        conv.bias = Some(Param::from_tensor(bias.clone()));
-        for [batch, h, w] in [[1, 1, 1], [2, 5, 3]] {
-            let input = Tensor::from_data(
-                TensorData::new(values(batch * 2 * h * w), [batch, 2, h, w]),
-                &device,
-            );
-            let expected = conv.forward(input.clone()).into_data();
-            let packed = pack_depth_weight(conv.weight.val());
-            for rows in [1, 2, h] {
-                let result = depth_conv3x3(
-                    input.clone(),
-                    packed.clone(),
-                    bias.clone(),
-                    rows * batch * w * 18,
-                );
-                assert_eq!(result.dims(), [batch, 3, h, w]);
-                assert_eq!(
-                    result.into_data().as_slice::<f32>().unwrap(),
-                    expected.as_slice::<f32>().unwrap()
-                );
-            }
-        }
-    }
-
     #[cfg(feature = "pretrained")]
     #[test]
     fn folded_batch_norm_preserves_grouped_convolution_and_activation() {
@@ -1046,8 +921,8 @@ mod tests {
             layer.bn.running_mean = RunningState::new(Tensor::from_floats([0.75, -0.5], &device));
             layer.bn.running_var = RunningState::new(Tensor::from_floats([2.0, 0.125], &device));
             let expected = layer.forward(input.clone()).into_data();
-            layer.fold_batch_norm();
-            layer.fold_batch_norm();
+            layer.prepare_dense_head_conv();
+            layer.prepare_dense_head_conv();
             let actual = layer.forward(input.clone()).into_data();
             for (a, e) in actual
                 .as_slice::<f32>()

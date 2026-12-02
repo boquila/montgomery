@@ -102,18 +102,18 @@ impl DepthHead {
 
         // Fuse coarse-to-fine: P5 upsampled onto P4, refined, then upsampled onto P3 and
         // refined again. Only these two refinements execute upstream.
-        let fused_p4 = self.refine_1_1.forward_depth_3x3(
+        let fused_p4 = self.refine_1_1.forward(
             self.refine_1_0
-                .forward_depth_3x3(bilinear_upsample_align_corners_2x(p5) + p4),
+                .forward(bilinear_upsample_align_corners_2x(p5) + p4),
         );
-        let fused_p3 = self.refine_0_1.forward_depth_3x3(
+        let fused_p3 = self.refine_0_1.forward(
             self.refine_0_0
-                .forward_depth_3x3(bilinear_upsample_align_corners_2x(fused_p4) + p3),
+                .forward(bilinear_upsample_align_corners_2x(fused_p4) + p3),
         );
 
-        let out = self.head_0.forward_depth_3x3(fused_p3);
+        let out = self.head_0.forward(fused_p3);
         let out = self.head_1.forward(out);
-        let out = self.head_3.forward(self.head_2.forward_depth_3x3(out));
+        let out = self.head_3.forward(self.head_2.forward(out));
         // Apply the log-affine calibration in log space before exponentiating once.
         let cal_a = self.cal_a.val().reshape([1, 1, 1, 1]);
         let cal_b = self.cal_b.val().reshape([1, 1, 1, 1]);
@@ -136,7 +136,7 @@ impl DepthHead {
             &mut self.head_0,
             &mut self.head_2,
         ] {
-            conv.prepare_depth_conv();
+            conv.prepare_dense_head_conv();
         }
     }
 }

@@ -16,7 +16,7 @@ pretrained = ["dep:burn-store", "dep:burn-pack", "dep:ciborium", "dep:sha2", "de
 # Offline ONNX production is a Rust-to-SafeTensors-to-Python bridge. The feature adds no runtime
 # dependency to ONNX consumers; it only exposes the exporter and its CLI orchestration.
 onnx = ["pretrained"]
-gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/metal", "dep:cubecl"]
+gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/metal", "dep:cubecl", "dep:cubek", "dep:burn-fusion"]
 training = [
     "pretrained",
     "gpu",
@@ -41,7 +41,9 @@ burn-flex = "=0.23.0-pre.1"
 burn-store = { version = "=0.23.0-pre.1", default-features = false, features = ["std", "pytorch", "memmap"], optional = true }
 burn-pack = { version = "=0.23.0-pre.1", default-features = false, features = ["std"], optional = true }
 burn-wgpu = { version = "=0.23.0-pre.1", optional = true }
+burn-fusion = { version = "=0.23.0-pre.1", default-features = false, optional = true }
 cubecl = { version = "=0.12.0-pre.1", default-features = false, optional = true }
+cubek = { version = "=0.4.0-pre.1", default-features = false, features = ["convolution", "matmul"], optional = true }
 ciborium = { version = "0.2", optional = true }
 clap = { version = "4", features = ["derive"] }
 fast_image_resize = { version = "=6.0.0", features = ["image"] }
