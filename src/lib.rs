@@ -26,6 +26,8 @@ pub mod dataset;
 mod dense_graph;
 #[cfg(feature = "onnx")]
 pub mod export;
+#[cfg(feature = "pretrained")]
+mod inference_burnpack;
 mod instance_mask;
 pub mod models;
 mod postprocess;
@@ -1250,11 +1252,20 @@ fn load_burnpack_into<M: burn::module::Module>(
     model: &mut M,
     store: burn_store::BurnpackStore,
 ) -> Result<burn_store::ApplyResult> {
+    apply_burnpack(
+        model,
+        store.with_from_adapter(burn_store::HalfPrecisionAdapter::new()),
+    )
+}
+
+#[cfg(feature = "pretrained")]
+fn apply_burnpack<M: burn::module::Module>(
+    model: &mut M,
+    store: burn_store::BurnpackStore,
+) -> Result<burn_store::ApplyResult> {
     use burn_store::ModuleSnapshot as _;
 
-    let mut store = store
-        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
-        .allow_partial(cfg!(feature = "training"));
+    let mut store = store.allow_partial(cfg!(feature = "training"));
     let result = model.load_from(&mut store)?;
     if result
         .missing
@@ -1313,28 +1324,27 @@ fn run_model_loader(
     use crate::models::PrepareForInference;
 
     macro_rules! load_variant {
-        ($config:ty, $variant:path $(, $prepare:ident)?) => {
+        ($config:ty, $variant:path) => {
             move |device: &Device| -> Result<RuntimeModel> {
                 let model = load_burnpack(
                     <$config>::default().init_with_classes(num_classes, device),
                     factory(),
                 )?;
-                $(let model = {
-                    let mut model = model;
-                    if !device.is_autodiff()
-                        && device.settings().float_dtype == burn::tensor::FloatDType::F32
-                    {
-                        model.$prepare(model_id.task().into());
-                    }
-                    model
-                };)?
                 Ok($variant(Box::new(model)))
             }
         };
     }
     macro_rules! prepared {
         ($config:ty, $variant:path) => {
-            load_variant!($config, $variant, prepare_for_inference)
+            move |device: &Device| -> Result<RuntimeModel> {
+                let model = inference_burnpack::load(
+                    <$config>::default().init_with_classes(num_classes, device),
+                    factory(),
+                    device,
+                    |model| model.prepare_for_inference(model_id.task().into()),
+                )?;
+                Ok($variant(Box::new(model)))
+            }
         };
     }
     let loader: ModelLoader = match model_id {

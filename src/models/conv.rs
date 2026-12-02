@@ -367,6 +367,47 @@ pub(crate) mod inference {
 mod tests {
     use super::*;
     #[test]
+    fn native_burnpack_preserves_unfolded_output_for_extreme_batch_norm() {
+        use burn::module::{Param, RunningState};
+        use burn_store::{BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot};
+
+        let device = Device::flex();
+        let config = ConvConfig::new(1, 1, 1, 1).without_act();
+        let black = Tensor::zeros([1, 1, 1, 1], &device);
+        for (gamma, beta, mean, variance, should_fold) in [
+            (1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, true),
+            (0.0, 0.0, 0.0, 1.0, true),
+            (1e35, 0.0, 0.0, 1.0, false),
+            (1e-35, 0.0, 0.0, 1.0, false),
+            (1e-35, 0.0, 0.0, f32::MAX, false),
+            (1.0, 0.0, 0.0, f32::MAX, false),
+            (1.0, f32::MAX, 0.0, 1.0, false),
+            (1.0, 0.0, f32::MAX, 1.0, false),
+            (1.0, 0.0, 0.0, -0.0005, false),
+        ] {
+            let mut layer = config.init(&device);
+            layer.conv.weight = Param::from_tensor(Tensor::full([1, 1, 1, 1], 65_504.0, &device));
+            layer.bn.gamma = Param::from_data([gamma], &device);
+            layer.bn.beta = Param::from_data([beta], &device);
+            layer.bn.running_mean = RunningState::new(Tensor::from_floats([mean], &device));
+            layer.bn.running_var = RunningState::new(Tensor::from_floats([variance], &device));
+            let expected = layer.forward(black.clone()).into_data();
+            let mut packed =
+                BurnpackStore::from_bytes(None).with_to_adapter(HalfPrecisionAdapter::new());
+            layer.save_into(&mut packed).unwrap();
+            let unpacked = BurnpackStore::from_bytes(Some(packed.get_bytes().unwrap()));
+            let loaded =
+                crate::inference_burnpack::load(config.init(&device), unpacked, &device, |layer| {
+                    layer.prepare_dense_conv(false);
+                })
+                .unwrap();
+
+            assert_eq!(loaded.folded, should_fold);
+            assert_eq!(loaded.forward(black.clone()).into_data(), expected);
+        }
+    }
+
+    #[test]
     fn folded_batch_norm_preserves_grouped_convolution_and_activation() {
         use burn::module::{Param, RunningState};
         use burn::tensor::TensorData;
