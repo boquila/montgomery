@@ -193,3 +193,8 @@ impl Yolov8BodyXConfig {
         .init(device)
     }
 }
+
+fold_children!(Yolov8Body => [
+    model_0, model_1, model_2, model_3, model_4, model_5, model_6, model_7, model_8,
+    model_9, model_12, model_15, model_16, model_18, model_19, model_21
+]);

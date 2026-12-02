@@ -1,11 +1,12 @@
 use burn::{
     module::Module,
     nn::conv::{Conv2d, Conv2dConfig},
-    tensor::{Device, Tensor, TensorData, activation},
+    tensor::{Device, Tensor, activation},
 };
 
 use super::blocks::{Conv, ConvConfig};
 use super::body::Yolov8Features;
+use crate::models::decode::DecodeCache;
 
 const DEFAULT_NUM_CLASSES: usize = 80;
 
@@ -97,6 +98,8 @@ impl DetectionBranchConfig {
 /// suppression (applied by the runtime, mirroring Ultralytics' postprocess).
 #[derive(Module, Debug)]
 pub struct Yolov8Head {
+    #[module(skip)]
+    decode: DecodeCache<3, REG_MAX>,
     p3: DetectionBranch,
     p4: DetectionBranch,
     p5: DetectionBranch,
@@ -121,31 +124,17 @@ impl Yolov8Head {
         let raw = self.forward_raw(features);
         let [batch, _, anchors_count] = raw.boxes.dims();
 
-        // DFL integral: softmax each 16-bin side distribution, then project onto [0, 15].
-        let distribution =
-            activation::softmax(raw.boxes.reshape([batch, 4, REG_MAX, anchors_count]), 2);
-        let projection = Tensor::<4>::from_data(
-            TensorData::new(
-                (0..REG_MAX).map(|value| value as f32).collect(),
-                [1, 1, REG_MAX, 1],
-            ),
-            &device,
-        );
-        let distances = (distribution * projection)
-            .sum_dim(2)
-            .squeeze_dim::<3>(2)
-            .swap_dims(1, 2);
-
-        let (anchors, strides) = make_anchors(
+        let grid = self.decode.grid(
             [
-                (p3_shape[2], p3_shape[3], 8.0),
-                (p4_shape[2], p4_shape[3], 16.0),
-                (p5_shape[2], p5_shape[3], 32.0),
+                (p3_shape[2], p3_shape[3], 8),
+                (p4_shape[2], p4_shape[3], 16),
+                (p5_shape[2], p5_shape[3], 32),
             ],
             &device,
         );
-        let anchors = anchors.unsqueeze::<3>();
-        let strides = strides.unsqueeze::<3>();
+        let distances = grid.dfl_distances(raw.boxes);
+        let anchors = grid.anchors;
+        let strides = grid.strides;
 
         // Classic Ultralytics decode: the first two distances are the top-left offsets from the
         // anchor, the last two the bottom-right offsets; the head emits center/width/height
@@ -209,6 +198,7 @@ impl Yolov8HeadConfig {
             num_classes: self.num_classes,
         };
         Yolov8Head {
+            decode: DecodeCache::default(),
             p3: config(self.p3_channels).init(device),
             p4: config(self.p4_channels).init(device),
             p5: config(self.p5_channels).init(device),
@@ -216,23 +206,8 @@ impl Yolov8HeadConfig {
     }
 }
 
-fn make_anchors(levels: [(usize, usize, f32); 3], device: &Device) -> (Tensor<2>, Tensor<2>) {
-    let total: usize = levels.iter().map(|(height, width, _)| height * width).sum();
-    let mut anchors = Vec::with_capacity(total * 2);
-    let mut strides = Vec::with_capacity(total);
-    for (height, width, stride) in levels {
-        for y in 0..height {
-            for x in 0..width {
-                anchors.extend([x as f32 + 0.5, y as f32 + 0.5]);
-                strides.push(stride);
-            }
-        }
-    }
-    (
-        Tensor::from_data(TensorData::new(anchors, [total, 2]), device),
-        Tensor::from_data(TensorData::new(strides, [total, 1]), device),
-    )
-}
+fold_children!(DetectionBranch => [box_0, box_1, cls_0, cls_1]);
+fold_children!(Yolov8Head => [p3, p4, p5]);
 
 #[cfg(test)]
 mod tests {

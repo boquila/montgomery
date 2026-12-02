@@ -893,6 +893,13 @@ impl Yolo11SegXConfig {
     }
 }
 
+segment_box_branch!(Yolo11SegN, Yolo11SegS, Yolo11SegM, Yolo11SegL, Yolo11SegX);
+
+fold_children!(Yolo11N, Yolo11S, Yolo11M, Yolo11L, Yolo11X, Yolo11SegN, Yolo11SegS, Yolo11SegM,
+    Yolo11SegL, Yolo11SegX => [
+    body, head
+]);
+
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;

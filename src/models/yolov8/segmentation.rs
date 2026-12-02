@@ -225,6 +225,10 @@ impl Yolov8SegHeadConfig {
     }
 }
 
+fold_children!(Proto => [cv1, cv2, cv3]);
+fold_children!(MaskBranch => [mask_0, mask_1]);
+fold_children!(Yolov8SegHead => [detect, proto, p3_mask, p4_mask, p5_mask]);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,234 +1,19 @@
 use burn::{
     module::Module,
     nn::{
-        BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
+        PaddingConfig2d,
         pool::{MaxPool2d, MaxPool2dConfig},
     },
     tensor::{
         Device, Tensor,
-        activation::{silu, softmax},
+        activation::softmax,
         module::interpolate,
         ops::{InterpolateMode, InterpolateOptions},
     },
 };
 
-/// Ultralytics `Conv` module: convolution, batch normalization, and optional SiLU activation.
-///
-/// Field names deliberately match the official checkpoint (`conv`, `bn`) so imported keys map
-/// onto the native graph without renaming.
-#[derive(Module, Debug)]
-pub struct Conv {
-    conv: Conv2d,
-    bn: BatchNorm,
-    act: bool,
-    #[cfg(all(feature = "pretrained", feature = "gpu"))]
-    #[module(skip)]
-    use_unit_conv: bool,
-    #[cfg(all(feature = "pretrained", feature = "gpu"))]
-    #[module(skip)]
-    winograd_weight: Option<Tensor<3>>,
-}
-
-impl Conv {
-    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        #[cfg(all(feature = "pretrained", feature = "gpu"))]
-        if self.use_unit_conv
-            && let Some(bias) = &self.conv.bias
-            && let Some(output) = super::dense_conv::conv3x3(
-                &input,
-                self.conv.weight.val(),
-                bias.val(),
-                self.conv.stride[0],
-                self.act,
-                self.winograd_weight.clone(),
-            )
-        {
-            return output;
-        }
-        let x = self.conv.forward(input);
-        // Checkpoint convolutions are bias-free. The predictor installs a bias
-        // when it folds this layer's inference batch normalization into the weights.
-        if self.conv.bias.is_some() {
-            // The prepared FP32 inference graph can express SiLU directly, avoiding
-            // the extra log and exp used by Burn's general sigmoid implementation.
-            if !self.act {
-                return x;
-            }
-            #[cfg(all(feature = "pretrained", feature = "gpu"))]
-            return super::dense_activation::silu(x);
-            #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
-            return x.clone() / ((-x).exp() + 1.0);
-        }
-        let x = self.bn.forward(x);
-        if self.act { silu(x) } else { x }
-    }
-
-    /// Prepare a dense predictor convolution. The wide heads also benefit at stride one.
-    #[cfg(feature = "pretrained")]
-    pub(super) fn prepare_dense_conv(&mut self, wide_head: bool) {
-        self.fold_batch_norm();
-        #[cfg(not(feature = "gpu"))]
-        let _ = wide_head;
-        #[cfg(feature = "gpu")]
-        if !self.use_unit_conv
-            && self.conv.kernel_size == [3, 3]
-            && ((wide_head && self.conv.stride == [1, 1])
-                || (self.conv.stride == [2, 2] && self.conv.weight.val().dims()[1] >= 16))
-            && self.conv.dilation == [1, 1]
-            && matches!(self.conv.padding, PaddingConfig2d::Explicit(1, 1, 1, 1))
-            && self.conv.groups == 1
-            && self.conv.bias.is_some()
-        {
-            let weight = self.conv.weight.val();
-            if super::dense_conv::supported(&weight) {
-                let [outputs, channels, h, w] = weight.dims();
-                // Materialize the channels-last kernel once; preserve Conv2d's logical OIHW axes.
-                let packed = weight
-                    .permute([0, 2, 3, 1])
-                    .reshape([outputs, h * w * channels])
-                    .reshape([outputs, h, w, channels])
-                    .permute([0, 3, 1, 2]);
-                if wide_head && self.act && self.conv.stride == [1, 1] {
-                    self.winograd_weight = Some(super::dense_conv::winograd_weight(&packed));
-                }
-                self.conv.weight = burn::module::Param::from_tensor(packed);
-                self.use_unit_conv = true;
-            }
-        }
-    }
-
-    #[cfg(feature = "pretrained")]
-    pub(super) fn fold_batch_norm(&mut self) {
-        use burn::{module::Param, tensor::DType};
-
-        if self.conv.bias.is_some() {
-            return;
-        }
-        let weight = self.conv.weight.val();
-        let stats = [
-            self.bn.gamma.val(),
-            self.bn.beta.val(),
-            self.bn.running_mean.value(),
-            self.bn.running_var.value(),
-        ];
-        if weight.dtype() != DType::F32 || stats.iter().any(|value| value.dtype() != DType::F32) {
-            return;
-        }
-        let [gamma, beta, mean, var] = stats;
-        let scale = gamma / (var + self.bn.epsilon).sqrt();
-        let bias = beta - mean * scale.clone();
-        let [channels] = scale.dims();
-        let weight = weight * scale.reshape([channels, 1, 1, 1]);
-        self.conv.weight = Param::from_tensor(weight.detach());
-        self.conv.bias = Some(Param::from_tensor(bias.detach()));
-    }
-}
-
-/// Batch-normalization flavor of a `Conv` module.
-///
-/// Ultralytics' `initialize_weights` overrides PyTorch's BatchNorm defaults (eps 1e-3, momentum
-/// 0.03) and the detect/seg/pose/obb checkpoints were trained that way, but the official
-/// YOLO26-cls checkpoints carry plain PyTorch BatchNorm defaults (eps 1e-5, momentum 0.1) — the
-/// epsilon is part of the checkpoint's inference graph, so the flavor is a checkpoint attribute,
-/// not a global constant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum BnFlavor {
-    /// Ultralytics convention: eps 1e-3, momentum 0.03.
-    #[default]
-    Ultralytics,
-    /// PyTorch `nn.BatchNorm2d` defaults: eps 1e-5, momentum 0.1.
-    Pytorch,
-}
-
-impl BnFlavor {
-    fn eps(self) -> f64 {
-        match self {
-            Self::Ultralytics => 1e-3,
-            Self::Pytorch => 1e-5,
-        }
-    }
-
-    fn momentum(self) -> f64 {
-        match self {
-            Self::Ultralytics => 0.03,
-            Self::Pytorch => 0.1,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ConvConfig {
-    in_channels: usize,
-    out_channels: usize,
-    kernel_size: usize,
-    stride: usize,
-    groups: usize,
-    act: bool,
-    bn: BnFlavor,
-}
-
-impl ConvConfig {
-    pub(super) fn new(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: usize,
-        stride: usize,
-    ) -> Self {
-        Self {
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride,
-            groups: 1,
-            act: true,
-            bn: BnFlavor::default(),
-        }
-    }
-
-    pub(super) fn depthwise(mut self) -> Self {
-        self.groups = self.out_channels;
-        self
-    }
-
-    pub(super) fn without_act(mut self) -> Self {
-        self.act = false;
-        self
-    }
-
-    pub(super) fn with_bn_flavor(mut self, bn: BnFlavor) -> Self {
-        self.bn = bn;
-        self
-    }
-
-    pub(super) fn init(&self, device: &Device) -> Conv {
-        let padding = (self.kernel_size - 1) / 2;
-        let conv = Conv2dConfig::new(
-            [self.in_channels, self.out_channels],
-            [self.kernel_size, self.kernel_size],
-        )
-        .with_stride([self.stride, self.stride])
-        .with_padding(PaddingConfig2d::Explicit(
-            padding, padding, padding, padding,
-        ))
-        .with_groups(self.groups)
-        .with_bias(false)
-        .init(device);
-        let bn = BatchNormConfig::new(self.out_channels)
-            .with_epsilon(self.bn.eps())
-            .with_momentum(self.bn.momentum())
-            .init(device);
-        Conv {
-            conv,
-            bn,
-            act: self.act,
-            #[cfg(all(feature = "pretrained", feature = "gpu"))]
-            use_unit_conv: false,
-            #[cfg(all(feature = "pretrained", feature = "gpu"))]
-            winograd_weight: None,
-        }
-    }
-}
+pub use crate::models::conv::Conv;
+pub(super) use crate::models::conv::{BnFlavor, ConvConfig};
 
 /// Ultralytics `Bottleneck` with two 3x3 convolutions and an explicit hidden width.
 ///
@@ -243,46 +28,8 @@ pub struct Bottleneck {
 }
 
 #[cfg(feature = "pretrained")]
-pub(super) mod inference {
-    use super::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Attn, C3k2C3k, Conv, PsaBlock, Sppf};
-
-    pub(crate) trait PrepareForInference {
-        fn prepare_for_inference(&mut self);
-    }
-
-    impl PrepareForInference for Conv {
-        fn prepare_for_inference(&mut self) {
-            self.prepare_dense_conv(false);
-        }
-    }
-
-    impl<T: PrepareForInference> PrepareForInference for Vec<T> {
-        fn prepare_for_inference(&mut self) {
-            for block in self {
-                block.prepare_for_inference();
-            }
-        }
-    }
-
-    impl<A: PrepareForInference, B: PrepareForInference> PrepareForInference for (A, B) {
-        fn prepare_for_inference(&mut self) {
-            self.0.prepare_for_inference();
-            self.1.prepare_for_inference();
-        }
-    }
-
-    // Blocks with the same child names can share the list, even when the child types differ by scale.
-    macro_rules! fold_children {
-        ($($model:ty),+ => $fields:tt) => { $(fold_children!(@impl $model, $fields);)+ };
-        (@impl $model:ty, [$($child:ident),+]) => {
-            impl PrepareForInference for $model {
-                fn prepare_for_inference(&mut self) {
-                    $(self.$child.prepare_for_inference();)+
-                }
-            }
-        };
-    }
-    pub(crate) use fold_children;
+mod inference {
+    use super::*;
 
     fold_children!(Bottleneck, Sppf => [cv1, cv2]);
     fold_children!(C3k => [cv1, cv2, cv3, m]);
@@ -917,44 +664,6 @@ pub(super) fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "pretrained")]
-    #[test]
-    fn folded_batch_norm_preserves_grouped_convolution_and_activation() {
-        use burn::module::{Param, RunningState};
-        use burn::tensor::TensorData;
-
-        let device = Device::flex();
-        let samples = |n: usize| (0..n).map(|i| (i % 7) as f32 * 0.125 - 0.25).collect();
-        let input = Tensor::from_data(TensorData::new(samples(60), [2, 2, 3, 5]), &device);
-        for config in [
-            ConvConfig::new(2, 2, 3, 1),
-            ConvConfig::new(2, 2, 3, 1).depthwise().without_act(),
-        ] {
-            let mut layer = config.init(&device);
-            let weight_shape = layer.conv.weight.val().dims();
-            layer.conv.weight = Param::from_tensor(Tensor::from_data(
-                TensorData::new(samples(weight_shape.iter().product()), weight_shape),
-                &device,
-            ));
-            layer.bn.gamma = Param::from_data([1.5_f32, -0.75], &device);
-            layer.bn.beta = Param::from_data([-0.25_f32, 0.5], &device);
-            layer.bn.running_mean = RunningState::new(Tensor::from_floats([0.75, -0.5], &device));
-            layer.bn.running_var = RunningState::new(Tensor::from_floats([2.0, 0.125], &device));
-            let expected = layer.forward(input.clone()).into_data();
-            layer.prepare_dense_conv(true);
-            layer.prepare_dense_conv(true);
-            let actual = layer.forward(input.clone()).into_data();
-            for (a, e) in actual
-                .as_slice::<f32>()
-                .unwrap()
-                .iter()
-                .zip(expected.as_slice::<f32>().unwrap())
-            {
-                assert!((a - e).abs() < 2e-6, "folded={a} reference={e}");
-            }
-        }
-    }
 
     #[test]
     fn produces_declared_shapes_for_yolo26n_blocks() {

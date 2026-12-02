@@ -1,130 +1,17 @@
 use burn::{
     module::Module,
     nn::{
-        BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
+        PaddingConfig2d,
         pool::{MaxPool2d, MaxPool2dConfig},
     },
     tensor::{
         Device, Tensor,
-        activation::silu,
         module::interpolate,
         ops::{InterpolateMode, InterpolateOptions},
     },
 };
 
-/// Ultralytics `Conv` module: convolution, batch normalization, and optional SiLU activation.
-///
-/// Field names deliberately match the official checkpoint (`conv`, `bn`) so imported keys map
-/// onto the native graph without renaming.
-#[derive(Module, Debug)]
-pub struct Conv {
-    conv: Conv2d,
-    bn: BatchNorm,
-    act: bool,
-}
-
-impl Conv {
-    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let x = self.bn.forward(self.conv.forward(input));
-        if self.act { silu(x) } else { x }
-    }
-}
-
-/// Batch-normalization flavor of a [`Conv`] module.
-///
-/// Detect/segment checkpoints carry Ultralytics' `initialize_weights` values (eps 1e-3, momentum
-/// 0.03) while the official YOLOv8-cls checkpoints were trained through the classification
-/// pipeline with plain PyTorch `nn.BatchNorm2d` defaults (eps 1e-5, momentum 0.1); the epsilon is
-/// part of the checkpoint's inference graph, so the flavor is a checkpoint attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BnFlavor {
-    /// Ultralytics convention: eps 1e-3, momentum 0.03.
-    #[default]
-    Ultralytics,
-    /// PyTorch `nn.BatchNorm2d` defaults: eps 1e-5, momentum 0.1.
-    Pytorch,
-}
-
-impl BnFlavor {
-    fn eps(self) -> f64 {
-        match self {
-            Self::Ultralytics => 1e-3,
-            Self::Pytorch => 1e-5,
-        }
-    }
-
-    fn momentum(self) -> f64 {
-        match self {
-            Self::Ultralytics => 0.03,
-            Self::Pytorch => 0.1,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ConvConfig {
-    in_channels: usize,
-    out_channels: usize,
-    kernel_size: usize,
-    stride: usize,
-    groups: usize,
-    act: bool,
-    bn: BnFlavor,
-}
-
-impl ConvConfig {
-    pub fn new(in_channels: usize, out_channels: usize, kernel_size: usize, stride: usize) -> Self {
-        Self {
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride,
-            groups: 1,
-            act: true,
-            bn: BnFlavor::default(),
-        }
-    }
-
-    pub fn depthwise(mut self) -> Self {
-        self.groups = self.out_channels;
-        self
-    }
-
-    pub fn without_act(mut self) -> Self {
-        self.act = false;
-        self
-    }
-
-    pub fn with_bn_flavor(mut self, bn: BnFlavor) -> Self {
-        self.bn = bn;
-        self
-    }
-
-    pub fn init(&self, device: &Device) -> Conv {
-        let padding = (self.kernel_size - 1) / 2;
-        let conv = Conv2dConfig::new(
-            [self.in_channels, self.out_channels],
-            [self.kernel_size, self.kernel_size],
-        )
-        .with_stride([self.stride, self.stride])
-        .with_padding(PaddingConfig2d::Explicit(
-            padding, padding, padding, padding,
-        ))
-        .with_groups(self.groups)
-        .with_bias(false)
-        .init(device);
-        let bn = BatchNormConfig::new(self.out_channels)
-            .with_epsilon(self.bn.eps())
-            .with_momentum(self.bn.momentum())
-            .init(device);
-        Conv {
-            conv,
-            bn,
-            act: self.act,
-        }
-    }
-}
+pub use crate::models::conv::{BnFlavor, Conv, ConvConfig};
 
 /// Ultralytics `Bottleneck` with two 3x3 convolutions and an explicit hidden width.
 ///
@@ -326,6 +213,9 @@ pub fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
         InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([height * 2, width * 2]),
     )
 }
+
+fold_children!(Bottleneck, Sppf => [cv1, cv2]);
+fold_children!(C2f => [cv1, cv2, m]);
 
 #[cfg(test)]
 mod tests {

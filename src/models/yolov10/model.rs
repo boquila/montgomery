@@ -612,6 +612,8 @@ impl Yolov10XConfig {
     }
 }
 
+fold_children!(Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X => [body, head]);
+
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;

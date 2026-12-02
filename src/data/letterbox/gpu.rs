@@ -30,7 +30,17 @@ fn sample(index: usize, source: usize, size: usize) -> (usize, usize, f32) {
 }
 
 #[cube(launch)]
-fn letterbox(rgb: &Tensor<u8>, out: &mut Tensor<f32>, x: ResizeAxis, y: ResizeAxis) {
+fn letterbox(
+    rgb: &Tensor<u8>,
+    out: &mut Tensor<f32>,
+    x: ResizeAxis,
+    y: ResizeAxis,
+    #[comptime] resize: bool,
+    // Burn normalizes detection bytes through a runtime scalar. Using a constant here
+    // can change the last bit on Vulkan, including for the padding color.
+    #[comptime] dense_normalization: bool,
+    divisor: f32,
+) {
     let pixel = ABSOLUTE_POS;
     let width = out.shape(2);
     if pixel >= out.shape(1) * width {
@@ -42,11 +52,28 @@ fn letterbox(rgb: &Tensor<u8>, out: &mut Tensor<f32>, x: ResizeAxis, y: ResizeAx
     if dx < x.pad || dx >= x.pad + x.size || dy < y.pad || dy >= y.pad + y.size {
         #[unroll]
         for c in 0..3 {
-            out[dst + c] = 114.0_f32 / 255.0;
+            if comptime!(dense_normalization) {
+                out[dst + c] = 114.0_f32 / 255.0;
+            } else {
+                out[dst + c] = 114.0_f32 / divisor;
+            }
         }
         terminate!();
     }
     let sw = x.source;
+    if comptime!(!resize) {
+        let start = ((dy - y.pad) * sw + (dx - x.pad)) * 3;
+        #[unroll]
+        for c in 0..3 {
+            let value = f32::cast_from(rgb[start + c]);
+            out[dst + c] = if comptime!(dense_normalization) {
+                value / 255.0
+            } else {
+                value / divisor
+            };
+        }
+        terminate!();
+    }
     let (x0, x1, fx) = sample(dx - x.pad, sw, x.size);
     let (y0, y1, fy) = sample(dy - y.pad, y.source, y.size);
     let a = (y0 * sw + x0) * 3;
@@ -69,23 +96,31 @@ pub(super) fn prepare(
     [cw, ch]: [u32; 2],
     [left, top]: [u32; 2],
     device: &Device,
+    allow_gpu_resize: bool,
 ) -> Option<BurnTensor<4>> {
     let DispatchDevice::Cube(cube) = device.as_dispatch() else {
         return None;
     };
+    let original = [source.width(), source.height()];
+    let resize_on_host = !allow_gpu_resize && original != [w, h];
+    let upload = if resize_on_host { [w, h] } else { original };
     if device.is_autodiff()
         || device.settings().float_dtype != FloatDType::F32
         || !device.supports_dtype(DType::U8)
         || !super::dense_gpu_buffers_fit(
-            [source.width(), source.height()],
+            upload,
             [cw, ch],
             cube.client().properties().memory.max_page_size,
         )
     {
         return None;
     }
-    let (sw, sh) = (source.width() as usize, source.height() as usize);
-    let bytes = source.to_rgb8().into_raw();
+    let [sw, sh] = upload.map(|v| v as usize);
+    let bytes = if resize_on_host {
+        super::resize_opencv_linear(source, w, h).into_raw()
+    } else {
+        source.to_rgb8().into_raw()
+    };
     let count = bytes.len();
     let input =
         BurnTensor::<1, Int>::from_data(TensorData::new(bytes, [count]), (device, DType::U8))
@@ -118,6 +153,9 @@ pub(super) fn prepare(
             output.clone().into_tensor_arg(),
             ResizeAxisLaunch::new(sw, w as usize, left as usize),
             ResizeAxisLaunch::new(sh, h as usize, top as usize),
+            upload != [w, h],
+            allow_gpu_resize,
+            255.0_f32,
         );
         output.meta.permute(&[0, 3, 1, 2]).expect("rank-4 canvas");
         handles.register_float_tensor::<CubeBackend>(&output_id, output);

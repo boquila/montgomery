@@ -1,4 +1,4 @@
-//! FP32 SiLU for the prepared YOLO26 dense inference graphs.
+//! FP32 SiLU for prepared inference graphs.
 
 use burn::{
     backend::ops::FloatTensorOps,

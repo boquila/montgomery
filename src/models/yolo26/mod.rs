@@ -13,10 +13,6 @@
 pub mod blocks;
 pub mod body;
 pub mod classification;
-#[cfg(all(feature = "pretrained", feature = "gpu"))]
-mod dense_activation;
-#[cfg(all(feature = "pretrained", feature = "gpu"))]
-mod dense_conv;
 pub mod depth;
 pub mod head;
 pub mod model;

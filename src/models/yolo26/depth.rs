@@ -40,10 +40,10 @@ use burn_store::{
     BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot, PytorchStore, PytorchStoreError,
 };
 
-#[cfg(feature = "pretrained")]
-use super::blocks::inference::PrepareForInference;
 use super::blocks::{Conv, ConvConfig};
 use super::body::{Yolo26BodyLarge, Yolo26BodySmall, Yolo26Features};
+#[cfg(feature = "pretrained")]
+use crate::models::PrepareForInference;
 
 #[cfg(feature = "pretrained")]
 use super::weights;
@@ -258,8 +258,8 @@ macro_rules! depth_model {
 
         impl $model {
             #[cfg(feature = "pretrained")]
-            pub(crate) fn prepare_for_inference(&mut self) {
-                self.body.prepare_for_inference();
+            pub(crate) fn prepare_for_inference(&mut self, policy: crate::models::KernelPolicy) {
+                self.body.prepare_for_inference(policy);
                 self.head.prepare_for_inference();
             }
 

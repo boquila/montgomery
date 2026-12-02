@@ -422,3 +422,8 @@ impl Yolo12BodyLarge {
         Yolo12Features { p3, p4, p5 }
     }
 }
+
+fold_children!(Yolo12BodySmall, Yolo12BodyLarge => [
+    model_0, model_1, model_2, model_3, model_4, model_5, model_6, model_7, model_8,
+    model_11, model_14, model_15, model_17, model_18, model_20
+]);

@@ -19,6 +19,7 @@ fn dense_gpu_buffers_fit(source: [u32; 2], canvas: [u32; 2], max_page_bytes: u64
         })
 }
 
+#[cfg(any(feature = "gpu", test))]
 fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbImage {
     let mut image = RgbImage::new(width, height);
     resize_opencv_linear_into(source, width, height, |x, y, rgb| {
@@ -63,39 +64,25 @@ fn resize_opencv_linear_into(
     let width = width as usize;
     let height = height as usize;
     let source_width = source_width as usize;
-    let mut x0_table = Vec::with_capacity(width);
-    let mut x1_table = Vec::with_capacity(width);
-    let mut wx_table = Vec::with_capacity(width);
-    for x in 0..width {
-        let source_x = (x as f64 + 0.5) * scale_x - 0.5;
-        let x0 = source_x.floor().clamp(0.0, max_x) as usize;
-        let x1 = (x0 + 1).min(source_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        wx_table.push(source_x.clamp(0.0, max_x) - x0 as f64);
-    }
-    let source_height_usize = source_height as usize;
-    let mut y0_table = Vec::with_capacity(height);
-    let mut y1_table = Vec::with_capacity(height);
-    let mut wy_table = Vec::with_capacity(height);
+    let columns: Vec<_> = (0..width)
+        .map(|x| {
+            let source_x = (x as f64 + 0.5) * scale_x - 0.5;
+            let x0 = source_x.floor().clamp(0.0, max_x) as usize;
+            (
+                x0,
+                (x0 + 1).min(source_width - 1),
+                source_x.clamp(0.0, max_x) - x0 as f64,
+            )
+        })
+        .collect();
     for y in 0..height {
         let source_y = (y as f64 + 0.5) * scale_y - 0.5;
-        let y0 = source_y.floor().clamp(0.0, max_y) as usize;
-        let y1 = (y0 + 1).min(source_height_usize - 1);
-        y0_table.push(y0);
-        y1_table.push(y1);
-        wy_table.push(source_y.clamp(0.0, max_y) - y0 as f64);
-    }
-
-    for y in 0..height {
-        let y0 = y0_table[y] * source_width;
-        let y1 = y1_table[y] * source_width;
-        let weight_y = wy_table[y];
+        let top = source_y.floor().clamp(0.0, max_y) as usize;
+        let weight_y = source_y.clamp(0.0, max_y) - top as f64;
         let inv_weight_y = 1.0 - weight_y;
-        for x in 0..width {
-            let x0 = x0_table[x];
-            let x1 = x1_table[x];
-            let weight_x = wx_table[x];
+        let y0 = top * source_width;
+        let y1 = (top + 1).min(source_height as usize - 1) * source_width;
+        for (x, &(x0, x1, weight_x)) in columns.iter().enumerate() {
             let inv_weight_x = 1.0 - weight_x;
             let tl = y0 + x0;
             let tr = y0 + x1;
@@ -186,6 +173,7 @@ impl LetterboxedImage {
     /// `fast_image_resize`'s U8 kernels quantize weights more coarsely than cv2 and fall outside
     /// the preprocessing-parity budget of `measures_ultralytics_preprocessing_fixture_parity`,
     /// while its parity-preserving U16 pipeline is slower than this loop.
+    #[cfg(test)]
     pub(crate) fn ultralytics(source: &DynamicImage, size: usize, stride: usize) -> Self {
         let (mut prepared, [width, height], [canvas_w, canvas_h]) =
             Self::ultralytics_geometry(source, size, stride);
@@ -213,6 +201,25 @@ impl LetterboxedImage {
         stride: usize,
         device: &Device,
     ) -> (Self, Tensor<4>) {
+        Self::prepare_tensor(source, size, stride, device, true)
+    }
+
+    /// Preserve the reference resize rounding used by box and mask confidence thresholds.
+    pub(crate) fn detection_tensor(
+        source: &DynamicImage,
+        size: usize,
+        device: &Device,
+    ) -> (Self, Tensor<4>) {
+        Self::prepare_tensor(source, size, 32, device, false)
+    }
+
+    fn prepare_tensor(
+        source: &DynamicImage,
+        size: usize,
+        stride: usize,
+        device: &Device,
+        allow_gpu_resize: bool,
+    ) -> (Self, Tensor<4>) {
         let (prepared, [width, height], [canvas_w, canvas_h]) =
             Self::ultralytics_geometry(source, size, stride);
         #[cfg(feature = "gpu")]
@@ -222,9 +229,12 @@ impl LetterboxedImage {
             [canvas_w, canvas_h],
             [prepared.pad_x, prepared.pad_y],
             device,
+            allow_gpu_resize,
         ) {
             return (prepared, input);
         }
+        #[cfg(not(feature = "gpu"))]
+        let _ = allow_gpu_resize;
         let (canvas_w, canvas_h) = (canvas_w as usize, canvas_h as usize);
         let plane = canvas_w * canvas_h;
         let mut chw = vec![114.0_f32; 3 * plane];
@@ -277,6 +287,7 @@ impl LetterboxedImage {
         )
     }
 
+    #[cfg(any(test, feature = "training"))]
     pub(crate) fn image(&self) -> &DynamicImage {
         &self.image
     }
@@ -443,6 +454,33 @@ mod tests {
             let canvas = prepared.image().as_rgb8().unwrap();
             assert_eq!(canvas.dimensions(), (32, 32));
             assert_eq!(canvas.pixels().filter(|pixel| **pixel == color).count(), 32);
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore = "requires a WGPU adapter"]
+    fn wgpu_detection_input_matches_original_normalization() {
+        let device = crate::default_wgpu_device().0;
+        for (w, h, size) in [(31, 32, 32), (32, 31, 32), (37, 21, 64)] {
+            let image = DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
+                let v = (y * w + x) as u8;
+                Rgb([v, v.wrapping_mul(3), 255 - v])
+            }));
+            let mut reference = LetterboxedImage::ultralytics(&image, size, 32);
+            let expected =
+                crate::image_to_tensor(reference.take_image(), &device).unsqueeze::<4>() / 255.0;
+            let (_, actual) = LetterboxedImage::detection_tensor(&image, size, &device);
+            assert_eq!(actual.dims(), expected.dims());
+            let actual = actual.into_data().try_into_vec::<f32>().unwrap();
+            let expected = expected.into_data().try_into_vec::<f32>().unwrap();
+            if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                panic!(
+                    "{w}x{h} at {size}, channel offset {i}: expected {:08x}, got {:08x}",
+                    expected[i].to_bits(),
+                    actual[i].to_bits()
+                );
+            }
         }
     }
 

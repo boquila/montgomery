@@ -289,3 +289,8 @@ impl Yolo11BodyXConfig {
         }
     }
 }
+
+fold_children!(Yolo11BodySmall, Yolo11BodyLarge => [
+    model_0, model_1, model_2, model_3, model_4, model_5, model_6, model_7, model_8,
+    model_9, model_10, model_13, model_16, model_17, model_19, model_20, model_22
+]);
