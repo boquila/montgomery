@@ -15,13 +15,18 @@ pub enum IndexedMask {
 }
 
 pub fn polygon_mask(width: usize, height: usize, polygon: &Polygon) -> Vec<u8> {
+    rasterize(width, height, polygon, 1)
+}
+
+fn rasterize(width: usize, height: usize, polygon: &Polygon, foreground: u8) -> Vec<u8> {
     let mut out = vec![0; width * height];
     if polygon.len() < 3 {
         return out;
     }
+    let mut intersections = Vec::new();
     for y in 0..height {
         let scan = y as f32 + 0.5;
-        let mut intersections = Vec::new();
+        intersections.clear();
         for i in 0..polygon.len() {
             let a = polygon[i];
             let b = polygon[(i + 1) % polygon.len()];
@@ -34,35 +39,37 @@ pub fn polygon_mask(width: usize, height: usize, polygon: &Polygon) -> Vec<u8> {
             let start = pair[0].ceil().max(0.) as usize;
             let end = pair[1].floor().min(width as f32 - 1.) as usize;
             if start <= end && start < width {
-                for x in start..=end.min(width - 1) {
-                    out[y * width + x] = 1;
-                }
+                out[y * width + start..=y * width + end.min(width - 1)].fill(foreground);
             }
         }
     }
     out
 }
 
-fn downsample(mask: &[u8], width: usize, height: usize, ratio: usize) -> Vec<u8> {
+fn downsample_polygon(width: usize, height: usize, polygon: &Polygon, ratio: usize) -> Vec<u8> {
+    if ratio == 1 {
+        return polygon_mask(width, height, polygon);
+    }
     let image = super::ByteImage::new(
         width,
         height,
         1,
         super::ColorOrder::Gray,
-        mask.iter().map(|v| v.saturating_mul(255)).collect(),
+        rasterize(width, height, polygon, 255),
     )
     .expect("valid mask");
-    resize::resize(
+    let mut mask = resize::resize(
         &image,
         width / ratio,
         height / ratio,
         super::Interpolation::Bilinear,
     )
     .expect("positive validated mask target")
-    .data()
-    .iter()
-    .map(|v| u8::from(*v > 0))
-    .collect()
+    .into_data();
+    for pixel in &mut mask {
+        *pixel = u8::from(*pixel > 0);
+    }
+    mask
 }
 
 pub fn overlap(
@@ -89,7 +96,7 @@ pub fn overlap(
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let m = downsample(&polygon_mask(width, height, p), width, height, ratio);
+            let m = downsample_polygon(width, height, p, ratio);
             let area = m.iter().map(|v| *v as usize).sum::<usize>();
             (i, m, area)
         })
@@ -149,7 +156,7 @@ pub fn separate(
     Ok((
         segments
             .iter()
-            .map(|p| downsample(&polygon_mask(width, height, p), width, height, ratio))
+            .map(|p| downsample_polygon(width, height, p, ratio))
             .collect(),
         width / ratio,
         height / ratio,
@@ -158,8 +165,35 @@ pub fn separate(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BBox, BoxFormat};
+    use super::super::{BBox, BoxFormat, ByteImage, ColorOrder, Interpolation};
     use super::*;
+
+    #[test]
+    fn downsampled_polygon_matches_resized_binary_mask() {
+        let polygon = vec![[-2.0, 1.0], [8.5, 0.0], [5.0, 6.0], [2.5, 3.5]];
+        let (width, height) = (9, 7);
+        let binary = polygon_mask(width, height, &polygon);
+        let gray = ByteImage::new(
+            width,
+            height,
+            1,
+            ColorOrder::Gray,
+            binary.iter().map(|&v| v * 255).collect(),
+        )
+        .unwrap();
+        for ratio in [1, 2, 4] {
+            let resized = resize::resize(
+                &gray,
+                width / ratio,
+                height / ratio,
+                Interpolation::Bilinear,
+            )
+            .unwrap();
+            let expected: Vec<_> = resized.data().iter().map(|&v| u8::from(v > 0)).collect();
+            assert_eq!(downsample_polygon(width, height, &polygon, ratio), expected);
+        }
+    }
+
     #[test]
     fn overlap_reorders_and_widens() {
         let mut boxes = Vec::new();
