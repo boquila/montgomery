@@ -69,27 +69,25 @@ pub fn apply(mut sample: AugSample, p: LetterBoxParams) -> Result<AugSample, Aug
     let right = python_round(dw as f32 - half_w + 0.1).max(0) as usize;
     let top = python_round(half_h - 0.1).max(0) as usize;
     let bottom = python_round(dh as f32 - half_h + 0.1).max(0) as usize;
-    let resized = resize(&sample.image, rw, rh, p.interpolation)?;
-    let mut output = ByteImage::filled(
-        rw + left + right,
-        rh + top + bottom,
-        resized.channels(),
-        resized.color(),
-        p.padding,
-    );
-    for y in 0..rh {
-        for x in 0..rw {
-            output
-                .pixel_mut(x + left, y + top)
-                .copy_from_slice(resized.pixel(x, y));
-        }
+    if [rw, rh] != [old_w, old_h] {
+        sample.image = resize(&sample.image, rw, rh, p.interpolation)?;
+    }
+    if dw != 0 || dh != 0 {
+        let mut output = ByteImage::filled(
+            rw + left + right,
+            rh + top + bottom,
+            sample.image.channels(),
+            sample.image.color(),
+            p.padding,
+        );
+        output.copy_rect_from(&sample.image, [0, 0], [left, top], [rw, rh]);
+        sample.image = output;
     }
     let previous_ratio = sample.geometry.ratio;
     let previous_pad = sample.geometry.pad;
     sample.instances.denormalize(old_w as f32, old_h as f32);
     sample.instances.scale(ratio[0], ratio[1]);
     sample.instances.pad(left as f32, top as f32)?;
-    sample.image = output;
     sample.geometry.current_shape = [sample.image.height(), sample.image.width()];
     sample.geometry.ratio = [previous_ratio[0] * ratio[0], previous_ratio[1] * ratio[1]];
     sample.geometry.pad = [

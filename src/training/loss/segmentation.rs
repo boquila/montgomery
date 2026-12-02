@@ -58,7 +58,8 @@ pub fn instance_mask_loss(
     let mut coefficient_indices = vec![0_i64; slot_count];
     let mut target_indices = vec![0_i64; slot_count];
     let mut valid_indices = Vec::with_capacity(matched_count);
-    let mut crop = vec![0_f32; slot_count * height * width];
+    let mut crop_x = vec![0_f32; slot_count * width];
+    let mut crop_y = vec![0_f32; slot_count * height];
     let mut normalizers = Vec::with_capacity(matched_count);
     for (b, image_matches) in matches_by_batch.into_iter().enumerate() {
         for (slot, matched) in image_matches.into_iter().enumerate() {
@@ -78,15 +79,12 @@ pub fn instance_mask_loss(
                 .ceil()
                 .clamp(0.0, height as f32) as usize;
             let flat_slot = b * matches_per_batch + slot;
-            let crop_offset = flat_slot * height * width;
-            for y in ymin..ymax {
-                crop[crop_offset + y * width + xmin..crop_offset + y * width + xmax].fill(1.0);
-            }
-            let normalized_area =
-                (box_value.xmax - box_value.xmin) * (box_value.ymax - box_value.ymin);
+            let normalized_area = box_value.area();
             if normalized_area <= 0.0 || !normalized_area.is_finite() {
                 return Err("segmentation match has an invalid normalized box");
             }
+            crop_x[flat_slot * width + xmin..flat_slot * width + xmax].fill(1.0);
+            crop_y[flat_slot * height + ymin..flat_slot * height + ymax].fill(1.0);
             coefficient_indices[flat_slot] = (b * anchors + a) as i64;
             target_indices[flat_slot] = (b * target_count + t) as i64;
             valid_indices.push(flat_slot as i64);
@@ -115,13 +113,13 @@ pub fn instance_mask_loss(
         .reshape([batch * target_count, height, width])
         .select(0, target_indices)
         .unsqueeze_dim::<4>(1);
-    let crop = Tensor::<4>::from_data(
-        TensorData::new(crop, [slot_count, 1, height, width]),
-        &device,
-    );
+    let crop_x =
+        Tensor::<4>::from_data(TensorData::new(crop_x, [slot_count, 1, 1, width]), &device);
+    let crop_y =
+        Tensor::<4>::from_data(TensorData::new(crop_y, [slot_count, 1, height, 1]), &device);
     let normalizers =
         Tensor::<2>::from_data(TensorData::new(normalizers, [matched_count, 1]), &device);
-    let per_match = (bce_with_logits_tensor(logits, targets) * crop)
+    let per_match = (bce_with_logits_tensor(logits, targets) * crop_x * crop_y)
         .reshape([slot_count, height * width])
         .sum_dim(1)
         .select(
@@ -320,8 +318,8 @@ mod tests {
                 anchor_index: 1,
                 target_index: 0,
                 // Fractional lower and upper edges exercise Ultralytics' `r >= x1 && r < x2`
-                // crop geometry: only column one is inside this box at width two.
-                normalized_box: BoxXyxy::new([0.1, 0.0, 0.9, 1.0]).unwrap(),
+                // crop geometry: only the bottom-right pixel is inside this box.
+                normalized_box: BoxXyxy::new([0.1, 0.2, 0.9, 1.0]).unwrap(),
             },
             MaskMatch {
                 batch_index: 0,
@@ -354,6 +352,8 @@ mod tests {
         let actual = loss.clone().into_data().as_slice::<f32>().unwrap()[0];
 
         let mut expected = 0.0;
+        let mut coefficient_grad = vec![0.0; coefficients_data.len()];
+        let mut prototype_grad = vec![0.0; prototypes_data.len()];
         for matched in matches {
             let area = (matched.normalized_box.xmax - matched.normalized_box.xmin)
                 * (matched.normalized_box.ymax - matched.normalized_box.ymin);
@@ -375,6 +375,14 @@ mod tests {
                     let target =
                         targets_data[(matched.batch_index * 2 + matched.target_index) * 4 + pixel];
                     matched_loss += bce_with_logits(logit, target);
+                    let derivative = (1.0 / (1.0 + (-logit).exp()) - target)
+                        / (4.0 * area * matches.len() as f32);
+                    for channel in 0..2 {
+                        let coeff = (matched.batch_index * 2 + channel) * 3 + matched.anchor_index;
+                        let proto = (matched.batch_index * 2 + channel) * 4 + pixel;
+                        coefficient_grad[coeff] += derivative * prototypes_data[proto];
+                        prototype_grad[proto] += derivative * coefficients_data[coeff];
+                    }
                 }
             }
             expected += matched_loss / (4.0 * area);
@@ -383,13 +391,19 @@ mod tests {
         assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
 
         let gradients = loss.backward();
-        for gradient in [
-            coefficients.grad(&gradients).unwrap().into_data(),
-            prototypes.grad(&gradients).unwrap().into_data(),
+        for (gradient, expected) in [
+            (
+                coefficients.grad(&gradients).unwrap().into_data(),
+                coefficient_grad,
+            ),
+            (
+                prototypes.grad(&gradients).unwrap().into_data(),
+                prototype_grad,
+            ),
         ] {
-            let values = gradient.as_slice::<f32>().unwrap();
-            assert!(values.iter().all(|value| value.is_finite()));
-            assert!(values.iter().any(|value| value.abs() > 0.0));
+            for (&actual, expected) in gradient.as_slice::<f32>().unwrap().iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
         }
     }
 }

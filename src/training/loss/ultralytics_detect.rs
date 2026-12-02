@@ -250,8 +250,8 @@ fn prepare_detection_loss(
 
 /// Differentiable TAL/CIoU/DFL (or direct-side L1) criterion.
 ///
-/// TAL uses detached host values to make discrete matches deterministic. Dense target tensors are
-/// uploaded once and all numeric losses are evaluated against the connected model outputs.
+/// TAL uses detached host values to make discrete matches deterministic. Regression uses the
+/// matched box predictions and classification retains all logits.
 pub fn tensor_loss(
     raw_boxes: Tensor<3>,
     raw_scores: Tensor<3>,
@@ -342,7 +342,6 @@ fn finish_prepared_detection_loss(
         raw_scores,
         decoded,
         anchors,
-        stride_tensor,
         device,
         batch,
         classes,
@@ -358,11 +357,10 @@ fn finish_prepared_detection_loss(
     let score_host = score_data
         .as_slice::<f32>()
         .map_err(|_| "scores are not f32")?;
-    let mut dense_boxes = vec![0_f32; batch * anchor_count * 4];
+    let mut box_targets = Vec::new();
+    let mut box_indices = Vec::new();
     let mut positive_score_indices = Vec::new();
     let mut positive_scores = Vec::new();
-    let mut dense_weights = vec![0_f32; batch * anchor_count];
-    let mut dfl_indices = Vec::new();
     let mut dfl_distribution = Vec::new();
     let mut target_count = 0;
     let mut mask_matches = Vec::new();
@@ -388,18 +386,20 @@ fn finish_prepared_detection_loss(
             if truth.class_id >= classes {
                 return Err("target class is outside prediction channels");
             }
-            let flat = image * anchor_count + matched.anchor_index;
-            dense_boxes[flat * 4..flat * 4 + 4].copy_from_slice(&[
+            let anchor = anchors[matched.anchor_index];
+            box_indices.extend([image as i64, matched.anchor_index as i64]);
+            box_targets.extend([
                 truth.bbox.xmin,
                 truth.bbox.ymin,
                 truth.bbox.xmax,
                 truth.bbox.ymax,
+                anchor.stride,
+                matched.target_score,
             ]);
             let score_index =
                 (image * classes + truth.class_id) * anchor_count + matched.anchor_index;
             positive_score_indices.push(score_index as i64);
             positive_scores.push(matched.target_score);
-            dense_weights[flat] = matched.target_score;
             mask_matches.push(crate::training::loss::segmentation::MaskMatch {
                 batch_index: image,
                 anchor_index: matched.anchor_index,
@@ -412,8 +412,6 @@ fn finish_prepared_detection_loss(
                 ])?,
             });
             if config.reg_max > 1 {
-                dfl_indices.extend([image as i64, matched.anchor_index as i64]);
-                let anchor = anchors[matched.anchor_index];
                 let distances = [
                     anchor.grid_xy[0] - truth.bbox.xmin / anchor.stride,
                     anchor.grid_xy[1] - truth.bbox.ymin / anchor.stride,
@@ -434,15 +432,7 @@ fn finish_prepared_detection_loss(
     let foreground = mask_matches.len();
     let host_elapsed = host_started.map(|started| started.elapsed());
     let loss_started = profile_started.map(|_| std::time::Instant::now());
-    let target_boxes = Tensor::from_data(
-        TensorData::new(dense_boxes, [batch, anchor_count, 4]),
-        &device,
-    );
     let score_sum = positive_scores.iter().copied().sum::<f32>().max(1.0) as f64;
-    let target_weights = Tensor::from_data(
-        TensorData::new(dense_weights, [batch, anchor_count, 1]),
-        &device,
-    );
     let class_loss = sparse_classification_loss(
         raw_scores,
         positive_score_indices,
@@ -450,30 +440,36 @@ fn finish_prepared_detection_loss(
         score_sum,
         &device,
     );
-    let ciou = ciou_tensor(
-        decoded.clone(),
-        target_boxes.clone() / stride_tensor.clone(),
-    );
-    let box_loss = ((ciou.neg() + 1.0) * target_weights.clone()).sum() / score_sum;
-    let regression_loss = if config.reg_max > 1 {
-        if foreground == 0 {
-            // The zero-weight box loss already supplies a connected zero.
-            box_loss.clone()
-        } else {
-            matched_dfl_loss(raw_boxes, dfl_indices, dfl_distribution, score_sum)
-        }
+    let (box_loss, regression_loss) = if foreground == 0 {
+        let zero = super::common::connected_zero(raw_boxes);
+        (zero.clone(), zero)
     } else {
-        let [height, width] = config.image_size.map(|size| size as f32);
-        let normalization = Tensor::<3>::from_data(
-            TensorData::new(
-                vec![1.0 / width, 1.0 / height, 1.0 / width, 1.0 / height],
-                [1, 1, 4],
-            ),
-            &device,
-        );
-        // Absolute side-distance errors equal absolute decoded edge errors in pixel units.
-        ((decoded * stride_tensor - target_boxes).abs() * normalization * target_weights).sum()
-            / (score_sum * 4.0)
+        let indices =
+            Tensor::<2, Int>::from_data(TensorData::new(box_indices, [foreground, 2]), &device);
+        let decoded = decoded.gather_nd::<2, 2>(indices.clone()).unsqueeze::<3>();
+        let targets =
+            Tensor::<3>::from_data(TensorData::new(box_targets, [1, foreground, 6]), &device);
+        let target_boxes = targets.clone().slice_dim(2, 0..4);
+        let stride = targets.clone().slice_dim(2, 4..5);
+        let weights = targets.slice_dim(2, 5..6);
+        let ciou = ciou_tensor(decoded.clone(), target_boxes.clone() / stride.clone());
+        let box_loss = ((ciou.neg() + 1.0) * weights.clone()).sum() / score_sum;
+        let regression_loss = if config.reg_max > 1 {
+            let logits = raw_boxes.swap_dims(1, 2).gather_nd::<2, 2>(indices);
+            matched_dfl_loss(logits, dfl_distribution, score_sum)
+        } else {
+            let [height, width] = config.image_size.map(|size| size as f32);
+            let normalization = Tensor::<3>::from_data(
+                TensorData::new(
+                    vec![1.0 / width, 1.0 / height, 1.0 / width, 1.0 / height],
+                    [1, 1, 4],
+                ),
+                &device,
+            );
+            ((decoded * stride - target_boxes).abs() * normalization * weights).sum()
+                / (score_sum * 4.0)
+        };
+        (box_loss, regression_loss)
     };
     let total = box_loss.clone() * config.box_gain as f64
         + class_loss.clone() * config.class_gain as f64
@@ -521,17 +517,9 @@ fn finish_prepared_detection_loss(
     ))
 }
 
-fn matched_dfl_loss(
-    raw_boxes: Tensor<3>,
-    indices: Vec<i64>,
-    weighted_targets: Vec<f32>,
-    score_sum: f64,
-) -> Tensor<1> {
-    let [_, channels, _] = raw_boxes.dims();
-    let count = indices.len() / 2;
-    let device = raw_boxes.device();
-    let indices = Tensor::<2, Int>::from_data(TensorData::new(indices, [count, 2]), &device);
-    let logits = raw_boxes.swap_dims(1, 2).gather_nd::<2, 2>(indices);
+fn matched_dfl_loss(logits: Tensor<2>, weighted_targets: Vec<f32>, score_sum: f64) -> Tensor<1> {
+    let [count, channels] = logits.dims();
+    let device = logits.device();
     let shape = [count, 4, channels / 4];
     let targets = Tensor::from_data(TensorData::new(weighted_targets, shape), &device);
     -(activation::log_softmax(logits.reshape(shape), 2) * targets).sum() / (score_sum * 4.0)
@@ -776,7 +764,10 @@ mod tests {
                 .unwrap()
                 .total
             } else {
-                matched_dfl_loss(raw.clone(), indices, compact_targets, score_sum)
+                let indices =
+                    Tensor::<2, Int>::from_data(TensorData::new(indices, [count, 2]), &device);
+                let logits = raw.clone().swap_dims(1, 2).gather_nd::<2, 2>(indices);
+                matched_dfl_loss(logits, compact_targets, score_sum)
             };
             let [actual_value, expected_value] =
                 super::super::common::scalar_values([actual.clone(), expected.clone()]);
@@ -794,6 +785,68 @@ mod tests {
                     "count={count} actual={a} expected={e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn regression_matches_individual_anchors_across_images_and_strides() {
+        let device = Device::flex().autodiff();
+        let config = DetectionLossConfig {
+            class_gain: 0.0,
+            ..DetectionLossConfig::direct([16, 32], 1)
+        };
+        let level = |width, stride| FeatureLevelLayout {
+            height: 1,
+            width,
+            stride,
+        };
+        let truth = |bbox| {
+            vec![TalGroundTruth {
+                class_id: 0,
+                bbox: crate::training::geometry::BoxXyxy::new(bbox).unwrap(),
+            }]
+        };
+        // Each box contains exactly one anchor. Small predictions keep the sum of TAL
+        // weights below one, giving batched and individual losses the same denominator.
+        let raw = Tensor::<3>::full([2, 4, 3], 0.1, &device).require_grad();
+        let batched = tensor_loss(
+            raw.clone(),
+            Tensor::zeros([2, 1, 3], &device),
+            &[level(2, 8), level(1, 16)],
+            &[truth([9., 1., 15., 7.]), truth([5., 5., 12., 12.])],
+            config,
+        )
+        .unwrap();
+        let mut singles = Vec::new();
+        for (image, anchor, stride, bbox) in [
+            (0, 1, 8, [1., 1., 7., 7.]), // the stride-8 anchor moves left one cell
+            (1, 2, 16, [5., 5., 12., 12.]),
+        ] {
+            let loss = tensor_loss(
+                raw.clone()
+                    .slice([image..image + 1, 0..4, anchor..anchor + 1]),
+                Tensor::zeros([1, 1, 1], &device),
+                &[level(1, stride)],
+                &[truth(bbox)],
+                config,
+            )
+            .unwrap();
+            assert_eq!(loss.foreground, 1);
+            singles.push(loss.total);
+        }
+        assert_eq!(batched.foreground, 2);
+        let expected = Tensor::cat(singles, 0).sum();
+        let scalar = super::super::common::scalar_value;
+        assert!((scalar(batched.total.clone()) - scalar(expected.clone())).abs() < 2e-6);
+        let actual = raw.grad(&batched.total.backward()).unwrap().into_data();
+        let reference = raw.grad(&expected.backward()).unwrap().into_data();
+        for (a, b) in actual
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .zip(reference.as_slice::<f32>().unwrap())
+        {
+            assert!((a - b).abs() < 2e-6, "{a} vs {b}");
         }
     }
 
@@ -1085,6 +1138,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_dfl_batch_has_connected_zero_regression_for_extreme_logits() {
+        let device = Device::flex().autodiff();
+        let raw_boxes = Tensor::<3>::full([1, 64, 1], f32::MAX, &device).require_grad();
+        let loss = tensor_loss(
+            raw_boxes.clone(),
+            Tensor::zeros([1, 1, 1], &device),
+            &[FeatureLevelLayout {
+                height: 1,
+                width: 1,
+                stride: 8,
+            }],
+            &[vec![]],
+            DetectionLossConfig {
+                class_gain: 0.,
+                ..DetectionLossConfig::dfl([8, 8], 1)
+            },
+        )
+        .unwrap();
+        assert_eq!(loss.foreground, 0);
+        assert_eq!(loss.total.clone().into_scalar::<f32>(), 0.0);
+        let gradient = raw_boxes.grad(&loss.total.backward()).unwrap().into_data();
+        assert_eq!(gradient.as_slice::<f32>().unwrap(), &[0.0; 64]);
     }
 
     #[test]

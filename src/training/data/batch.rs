@@ -1,4 +1,4 @@
-use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData};
 
 use super::sample::ImageMeta;
 use crate::data::augmentation::AugRng;
@@ -225,17 +225,28 @@ impl FormattedDetectionBatch {
                 });
             }
         }
+        let images = if device.supports_dtype(DType::U8) {
+            let pixels = self.images_nchw_u8.len();
+            let indices = Tensor::<1, Int>::from_data(
+                TensorData::new(self.images_nchw_u8, [pixels]),
+                (device, DType::U8),
+            );
+            // GPU division can approximate 1/255. Look up the exact host-normalized
+            // values while keeping the image upload at one byte per channel.
+            let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
+            Tensor::<1>::from_data(normalized, device)
+                .select(0, indices)
+                .reshape(self.image_shape)
+        } else {
+            let values = self
+                .images_nchw_u8
+                .into_iter()
+                .map(|v| f32::from(v) / 255.0)
+                .collect();
+            Tensor::from_data(TensorData::new(values, self.image_shape), device)
+        };
         Ok(DetectionBatch {
-            images: Tensor::from_data(
-                TensorData::new(
-                    self.images_nchw_u8
-                        .into_iter()
-                        .map(|v| v as f32 / 255.0)
-                        .collect(),
-                    [batch, channels, height, width],
-                ),
-                device,
-            ),
+            images,
             targets,
             metadata,
         })
@@ -516,8 +527,18 @@ mod formatted_tests {
 
     #[test]
     fn device_batch_retains_exact_host_assignment_targets() {
+        assert_device_batch(Device::flex().autodiff());
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn wgpu_byte_batch_matches_host_normalization() {
+        assert_device_batch(crate::default_wgpu_device().0.autodiff());
+    }
+
+    fn assert_device_batch(device: Device) {
         let formatted = FormattedDetectionBatch {
-            images_nchw_u8: vec![0; 2 * 3 * 8 * 12],
+            images_nchw_u8: (0..=u8::MAX).cycle().take(2 * 3 * 8 * 12).collect(),
             image_shape: [2, 3, 8, 12],
             batch_indexes: vec![0, 1],
             classes: vec![3, 7],
@@ -533,10 +554,13 @@ mod formatted_tests {
                 crowd: Vec::new(),
             })
             .collect();
-        let batch = formatted
-            .into_device(metadata, &burn::tensor::Device::flex())
-            .unwrap();
+        let expected = formatted.images_f32();
+        let batch = formatted.into_device(metadata, &device).unwrap();
 
+        assert_eq!(
+            batch.images.into_data().as_slice::<f32>().unwrap(),
+            expected
+        );
         assert_eq!(batch.targets.len(), 2);
         assert_eq!(batch.targets[0][0].class_id, 3);
         assert_eq!(

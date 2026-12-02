@@ -115,6 +115,32 @@ impl ByteImage {
         let start = self.offset(x, y, 0);
         &mut self.data[start..start + self.channels]
     }
+
+    /// Copy the part of a rectangle that fits in both HWC images.
+    pub(super) fn copy_rect_from(
+        &mut self,
+        source: &Self,
+        [sx, sy]: [usize; 2],
+        [dx, dy]: [usize; 2],
+        [width, height]: [usize; 2],
+    ) {
+        let width = width
+            .min(source.width.saturating_sub(sx))
+            .min(self.width.saturating_sub(dx));
+        let height = height
+            .min(source.height.saturating_sub(sy))
+            .min(self.height.saturating_sub(dy));
+        if width == 0 || height == 0 {
+            return;
+        }
+        assert_eq!(self.channels, source.channels);
+        let bytes = width * self.channels;
+        for row in 0..height {
+            let from = source.offset(sx, sy + row, 0);
+            let to = self.offset(dx, dy + row, 0);
+            self.data[to..to + bytes].copy_from_slice(&source.data[from..from + bytes]);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +351,35 @@ impl Error for AugmentationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangle_copy_clips_both_images_and_preserves_every_channel() {
+        let source = ByteImage::new(4, 3, 2, ColorOrder::MultiChannel, (0..24).collect()).unwrap();
+        for (src, dst, size) in [
+            ([1, 0], [1, 1], [4, 4]),
+            ([3, 2], [0, 0], [2, 2]),
+            ([0, 3], [0, 0], [4, 1]),
+            ([0, 0], [4, 0], [1, 1]),
+        ] {
+            let mut actual = ByteImage::filled(3, 3, 2, ColorOrder::MultiChannel, 255);
+            let mut expected = actual.clone();
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    if src[0] + x < source.width
+                        && src[1] + y < source.height
+                        && dst[0] + x < expected.width
+                        && dst[1] + y < expected.height
+                    {
+                        expected
+                            .pixel_mut(dst[0] + x, dst[1] + y)
+                            .copy_from_slice(source.pixel(src[0] + x, src[1] + y));
+                    }
+                }
+            }
+            actual.copy_rect_from(&source, src, dst, size);
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn loader_reuses_rgb_storage_at_the_requested_size() {

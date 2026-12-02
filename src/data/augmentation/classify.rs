@@ -228,12 +228,7 @@ fn crop(image: &ByteImage, r: [usize; 4]) -> Result<ByteImage, AugmentationError
         return Err(AugmentationError::new("crop rectangle outside image"));
     }
     let mut out = ByteImage::filled(r[2] - r[0], r[3] - r[1], image.channels(), image.color(), 0);
-    for y in r[1]..r[3] {
-        for x in r[0]..r[2] {
-            out.pixel_mut(x - r[0], y - r[1])
-                .copy_from_slice(image.pixel(x, y));
-        }
-    }
+    out.copy_rect_from(image, [r[0], r[1]], [0, 0], [out.width(), out.height()]);
     Ok(out)
 }
 fn flip_image_horizontal(image: &mut ByteImage) {

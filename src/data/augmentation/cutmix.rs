@@ -74,14 +74,16 @@ pub fn apply(
     if keep.is_empty() {
         return Ok(primary);
     }
-    for y in rect[1]..rect[3].min(primary.image.height()) {
-        for x in rect[0]..rect[2].min(primary.image.width()) {
-            primary
-                .image
-                .pixel_mut(x, y)
-                .copy_from_slice(secondary.image.pixel(x, y));
-        }
-    }
+    let origin = [rect[0], rect[1]];
+    primary.image.copy_rect_from(
+        &secondary.image,
+        origin,
+        origin,
+        [
+            rect[2].saturating_sub(rect[0]),
+            rect[3].saturating_sub(rect[1]),
+        ],
+    );
     secondary.instances.select(&keep);
     secondary.classes = keep.iter().map(|&i| secondary.classes[i]).collect();
     for b in &mut secondary.instances.boxes {

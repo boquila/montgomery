@@ -105,7 +105,8 @@ pub fn scalar_values<const N: usize>(values: [Tensor<1>; N]) -> [f32; N] {
 }
 
 pub fn connected_zero<const D: usize>(tensor: Tensor<D>) -> Tensor<1> {
-    tensor.sum() * 0.0
+    // Zero each value before reducing so finite inputs cannot overflow the sum.
+    (tensor * 0.0).sum()
 }
 
 /// Numerically stable binary cross entropy from a raw logit.
@@ -150,6 +151,15 @@ pub fn sigmoid(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connected_zero_preserves_nonfinite_input() {
+        let device = burn::tensor::Device::flex();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let tensor = Tensor::<1>::from_floats([2., value], &device);
+            assert!(connected_zero(tensor).into_scalar::<f32>().is_nan());
+        }
+    }
 
     #[test]
     fn backward_scaling_preserves_the_reported_loss() {
