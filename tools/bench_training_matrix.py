@@ -60,7 +60,9 @@ def repository_metadata() -> dict[str, Any]:
             ).strip()
         )
         metadata["checkout_describe"] = subprocess.check_output(
-            ["git", "describe", "--tags", "--always", "--dirty"], cwd=ROOT, text=True
+            ["git", "describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty"],
+            cwd=ROOT,
+            text=True,
         ).strip()
     except (OSError, subprocess.CalledProcessError):
         metadata["revision"] = None

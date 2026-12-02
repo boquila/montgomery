@@ -4,7 +4,7 @@ This RTX 5080 benchmark measures the time from launching the training command th
 
 ## Change since September 2026
 
-Ultralytics finished sooner in all 21 December workloads. Montgomery previously won 13, including all classification and 640 px cases. Montgomery still used less host RAM in every case. The largest timing change was YOLOv8n classification, from 3.74 to 23.18 seconds.
+Ultralytics finished sooner than the original December main build in all 21 workloads. Montgomery previously won 13, including all classification and 640 px cases. Montgomery still used less host RAM in every case. The largest percentage increase was YOLOv8n classification, from 3.74 to 23.18 seconds.
 
 | Workload | Montgomery timing wins | M wall time | U wall time | M peak RAM | M peak VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -12,9 +12,40 @@ Ultralytics finished sooner in all 21 December workloads. Montgomery previously 
 | Detection and segmentation, 640 px | 0/9 | +274.1% | -12.6% | +8.1% | +63.4% |
 | Detection and segmentation, 1280 px | 0/9 | +154.5% | -10.9% | +6.6% | -5.3% |
 
-Changes are relative to the September result for each workload. The summary gives each workload equal weight using the geometric mean of its new-to-old ratio. Positive changes mean more time or memory. M denotes Montgomery and U denotes Ultralytics.
+Changes are relative to the September result for each workload. The summary gives each workload equal weight using the geometric mean of its new-to-old ratio. Positive changes mean more time or memory. In the matrix, M is the clean December main build at 522ac54 and U is Ultralytics.
 
 ![Median training times at 640 and 1280 pixels](assets/resolution-scaling.png)
+
+## How fast was the release tag?
+
+We rebuilt the unmodified `v0.1.0` tag (`aa4d3b81e4c3f9c7fc5b419740691495dc05503a`) using its lockfile, release configuration and weight packer. It uses Burn 0.21.0-pre.4 and CubeCL 0.10.0-pre.4. The table shows tag / December main in seconds. Each value is a median with the same warm-up and repeat count as the main matrix. All nine cases used the same manifests and upstream weights.
+
+| Model | Classification 224 px | Detection 640 px | Segmentation 640 px |
+| --- | ---: | ---: | ---: |
+| YOLOv8n | 2.95 / 23.18 | 8.73 / 31.47 | 11.17 / 35.40 |
+| YOLO11n | 3.66 / 28.56 | 10.76 / 36.21 | 13.48 / 40.26 |
+| YOLO26n | 4.03 / 29.82 | 14.14 / 40.13 | 22.09 / 48.75 |
+
+The tag predates several training and optimizer changes. Its executable SHA-256 is `6c847e809b09e2744c77f1779df4d3c6bc5bfbeac8eb504675932c7a637c65da`. [Version comparison commands and trials](assets/training-benchmark-controls.json)
+
+## Why main got slower on Windows
+
+The untimed prime could warm GPU kernels inside one process, but the next training process could not reuse them. CubeCL 0.11.4 requested multiprocess write-ahead logging. The active Windows database driver rejected that request, leaving a zero-byte cache and forcing each CLI launch to redo GPU setup. On YOLOv8n classification the original build printed its first epoch at 21.86 seconds and finished epoch three at 22.69 seconds.
+
+After Atlas stopped, the original executable still took 23.25 seconds. Rebuilding the same source and dependency graph with only the Windows write-ahead logging setting changed let a second process read the first process’s autotuning and compiled-kernel entries. Warm classification took 2.11 and 2.20 seconds. [Upstream fix](https://github.com/tracel-ai/cubecl/pull/1752)
+
+| Montgomery build | YOLOv8n classification (s) | YOLO26n segmentation, 1280 px (s) |
+| --- | ---: | ---: |
+| December main, timed median | 23.18 | 63.88 |
+| Isolated Windows fix, first / warmed | 47.57 / 2.15 | 105.12 / 32.99 |
+| Burn 0.23.0-pre.2, first / warmed | 203.97 / 2.55 | 289.31 / 17.47 |
+| **Branch pin, Burn 0.23.0-pre.1, first / warmed** | **32.51 / 2.05** | Unmeasured |
+
+The branch pins Burn `0.23.0-pre.1` and CubeCL `0.12.0-pre.1`. This upstream release contains the cache fix and retains the earlier matrix-multiplication tuner. Its first classification run took 32.51 s and the next took 2.05 s, 11.3× faster than December main’s median. Pre.2 also recovered warm performance, but initializing a new cache took 203.97 s for classification. These targeted controls used one first run and one warmed run per cell, except the isolated classification fix, whose warm value is the median of two runs. First runs include any compilation and tuning for kernels missing from that build’s named cache.
+
+The complete matrix is tagged `benchmarks/training-2026-12-02-main`. The branch measurement is tagged `benchmarks/training-2026-12-02-optimized` at `2e1153d670de1afc9cc8b560e1f20286c386218c`. Its runtime, manifests, tests and lockfiles match branch revision `4f28426b9c7a7bf943538d9fdf5af1bd8d000f89`. The controls include both executable hashes and the exact upstream revisions. [Build manifests and run data](assets/training-benchmark-controls.json)
+
+The later CubeCL release also adds recovery for oversized shared write-ahead logs. Windows uses a process-local writer with the selected release. Long-running shared caches on Unix are an outstanding difference between these versions. [Upstream recovery change](https://github.com/tracel-ai/cubecl/pull/2087)
 
 ## Builds and workload
 
@@ -28,7 +59,7 @@ Changes are relative to the September result for each workload. The summary give
 
 The rerun used release mode, the training feature, and the locked dependency graph. Its full Git revision is `522ac5442d716c4e220bb851674d9d602e20911d` and its executable SHA-256 is `a4e43b6aaadda7bf0afb6824b48da2ce39830fbaa54612f1284525fcec111acc`. The baseline recorded checkout `03d98179eaca4789376ce32ac9a87a3e992d47b8` and executable SHA-256 `d1a4d096272c2b238e832a92bec2d38c0da8a26b0fa3dd065437fd184b35d78a`. Its checkout had uncommitted changes, so the recorded binary hash is the strongest identifier for the historical build.
 
-Both programs used 32 vision images at 640 or 1280 px, or 48 classification images at 224 px, batch 2, seed 0, FP32 tensors, AdamW and four requested loader workers. Ultralytics disables AMP. Both use their backend math defaults, which can select TF32. Montgomery warms up the learning rate, and the Ultralytics wrapper sets zero warm-up epochs. Each writes a resumable checkpoint per epoch with validation and export disabled. Montgomery saves full-precision model, EMA and optimizer states. Ultralytics writes a half-precision EMA and downcasts optimizer state. Montgomery uses four threads and a two-batch prefetch queue. Ultralytics uses four worker processes with pinned host memory. Its wrapper disables final validation and checkpoint stripping.
+Both programs used 32 vision images at 640 or 1280 px, or 48 classification images at 224 px, batch 2, seed 0, FP32 tensors, AdamW and four requested loader workers. Ultralytics disables AMP. Both use their backend math defaults, which can select TF32. December main warms up for seven classification updates or four vision updates. The release tag and Ultralytics use zero warm-up updates in these runs. Each writes a resumable checkpoint per epoch with validation and export disabled. Montgomery saves full-precision model, EMA and optimizer states. Ultralytics writes a half-precision EMA and downcasts the first AdamW moment. Montgomery uses four threads and a two-batch prefetch queue. Ultralytics uses four worker processes with pinned host memory. Its wrapper disables final validation and checkpoint stripping.
 
 Each framework received one untimed warm-up per workload. Timed order alternated. Values below are medians of three timed runs, or two for segmentation. Memory comes from one additional run per framework and workload, sampled every 100 ms using Windows process-tree and dedicated GPU memory counters.
 
@@ -80,13 +111,23 @@ The nine points of comparison in the trial chart cover YOLOv8n, YOLO11n and YOLO
 
 ## Performance investigation
 
-The pinned CubeCL 0.11.4 cache cannot open for writes on this Windows machine. A standalone executable linked to the measured library reported that its database driver rejects multiprocess write-ahead logging. Its database stayed at zero bytes. Changing only that setting on Windows allowed a second process to read the first process’s stored value. The upstream implementation opens the Windows cache for a single writer. [CubeCL change](https://github.com/tracel-ai/cubecl/pull/1752)
+### Allocation changes on the branch
+
+- **Segmentation batch preparation.** An overlap mask stores one owner per pixel. One pass now fills dense instance masks, semantic classes and coverage. The previous loop reconstructed and rescanned one temporary image per object. At batch 2 and a 320 × 320 mask resolution, eight objects per image took 2.31 ms before and 0.62 ms after. With 32 objects it fell from 17.04 to 1.12 ms. All six CPU cases produced bit-identical outputs. These timings cover just mask collation. [Measurements](assets/training-benchmark-controls.json)
+- **Image and polygon preprocessing.** The loader consumes the RGB buffer, swaps red and blue in place, and reuses the buffer when the size already matches. Polygon rasterization reuses one scanline buffer, fills contiguous spans, and thresholds resized masks in place. These changes avoid full-image temporaries before the GPU sees a batch.
+- **Assignment and loss preparation.** TAL keeps the bounded top-k candidates and resolves ownership in a single result vector. Across 24,576 generated cases against the original implementation, match order, score bits and errors were identical. YOLO26 also skips a DFL target it never consumes, avoiding 2.05 MiB of host allocation per dual-head update at batch 2 and 1280 px.
+
+### Remaining opportunities
+
+The largest identified GPU-to-CPU copy is in detector assignment. At batch 2 and 1280 px, 80 class scores for 33,600 anchors amount to 20.51 MiB per head. The benchmark fixtures contain seven distinct classes in total, so gathering only classes present in a batch could reduce this to at most 1.80 MiB per head. The gather needs its own timing and tests for class IDs, empty batches and tie ordering. Other candidates include uploading RGB as bytes before normalization and compacting the 16-bin DFL targets for classic detectors. Their end-to-end effects are unmeasured.
+
+The runs measure speed and memory. In addition to differing warm-up schedules, the native classic DFL sums four side losses where the pinned Ultralytics loss averages them. The native YOLO26 distance loss also lacks the per-anchor stride factor in Ultralytics' image-size normalization. These existing differences affect gradients and deserve a separate numerical comparison. [Pinned Ultralytics loss](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/utils/loss.py)
 
 ## Results and reproduction
 
-The raw files preserve timings, memory samples, task settings and failed attempts. [December results](assets/training-benchmark-results.json) · [September results](https://github.com/boquila/montgomery/blob/522ac5442d716c4e220bb851674d9d602e20911d/docs/assets/training-benchmark-results.json)
+The raw files preserve timings, memory summaries, task settings and failed attempts. [December results](assets/training-benchmark-results.json) · [September results](https://github.com/boquila/montgomery/blob/522ac5442d716c4e220bb851674d9d602e20911d/docs/assets/training-benchmark-results.json)
 
-All 114 timed commands, 42 warm-ups and 42 memory runs completed with three finite epoch losses each. All Montgomery dataset fingerprints matched September. The 42 resource passes collected 11,716 samples with GPU attribution and no reported monitoring errors. Atlas was reported stopped during the resource passes for the 14th case, YOLOv8n segmentation at 1280 px. Earlier Atlas activity was not measured continuously.
+All 114 timed commands, 42 warm-ups and 42 memory runs completed with three finite epoch losses each. The 42 resource passes collected 11,716 samples with GPU attribution and no reported monitoring errors. Montgomery's path-and-length dataset fingerprints matched September. Independent byte comparisons matched all 204 prepared image and label files to their source archives. Atlas was reported stopped during the 14th case, YOLOv8n segmentation at 1280 px, and restarted after five tag cases. During later controls, ten-second samples attributed up to 31.5% of machine CPU and no GPU-engine activity to processes named Atlas. CPU contention can affect these end-to-end times. The September dirty checkout and the intervening application changes prevent assigning the entire historical delta to dependencies.
 
 Restore the weights and dataset inputs listed by SHA-256 in the December results. The benchmark expects the official `.pt` and converted `.bpk` pairs under `target/` and the ImageNet10, COCO8 and COCO8-seg source fixtures under `target/training-quality/`. From the measured checkout, run the documented matrix with the locked tools environment.
 

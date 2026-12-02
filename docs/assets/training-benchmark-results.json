@@ -84,7 +84,8 @@
     },
     "checkout_describe": "v0.1.0-16-g522ac54",
     "checkout_cargo_lock_sha256": "21284e836543e63e6085ef54a2147dae869c048176d574a365d5dc643bbeb521",
-    "ultralytics_commit": "461196cf09175b64c9b9bd8babebf081c0540520"
+    "ultralytics_commit": "461196cf09175b64c9b9bd8babebf081c0540520",
+    "benchmark_tag": "benchmarks/training-2026-12-02-main"
   },
   "scenarios": [
     {
