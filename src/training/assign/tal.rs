@@ -79,8 +79,7 @@ pub fn assign(
     if top_k == 0 {
         return Err("top_k must be positive");
     }
-    let mut proposals =
-        Vec::<(usize, usize, f32, f32)>::with_capacity(ground_truth.len().saturating_mul(top_k));
+    let mut matches = Vec::with_capacity(ground_truth.len().saturating_mul(top_k));
     let mut candidates = Vec::with_capacity(top_k);
     for (gt_index, gt) in ground_truth.iter().enumerate() {
         if gt.class_id >= predictions.class_count {
@@ -109,60 +108,40 @@ pub fn assign(
             let position = candidates
                 .partition_point(|existing| candidate_order(existing, &candidate).is_lt());
             if position < top_k {
-                candidates.insert(position, candidate);
-                if candidates.len() > top_k {
+                if candidates.len() == top_k {
                     candidates.pop();
                 }
+                candidates.insert(position, candidate);
             }
         }
-        proposals.extend(
-            candidates
-                .drain(..)
-                .filter(|candidate| candidate.1 > 0.0)
-                .map(|(anchor, alignment, overlap)| (anchor, gt_index, alignment, overlap)),
-        );
-    }
-
-    let mut max_alignment = vec![0.0_f32; ground_truth.len()];
-    let mut max_overlap = vec![0.0_f32; ground_truth.len()];
-    for (_, gt, alignment, overlap) in &proposals {
-        max_alignment[*gt] = max_alignment[*gt].max(*alignment);
-        max_overlap[*gt] = max_overlap[*gt].max(*overlap);
+        candidates.retain(|candidate| candidate.1 > 0.0);
+        let Some(&(_, max_alignment, _)) = candidates.first() else {
+            continue;
+        };
+        // Normalize against this GT's top-k before resolving ownership across GTs.
+        let max_overlap = candidates
+            .iter()
+            .map(|candidate| candidate.2)
+            .fold(0.0, f32::max);
+        for &(anchor_index, alignment, overlap) in &candidates {
+            matches.push(TalMatch {
+                anchor_index,
+                gt_index,
+                target_score: alignment * max_overlap / (max_alignment + 1e-9),
+                overlap,
+            });
+        }
     }
 
     // Resolve conflicts by overlap, with GT index as the stable secondary key.
-    proposals.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.3.total_cmp(&a.3))
-            .then_with(|| a.1.cmp(&b.1))
+    matches.sort_unstable_by(|a, b| {
+        a.anchor_index
+            .cmp(&b.anchor_index)
+            .then_with(|| b.overlap.total_cmp(&a.overlap))
+            .then_with(|| a.gt_index.cmp(&b.gt_index))
     });
-    let mut owned = Vec::new();
-    for proposal in proposals {
-        if owned
-            .last()
-            .is_some_and(|item: &(usize, usize, f32, f32)| item.0 == proposal.0)
-        {
-            continue;
-        }
-        owned.push(proposal);
-    }
-
-    let mut result = Vec::with_capacity(owned.len());
-    for (anchor, gt, alignment, overlap) in owned {
-        let target_score = if max_alignment[gt] > 0.0 {
-            alignment * max_overlap[gt] / (max_alignment[gt] + 1e-9)
-        } else {
-            0.0
-        };
-        result.push(TalMatch {
-            anchor_index: anchor,
-            gt_index: gt,
-            target_score,
-            overlap,
-        });
-    }
-    result.sort_by_key(|item| item.anchor_index);
-    Ok(result)
+    matches.dedup_by_key(|matched| matched.anchor_index);
+    Ok(matches)
 }
 
 fn candidate_order(a: &(usize, f32, f32), b: &(usize, f32, f32)) -> std::cmp::Ordering {
@@ -174,27 +153,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_selection_matches_full_sort() {
-        let values = [0.2, 0.9, 0.5, 0.1, 0.9, 0.3, 0.7, 0.4, 0.8, 0.6, 0.05, 0.95];
-        let top_k = 5;
-        let mut bounded = Vec::with_capacity(top_k);
-        let mut complete = Vec::new();
-        for (anchor, alignment) in values.into_iter().enumerate() {
-            let candidate = (anchor, alignment, alignment / 2.0);
-            complete.push(candidate);
-            let position =
-                bounded.partition_point(|existing| candidate_order(existing, &candidate).is_lt());
-            if position < top_k {
-                bounded.insert(position, candidate);
-                if bounded.len() > top_k {
-                    bounded.pop();
-                }
-            }
-        }
-        complete.sort_by(candidate_order);
-        assert_eq!(bounded, complete[..top_k]);
-        assert_eq!(bounded[1].0, 1, "equal scores retain lower anchor first");
-        assert_eq!(bounded[2].0, 4);
+    fn equal_scores_at_top_k_cutoff_retain_lower_anchor() {
+        let scores = [0.2, 0.9, 0.5, 0.9, 0.95];
+        let anchors = crate::training::geometry::make_anchors(&[
+            crate::training::geometry::FeatureLevelLayout {
+                height: 1,
+                width: scores.len(),
+                stride: 1,
+            },
+        ]);
+        let bbox = [0.0, 0.0, 5.0, 1.0];
+        let boxes = bbox.repeat(scores.len());
+        let predictions = TalPredictions::new(&boxes, &scores, 1).unwrap();
+        let truth = [TalGroundTruth {
+            class_id: 0,
+            bbox: BoxXyxy::new(bbox).unwrap(),
+        }];
+        let matches = assign(&truth, predictions, &anchors, 2).unwrap();
+        assert_eq!(
+            matches.iter().map(|m| m.anchor_index).collect::<Vec<_>>(),
+            [1, 4]
+        );
+    }
+
+    #[test]
+    fn conflict_loser_keeps_its_original_normalization() {
+        let anchors = crate::training::geometry::make_anchors(&[
+            crate::training::geometry::FeatureLevelLayout {
+                height: 1,
+                width: 2,
+                stride: 16,
+            },
+        ]);
+        let ground_truth = |edge| TalGroundTruth {
+            class_id: 0,
+            bbox: BoxXyxy::new([0.0, 0.0, edge, edge]).unwrap(),
+        };
+        let truth = [ground_truth(20.0), ground_truth(30.0), ground_truth(20.0)];
+        let boxes = [0.0, 0.0, 20.0, 20.0, 0.0, 0.0, 15.0, 15.0];
+        let predictions = TalPredictions::new(&boxes, &[1.0, 1.0], 1).unwrap();
+        let before_conflict = assign(&truth[1..2], predictions, &anchors, 2).unwrap();
+        let matches = assign(&truth, predictions, &anchors, 2).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!((matches[0].anchor_index, matches[0].gt_index), (0, 0));
+        assert_eq!((matches[1].anchor_index, matches[1].gt_index), (1, 1));
+        assert!(before_conflict[1].target_score < before_conflict[1].overlap);
+        assert_eq!(matches[1].target_score, before_conflict[1].target_score);
     }
 
     #[test]

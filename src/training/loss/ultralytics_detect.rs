@@ -327,8 +327,11 @@ fn finish_prepared_detection_loss(
     let mut positive_score_indices = Vec::new();
     let mut positive_scores = Vec::new();
     let mut dense_weights = vec![0_f32; batch * anchor_count];
-    let mut dense_distribution = vec![0_f32; batch * anchor_count * 4 * config.reg_max];
-    let mut foreground = 0;
+    let mut dense_distribution = if config.reg_max > 1 {
+        vec![0_f32; batch * anchor_count * 4 * config.reg_max]
+    } else {
+        Vec::new()
+    };
     let mut target_count = 0;
     let mut mask_matches = Vec::new();
     for (image, image_targets) in targets.iter().enumerate().take(batch) {
@@ -357,7 +360,6 @@ fn finish_prepared_detection_loss(
             positive_score_indices.push((flat * classes + truth.class_id) as i64);
             positive_scores.push(matched.target_score);
             dense_weights[flat] = matched.target_score;
-            foreground += 1;
             mask_matches.push(crate::training::loss::segmentation::MaskMatch {
                 batch_index: image,
                 anchor_index: matched.anchor_index,
@@ -369,14 +371,14 @@ fn finish_prepared_detection_loss(
                     truth.bbox.ymax / config.image_size[0] as f32,
                 ])?,
             });
-            let anchor = anchors[matched.anchor_index];
-            let distances = [
-                anchor.grid_xy[0] - truth.bbox.xmin / anchor.stride,
-                anchor.grid_xy[1] - truth.bbox.ymin / anchor.stride,
-                truth.bbox.xmax / anchor.stride - anchor.grid_xy[0],
-                truth.bbox.ymax / anchor.stride - anchor.grid_xy[1],
-            ];
             if config.reg_max > 1 {
+                let anchor = anchors[matched.anchor_index];
+                let distances = [
+                    anchor.grid_xy[0] - truth.bbox.xmin / anchor.stride,
+                    anchor.grid_xy[1] - truth.bbox.ymin / anchor.stride,
+                    truth.bbox.xmax / anchor.stride - anchor.grid_xy[0],
+                    truth.bbox.ymax / anchor.stride - anchor.grid_xy[1],
+                ];
                 for (side, distance) in distances.into_iter().enumerate() {
                     let (left, right, left_weight, right_weight) =
                         dfl_target(distance.max(0.0), config.reg_max)?;
@@ -387,6 +389,7 @@ fn finish_prepared_detection_loss(
             }
         }
     }
+    let foreground = mask_matches.len();
     let host_elapsed = host_started.map(|started| started.elapsed());
     let loss_started = profile_started.map(|_| std::time::Instant::now());
     let target_boxes = Tensor::from_data(
