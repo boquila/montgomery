@@ -1,144 +1,95 @@
-# Montgomery vs Ultralytics: training performance
+# Montgomery vs Ultralytics training performance
 
-This compares the complete training commands an end user runs: startup, data loading, three
-epochs, and three resumable checkpoint writes. It is a speed and memory comparison, not an
-accuracy comparison.
+This RTX 5080 benchmark measures the time from launching the training command through three epochs and the final resumable checkpoint. Each row also has a separately sampled peak for process-tree RAM and dedicated GPU memory.
 
-## Results at a glance
+## Change since September 2026
 
-| Workload | Timing result | Montgomery RAM | Ultralytics RAM | VRAM result |
-| --- | --- | ---: | ---: | --- |
-| Classification, **224 × 224** | Montgomery is **2.36–3.41× faster** | 0.35–0.36 GiB | 5.97–6.03 GiB | Montgomery uses 0.17–0.18 GiB less |
-| Vision, **640 × 640** | Montgomery wins all 9: **1.07–2.01× faster** | 0.42–0.70 GiB | 4.66–4.79 GiB | Ultralytics uses less in all 9 |
-| Vision, **1280 × 1280** | Ultralytics wins 8 of 9: **1.07–1.61× faster** | 0.45–0.70 GiB | 5.30–5.51 GiB | Ultralytics uses less in all 9 |
+Ultralytics finished sooner in all 21 December workloads. Montgomery previously won 13, including all classification and 640 px cases. Montgomery still used less host RAM in every case. The largest timing change was YOLOv8n classification, from 3.74 to 23.18 seconds.
 
-At 1280, YOLOv8n detection is effectively tied: Montgomery is 1.03× faster. The main tradeoff is
-clear: Montgomery uses dramatically less host RAM, but more VRAM for vision training.
+| Workload | Montgomery timing wins | M wall time | U wall time | M peak RAM | M peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Classification, 224 px | 0/3 | +467.3% | -2.9% | +17.2% | +728.7% |
+| Detection and segmentation, 640 px | 0/9 | +274.1% | -12.6% | +8.1% | +63.4% |
+| Detection and segmentation, 1280 px | 0/9 | +154.5% | -10.9% | +6.6% | -5.3% |
 
-![Timing at 640 and 1280](assets/resolution-scaling.png)
+Changes are relative to the September result for each workload. The summary gives each workload equal weight using the geometric mean of its new-to-old ratio. Positive changes mean more time or memory. M denotes Montgomery and U denotes Ultralytics.
 
-## Exact workload
+![Median training times at 640 and 1280 pixels](assets/resolution-scaling.png)
 
-| Setting | Both programs |
-| --- | --- |
-| GPU | NVIDIA GeForce RTX 5080, 16 GB |
-| Vision data | 32 images |
-| Vision image sizes | **640 × 640** and **1280 × 1280** |
-| Classification data | 48 images at **224 × 224** |
-| Training | 3 epochs, batch 2, seed 0 |
-| Math and optimizer | Strict FP32, AdamW |
-| Loader request | `--workers 4` |
-| Validation and export | Disabled |
-| Checkpoints | One full resumable checkpoint per epoch |
-| Reported time | External wall-clock median of 3 runs; segmentation uses 2 |
+## Builds and workload
 
-Montgomery numbers were measured on Burn `0.22.0-pre.3` using WGPU/Vulkan. Ultralytics is
-8.4.117 using PyTorch 2.11/CUDA. Each gets an untimed warm-up run, and timed order alternates.
-Lower time, RAM, and VRAM numbers are better.
+| | September baseline | December rerun |
+| --- | --- | --- |
+| Montgomery crate | 0.1.0 | 0.1.0 |
+| Source checkout | `v0.1.0-7-g03d9817-dirty` | `v0.1.0-16-g522ac54` (clean) |
+| Training backend | Burn 0.22.0-pre.3, as reported | Burn 0.22.1, CubeCL 0.11.4, WGPU/Vulkan |
+| Ultralytics / PyTorch | 8.4.117 / 2.11.0+cu130 | 8.4.117 / 2.11.0+cu130 |
+| GPU | RTX 5080, 16 GB | RTX 5080, 16 GB, driver 610.88 |
 
-## 640 × 640 vision results
+The rerun used release mode, the training feature, and the locked dependency graph. Its full Git revision is `522ac5442d716c4e220bb851674d9d602e20911d` and its executable SHA-256 is `a4e43b6aaadda7bf0afb6824b48da2ce39830fbaa54612f1284525fcec111acc`. The baseline recorded checkout `03d98179eaca4789376ce32ac9a87a3e992d47b8` and executable SHA-256 `d1a4d096272c2b238e832a92bec2d38c0da8a26b0fa3dd065437fd184b35d78a`. Its checkout had uncommitted changes, so the recorded binary hash is the strongest identifier for the historical build.
 
-Every row below is exactly 32 images, 3 epochs, batch 2, and 4 requested workers.
+Both programs used 32 vision images at 640 or 1280 px, or 48 classification images at 224 px, batch 2, seed 0, FP32 tensors, AdamW and four requested loader workers. Ultralytics disables AMP. Both use their backend math defaults, which can select TF32. Montgomery warms up the learning rate, and the Ultralytics wrapper sets zero warm-up epochs. Each writes a resumable checkpoint per epoch with validation and export disabled. Montgomery saves full-precision model, EMA and optimizer states. Ultralytics writes a half-precision EMA and downcasts optimizer state. Montgomery uses four threads and a two-batch prefetch queue. Ultralytics uses four worker processes with pinned host memory. Its wrapper disables final validation and checkpoint stripping.
 
-| Model / task | Time: M / U | Faster | RAM: M / U | VRAM: M / U |
-| --- | ---: | ---: | ---: | ---: |
-| YOLOv8n detect | 6.88 / 13.81 s | **M 2.01×** | 0.42 / 4.70 GiB | 1.19 / 0.84 GiB |
-| YOLOv8n segment | 9.35 / 14.94 s | **M 1.60×** | 0.45 / 4.71 GiB | 2.36 / 1.41 GiB |
-| YOLO11n detect | 8.68 / 13.53 s | **M 1.56×** | 0.42 / 4.68 GiB | 1.30 / 0.93 GiB |
-| YOLO11n segment | 11.36 / 14.92 s | **M 1.31×** | 0.43 / 4.68 GiB | 2.51 / 1.47 GiB |
-| YOLO26n detect | 11.46 / 14.57 s | **M 1.27×** | 0.43 / 4.66 GiB | 1.45 / 1.01 GiB |
-| YOLO26n segment | 16.13 / 17.33 s | **M 1.07×** | 0.47 / 4.72 GiB | 2.77 / 1.62 GiB |
-| YOLOv3-Tiny-U detect | 6.37 / 12.02 s | **M 1.89×** | 0.70 / 4.79 GiB | 2.43 / 1.16 GiB |
-| YOLOv10n detect | 11.46 / 16.80 s | **M 1.47×** | 0.45 / 4.72 GiB | 1.56 / 1.08 GiB |
-| YOLO12n detect | 12.30 / 17.24 s | **M 1.40×** | 0.43 / 4.74 GiB | 1.49 / 1.03 GiB |
+Each framework received one untimed warm-up per workload. Timed order alternated. Values below are medians of three timed runs, or two for segmentation. Memory comes from one additional run per framework and workload, sampled every 100 ms using Windows process-tree and dedicated GPU memory counters.
 
-`M / U` means Montgomery / Ultralytics. The bold `Faster` cell identifies the timing winner.
+## Detection and segmentation, 640 px
 
-## 1280 × 1280 vision results
+| Model and task | M (s) | M change | U (s) | U change | Faster | RAM M / U (GiB) | VRAM M / U (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| YOLOv8n detect | 31.47 | +357.2% | 12.00 | -13.1% | U 2.62× | 0.46 / 4.70 | 2.70 / 0.84 |
+| YOLOv8n segment | 35.40 | +278.4% | 12.61 | -15.6% | U 2.81× | 0.44 / 4.71 | 2.98 / 1.41 |
+| YOLO11n detect | 36.21 | +316.9% | 12.61 | -6.8% | U 2.87× | 0.45 / 4.67 | 2.75 / 0.93 |
+| YOLO11n segment | 40.26 | +254.3% | 13.17 | -11.7% | U 3.06× | 0.48 / 4.66 | 3.00 / 1.47 |
+| YOLO26n detect | 40.13 | +250.2% | 13.71 | -5.9% | U 2.93× | 0.53 / 4.66 | 2.93 / 1.01 |
+| YOLO26n segment | 48.75 | +202.2% | 15.17 | -12.5% | U 3.21× | 0.53 / 4.71 | 3.24 / 1.62 |
+| YOLOv3-Tiny-U detect | 31.05 | +387.2% | 11.69 | -2.7% | U 2.66× | 0.69 / 4.74 | 3.01 / 1.16 |
+| YOLOv10n detect | 40.51 | +253.4% | 13.34 | -20.6% | U 3.04× | 0.47 / 4.69 | 3.01 / 1.08 |
+| YOLO12n detect | 37.92 | +208.2% | 13.43 | -22.1% | U 2.82× | 0.47 / 4.72 | 3.01 / 1.03 |
 
-Only image size changes. Doubling each edge makes the image canvas four times larger.
+## Detection and segmentation, 1280 px
 
-| Model / task | Time: M / U | Faster | RAM: M / U | VRAM: M / U |
-| --- | ---: | ---: | ---: | ---: |
-| YOLOv8n detect | 14.49 / 14.87 s | **M 1.03×** | 0.45 / 5.47 GiB | 4.58 / 2.70 GiB |
-| YOLOv8n segment | 20.18 / 15.10 s | **U 1.34×** | 0.49 / 5.33 GiB | 5.39 / 3.80 GiB |
-| YOLO11n detect | 16.36 / 15.29 s | **U 1.07×** | 0.47 / 5.45 GiB | 4.84 / 2.81 GiB |
-| YOLO11n segment | 21.64 / 15.31 s | **U 1.41×** | 0.49 / 5.30 GiB | 5.97 / 3.55 GiB |
-| YOLO26n detect | 18.94 / 17.43 s | **U 1.09×** | 0.51 / 5.44 GiB | 5.69 / 3.17 GiB |
-| YOLO26n segment | 28.16 / 17.50 s | **U 1.61×** | 0.57 / 5.34 GiB | 7.20 / 4.38 GiB |
-| YOLOv3-Tiny-U detect | 19.17 / 14.08 s | **U 1.36×** | 0.70 / 5.50 GiB | 5.40 / 3.23 GiB |
-| YOLOv10n detect | 20.64 / 16.56 s | **U 1.25×** | 0.48 / 5.43 GiB | 6.13 / 3.39 GiB |
-| YOLO12n detect | 21.11 / 16.61 s | **U 1.27×** | 0.47 / 5.51 GiB | 8.23 / 4.08 GiB |
+| Model and task | M (s) | M change | U (s) | U change | Faster | RAM M / U (GiB) | VRAM M / U (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| YOLOv8n detect | 39.03 | +169.4% | 12.58 | -15.4% | U 3.10× | 0.51 / 5.48 | 4.41 / 2.70 |
+| YOLOv8n segment | 48.88 | +142.2% | 13.61 | -9.9% | U 3.59× | 0.50 / 5.34 | 5.44 / 3.80 |
+| YOLO11n detect | 46.49 | +184.2% | 13.09 | -14.4% | U 3.55× | 0.50 / 5.46 | 4.62 / 2.81 |
+| YOLO11n segment | 56.67 | +161.9% | 15.10 | -1.4% | U 3.75× | 0.53 / 5.30 | 5.53 / 3.55 |
+| YOLO26n detect | 49.68 | +162.2% | 14.45 | -17.1% | U 3.44× | 0.54 / 5.43 | 5.31 / 3.17 |
+| YOLO26n segment | 63.88 | +126.9% | 16.25 | -7.2% | U 3.93× | 0.59 / 5.34 | 6.73 / 4.38 |
+| YOLOv3-Tiny-U detect | 50.80 | +165.0% | 13.17 | -6.4% | U 3.86× | 0.71 / 5.49 | 5.23 / 3.23 |
+| YOLOv10n detect | 50.98 | +147.0% | 14.17 | -14.5% | U 3.60× | 0.53 / 5.43 | 5.56 / 3.39 |
+| YOLO12n detect | 50.06 | +137.2% | 14.84 | -10.6% | U 3.37× | 0.52 / 5.50 | 7.62 / 4.08 |
 
-## 224 × 224 classification results
+## Classification, 224 px
 
-| Model | Time: M / U | Faster | RAM: M / U | VRAM: M / U |
-| --- | ---: | ---: | ---: | ---: |
-| YOLOv8n-cls | 3.74 / 12.73 s | **M 3.41×** | 0.35 / 5.97 GiB | 0.26 / 0.44 GiB |
-| YOLO11n-cls | 5.43 / 12.80 s | **M 2.36×** | 0.36 / 6.03 GiB | 0.27 / 0.44 GiB |
-| YOLO26n-cls | 5.33 / 12.70 s | **M 2.38×** | 0.35 / 6.03 GiB | 0.27 / 0.44 GiB |
+| Model and task | M (s) | M change | U (s) | U change | Faster | RAM M / U (GiB) | VRAM M / U (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| YOLOv8n-cls | 23.18 | +520.6% | 11.92 | -6.3% | U 1.94× | 0.37 / 5.97 | 2.19 / 0.44 |
+| YOLO11n-cls | 28.56 | +425.6% | 12.76 | -0.3% | U 2.24× | 0.45 / 6.02 | 2.21 / 0.44 |
+| YOLO26n-cls | 29.82 | +459.9% | 12.44 | -2.1% | U 2.40× | 0.43 / 6.02 | 2.21 / 0.44 |
 
-These tiny jobs measure developer-feedback cost, including process startup and checkpointing. They
-do not represent long-run throughput.
+## Memory and repeatability
 
-## Memory measurement
-
-RAM and VRAM come from a separate observed run for each row, sampled every 100 ms. RAM is peak
-resident memory for the training process and all descendants. VRAM is their peak dedicated GPU
-memory, not whole-device usage.
-
-![Peak process-tree RAM](assets/resolution-ram.png)
+![Peak RAM for both process trees](assets/resolution-ram.png)
 
 ![Peak dedicated GPU memory](assets/resolution-vram.png)
 
-The observer adds no overhead to the reported times: it is disabled for all timed trials and runs
-only during the separate memory pass. No monitoring code or thread was added to Montgomery.
+The nine points of comparison in the trial chart cover YOLOv8n, YOLO11n and YOLO26n across the three tasks. Circles show individual trials, diamonds show medians, and the bars span the observed minimum and maximum.
 
-## Is this apples to apples?
+![Individual trials and median training times](assets/trial-repeatability.png)
 
-Yes at the user-visible workload level: same model family and upstream parameters, task, data,
-resolution, epochs, batch, seed, strict FP32, AdamW settings, requested workers, validation policy,
-and checkpoint cadence. Montgomery reads converted Burnpacks; Ultralytics reads the original
-PyTorch checkpoints.
+## Performance investigation
 
-The implementations remain intentionally different:
+The pinned CubeCL 0.11.4 cache cannot open for writes on this Windows machine. A standalone executable linked to the measured library reported that its database driver rejects multiprocess write-ahead logging. Its database stayed at zero bytes. Changing only that setting on Windows allowed a second process to read the first process’s stored value. The upstream implementation opens the Windows cache for a single writer. [CubeCL change](https://github.com/tracel-ai/cubecl/pull/1752)
 
-| `--workers 4` maps to | Montgomery | Ultralytics |
-| --- | --- | --- |
-| Workers | 4 threads | 4 PyTorch processes |
-| Prefetch | One global queue of 2 batches | Per-worker queues, up to 16 tasks total |
-| GPU path | Burn/WGPU/Vulkan | PyTorch/CUDA with pinned host memory |
+## Results and reproduction
 
-Those internals are part of each product's real operational cost. The Ultralytics wrapper disables
-its forced final validation and checkpoint stripping so both commands do the same work and retain
-resumable optimizer/model state.
+The raw files preserve timings, memory samples, task settings and failed attempts. [December results](assets/training-benchmark-results.json) · [September results](https://github.com/boquila/montgomery/blob/522ac5442d716c4e220bb851674d9d602e20911d/docs/assets/training-benchmark-results.json)
 
-## Trial repeatability
+All 114 timed commands, 42 warm-ups and 42 memory runs completed with three finite epoch losses each. All Montgomery dataset fingerprints matched September. The 42 resource passes collected 11,716 samples with GPU attribution and no reported monitoring errors. Atlas was reported stopped during the resource passes for the 14th case, YOLOv8n segmentation at 1280 px. Earlier Atlas activity was not measured continuously.
 
-Each of the nine baseline family/task workloads occupies one aligned row on one shared time axis.
-Circles are individual trials, diamonds are medians, thick lines are min–max ranges, and thin lines
-connect framework medians.
-
-![Aligned per-trial timing ranges](assets/trial-repeatability.png)
-
-## Raw data and reproduction
-
-The [schema-v5 raw results](assets/training-benchmark-results.json) contain every command, timed
-trial, memory sample summary, software version, and failure. One YOLO26n-segment 1280 Montgomery
-attempt stopped on a transient non-finite box; the exact resumed retry and both reported trials
-completed, and the failed attempt remains recorded for transparency.
-
-Run and publish the same 21 scenarios:
+Restore the weights and dataset inputs listed by SHA-256 in the December results. The benchmark expects the official `.pt` and converted `.bpk` pairs under `target/` and the ImageNet10, COCO8 and COCO8-seg source fixtures under `target/training-quality/`. From the measured checkout, run the documented matrix with the locked tools environment.
 
 ```console
-uv run --project tools tools/benchmark_training.py --docs-matrix --publish
-```
-
-Run one model at both vision resolutions:
-
-```console
-uv run --project tools tools/benchmark_training.py \
-  --scenario yolov8n-detect \
-  --scenario yolov8n-detect-1280px \
-  --repeats 1
+uv run --locked --project tools tools/benchmark_training.py --docs-matrix --output target/performance-comparison-rerun
 ```
