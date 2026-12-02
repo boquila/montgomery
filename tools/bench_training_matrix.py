@@ -39,6 +39,8 @@ ULTRA_SCRIPT = ROOT / "tools" / "bench_ultralytics_train.py"
 ULTRA_VALIDATION_SCRIPT = ROOT / "tools" / "validate_ultralytics_training.py"
 DATA_SCRIPT = ROOT / "tools" / "prepare_training_benchmark_data.py"
 DEFAULT_OUTPUT = ROOT / "target" / "performance-comparison" / "results.json"
+WEIGHTS = ROOT / "target"
+DATA = DEFAULT_OUTPUT.parent / "data"
 
 
 class ObservedCommandError(RuntimeError):
@@ -90,11 +92,11 @@ class Scenario:
 
     @property
     def native_weights(self) -> Path:
-        return ROOT / "target" / f"{self.model}.bpk"
+        return WEIGHTS / f"{self.model}.bpk"
 
     @property
     def ultralytics_weights(self) -> Path:
-        return ROOT / "target" / f"{self.model}.pt"
+        return WEIGHTS / f"{self.model}.pt"
 
     @property
     def native_data(self) -> Path:
@@ -103,12 +105,12 @@ class Scenario:
             "detect": "coco8.yaml",
             "segment": "coco8-seg.yaml",
         }
-        return ROOT / "target" / "performance-comparison" / "data" / names[self.task]
+        return DATA / names[self.task]
 
     @property
     def ultralytics_data(self) -> Path:
         if self.task == "classify":
-            return ROOT / "target" / "performance-comparison" / "data" / "imagenet10"
+            return DATA / "imagenet10"
         return self.native_data
 
 
@@ -602,8 +604,10 @@ def validate_resume_compatibility(
 
 
 def main() -> None:
+    global NATIVE, WEIGHTS, DATA
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--inputs", type=Path, help="directory with prepared weights/ and data/")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
         "--segmentation-repeats",
@@ -639,7 +643,6 @@ def main() -> None:
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     if args.native_binary is not None:
-        global NATIVE
         NATIVE = args.native_binary.resolve()
     if not NATIVE.is_file():
         parser.error(f"native executable does not exist: {NATIVE}")
@@ -659,7 +662,11 @@ def main() -> None:
         scenarios = selected_scenarios(args.scenario, args.docs_matrix)
     except ValueError as error:
         parser.error(str(error))
-    subprocess.run([sys.executable, str(DATA_SCRIPT)], cwd=ROOT, check=True)
+    if args.inputs:
+        WEIGHTS = args.inputs.resolve() / "weights"
+        DATA = args.inputs.resolve() / "data"
+    else:
+        subprocess.run([sys.executable, str(DATA_SCRIPT)], cwd=ROOT, check=True)
     validate_assets(scenarios)
     output = args.output.resolve()
     output_root = output.parent

@@ -60,6 +60,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-binary", type=Path, required=True, help="release bench_dense_predict example")
     parser.add_argument("--images", type=Path, required=True, help="directory of PNGs in sorted input order")
+    parser.add_argument("--weights", type=Path, help="directory containing matched .pt and .bpk weights")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="skip completed models from the same setup")
     args = parser.parse_args()
@@ -108,8 +109,9 @@ def main():
         result = previous
     args.output.parent.mkdir(exist_ok=True, parents=True)
     for index, (model, task, size) in enumerate(scenarios, 1):
-        weights = {"native": ROOT / "target" / f"{model}.bpk", "ultralytics": ROOT / "target" / f"{model}.pt"}
-        if not weights["native"].is_file():
+        base = args.weights.resolve() if args.weights else ROOT / "target"
+        weights = {"native": base / f"{model}.bpk", "ultralytics": base / f"{model}.pt"}
+        if not args.weights and not weights["native"].is_file():
             weights["native"] = ROOT / f"{model}.bpk"
         hashes = {framework: sha256(path) for framework, path in weights.items()}
         done = next((entry for entry in result["models"] if entry["model"] == model), None)

@@ -133,15 +133,8 @@ def training_charts(training, output):
         paired_metrics(train_rows, MEMORY, output / "training-memory.png", "Training memory")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("training", type=Path)
-    parser.add_argument("inference", type=Path)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    training = json.loads(args.training.read_text(encoding="utf-8"))["scenarios"]
-    inference = json.loads(args.inference.read_text(encoding="utf-8"))["models"]
-    training_charts(training, args.output)
+def comparison_charts(training, inference, output):
+    training_charts(training, output)
     infer_rows = []
     for entry in inference:
         row = dict(entry)
@@ -155,8 +148,20 @@ def main():
                         "vram": gib(resources["gpu"]["peak_dedicated_bytes"])}
         infer_rows.append(row)
     latency = [("median", "Median · ms"), ("p95", "95th percentile · ms"), ("first", "First image · s")]
-    paired_metrics(infer_rows, latency, args.output / "inference-latency.png", "Inference latency")
-    paired_metrics(infer_rows, MEMORY, args.output / "inference-memory.png", "Inference memory")
+    paired_metrics(infer_rows, latency, output / "inference-latency.png", "Inference latency")
+    paired_metrics(infer_rows, MEMORY, output / "inference-memory.png", "Inference memory")
+    return infer_rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("training", type=Path)
+    parser.add_argument("inference", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    training = json.loads(args.training.read_text(encoding="utf-8"))["scenarios"]
+    inference = json.loads(args.inference.read_text(encoding="utf-8"))["models"]
+    comparison_charts(training, inference, args.output)
 
 
 if __name__ == "__main__":
