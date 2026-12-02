@@ -150,6 +150,8 @@ def publish(directory):
                  if ultra_commit else f"https://pypi.org/project/ultralytics/{ultra}/")
     latency = sum(r["native"]["median"] < r["ultralytics"]["median"] for r in infer_rows)
     p95 = sum(r["native"]["p95"] < r["ultralytics"]["p95"] for r in infer_rows)
+    counted = len(infer["inputs"]) * sum(m["task"] in {"detect", "segment"} for m in models)
+    matched = counted - len(infer["object_count_differences"])
     report = f"""# Montgomery vs Ultralytics
 
 {gpu.split(",")[0]} · {infer["host"]["platform"].split("-")[0]} · FP32 tensors · Montgomery (Burn WGPU) and Ultralytics (PyTorch CUDA).
@@ -168,7 +170,7 @@ Three epochs at batch 2 with four workers, including startup and resumable check
 
 ## Inference
 
-Batch 1 on eight predecoded COCO8 photos. Median and p95 cover 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14.
+Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14. Object counts matched on {matched}/{counted} detection and instance segmentation model/image pairs.
 
 ![Median and p95 prediction latency in milliseconds, and model load plus first prediction in seconds.](assets/inference-latency.png)
 
