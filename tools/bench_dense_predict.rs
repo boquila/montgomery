@@ -11,7 +11,9 @@ fn main() -> montgomery::Result<()> {
     if images.is_empty() {
         return Err("at least one image is required".into());
     }
+    let loading = Instant::now();
     let predictor = Predictor::new_on_gpu(weights)?;
+    eprintln!("load_ms {}", loading.elapsed().as_secs_f64() * 1000.0);
     eprintln!("imgsz {}", predictor.input_size());
     let save = output != std::path::Path::new("-");
     if save {

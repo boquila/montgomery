@@ -160,7 +160,7 @@ Three epochs at batch 2 with four workers, including startup and resumable check
 
 ## Inference
 
-Batch 1 on eight predecoded COCO8 photos. Median and p95 cover 32 predictions per model through delivery to CPU memory. First-image timing starts after model loading. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14.
+Batch 1 on eight predecoded COCO8 photos. Median and p95 cover 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14.
 
 ![Median and p95 prediction latency in milliseconds and first-image latency in seconds.](assets/inference-latency.png)
 

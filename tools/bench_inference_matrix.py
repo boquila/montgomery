@@ -36,14 +36,14 @@ def observe(command, pixels, task, size, monitor=False):
     metadata = {}
     for line in process.stderr.splitlines():
         name, _, value = line.partition(" ")
-        if name in {"imgsz", "priming_ms", "output_counts"}:
+        if name in {"imgsz", "load_ms", "priming_ms", "output_counts"}:
             metadata[name] = json.loads(value)
     if metadata["imgsz"] != size:
         raise ValueError(f"expected input size {size}, got {metadata['imgsz']}")
     priming, counts = metadata["priming_ms"], metadata["output_counts"]
     if len(priming) != len(pixels) or len(times) != 2 * len(pixels):
         raise ValueError("unexpected number of timing samples")
-    if not all(math.isfinite(ms) and ms > 0 for ms in priming + times):
+    if not all(math.isfinite(ms) and ms > 0 for ms in [metadata["load_ms"], *priming, *times]):
         raise ValueError("invalid inference duration")
     if len(counts) != len(pixels) or (task in {"depth", "semantic"} and counts != pixels):
         raise ValueError("unexpected source-resolution output")
@@ -97,7 +97,8 @@ def main():
         ).strip() if shutil.which("nvidia-smi") else None},
         "source": source,
         "inputs": inputs,
-        "method": "FP32, batch 1. Each process primes every image, then times two passes. "
+        "method": "FP32, batch 1. Load and first prediction timed separately, excluding image decode and process startup. "
+                  "Each process primes every image, then times two passes. "
                   "Two timing pairs in opposite order. Separate process-tree memory pass at 100 ms.",
         "models": [],
     }

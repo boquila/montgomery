@@ -29,7 +29,9 @@ def main() -> None:
     parser.add_argument("output", help="directory for reference maps, or - to skip writing")
     parser.add_argument("images", nargs="+", type=Path)
     args = parser.parse_args()
+    loading = time.perf_counter()
     model = YOLO(args.weights)
+    print("load_ms", (time.perf_counter() - loading) * 1000, file=sys.stderr)
     sizes = {"classify": 224, "detect": 640, "segment": 640, "semantic": 1024, "depth": 768}
     size = sizes[model.task]
     print("imgsz", size, file=sys.stderr)
