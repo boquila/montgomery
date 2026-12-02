@@ -16,7 +16,7 @@ pretrained = ["dep:burn-store", "dep:burn-pack", "dep:ciborium", "dep:sha2", "de
 # Offline ONNX production is a Rust-to-SafeTensors-to-Python bridge. The feature adds no runtime
 # dependency to ONNX consumers; it only exposes the exporter and its CLI orchestration.
 onnx = ["pretrained"]
-gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/metal"]
+gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/metal", "dep:cubecl"]
 training = [
     "pretrained",
     "gpu",
@@ -27,7 +27,6 @@ training = [
     "dep:rand",
     "dep:rand_chacha",
     "dep:sha2",
-    "dep:cubecl",
 ]
 # Optional Flex CPU tuning retained for backend measurements; it does not change the default path.
 # burn-flex's default features already include simd (macerator/gemm) and rayon; x86-v4 adds the

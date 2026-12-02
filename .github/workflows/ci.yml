@@ -128,6 +128,9 @@ jobs:
       - name: WGPU training smoke test
         run: cargo test --release --features training --lib wgpu_autodiff_capability -- --ignored
 
+      - name: Dense prediction GPU parity
+        run: cargo test --release --features training --lib wgpu_dense_ -- --ignored --test-threads 1
+
       - name: Train from an exported YOLO26n Burnpack
         run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
         env:

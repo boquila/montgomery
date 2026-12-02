@@ -26,6 +26,8 @@ pub mod dataset;
 pub mod export;
 pub mod models;
 mod postprocess;
+#[cfg(feature = "gpu")]
+mod semantic_gpu;
 #[cfg(feature = "training")]
 pub mod training;
 
@@ -1303,12 +1305,21 @@ fn run_model_loader(
     device: Device,
 ) -> Result<RuntimeModel> {
     macro_rules! load_variant {
-        ($config:ty, $variant:path) => {
+        ($config:ty, $variant:path $(, $prepare:ident)?) => {
             move |device: &Device| -> Result<RuntimeModel> {
                 let model = load_burnpack(
                     <$config>::default().init_with_classes(num_classes, device),
                     factory(),
                 )?;
+                $(let model = {
+                    let mut model = model;
+                    if !device.is_autodiff()
+                        && device.settings().float_dtype == burn::tensor::FloatDType::F32
+                    {
+                        model.$prepare();
+                    }
+                    model
+                };)?
                 Ok($variant(Box::new(model)))
             }
         };
@@ -1376,30 +1387,55 @@ fn run_model_loader(
         ModelId::Yolo26MSeg => Box::new(load_variant!(Yolo26SegMConfig, RuntimeModel::Yolo26SegM)),
         ModelId::Yolo26LSeg => Box::new(load_variant!(Yolo26SegLConfig, RuntimeModel::Yolo26SegL)),
         ModelId::Yolo26XSeg => Box::new(load_variant!(Yolo26SegXConfig, RuntimeModel::Yolo26SegX)),
-        ModelId::Yolo26NSem => Box::new(load_variant!(Yolo26SemNConfig, RuntimeModel::Yolo26SemN)),
-        ModelId::Yolo26SSem => Box::new(load_variant!(Yolo26SemSConfig, RuntimeModel::Yolo26SemS)),
-        ModelId::Yolo26MSem => Box::new(load_variant!(Yolo26SemMConfig, RuntimeModel::Yolo26SemM)),
-        ModelId::Yolo26LSem => Box::new(load_variant!(Yolo26SemLConfig, RuntimeModel::Yolo26SemL)),
-        ModelId::Yolo26XSem => Box::new(load_variant!(Yolo26SemXConfig, RuntimeModel::Yolo26SemX)),
+        ModelId::Yolo26NSem => Box::new(load_variant!(
+            Yolo26SemNConfig,
+            RuntimeModel::Yolo26SemN,
+            prepare_for_inference
+        )),
+        ModelId::Yolo26SSem => Box::new(load_variant!(
+            Yolo26SemSConfig,
+            RuntimeModel::Yolo26SemS,
+            prepare_for_inference
+        )),
+        ModelId::Yolo26MSem => Box::new(load_variant!(
+            Yolo26SemMConfig,
+            RuntimeModel::Yolo26SemM,
+            prepare_for_inference
+        )),
+        ModelId::Yolo26LSem => Box::new(load_variant!(
+            Yolo26SemLConfig,
+            RuntimeModel::Yolo26SemL,
+            prepare_for_inference
+        )),
+        ModelId::Yolo26XSem => Box::new(load_variant!(
+            Yolo26SemXConfig,
+            RuntimeModel::Yolo26SemX,
+            prepare_for_inference
+        )),
         ModelId::Yolo26NDepth => Box::new(load_variant!(
             Yolo26DepthNConfig,
-            RuntimeModel::Yolo26DepthN
+            RuntimeModel::Yolo26DepthN,
+            prepare_for_inference
         )),
         ModelId::Yolo26SDepth => Box::new(load_variant!(
             Yolo26DepthSConfig,
-            RuntimeModel::Yolo26DepthS
+            RuntimeModel::Yolo26DepthS,
+            prepare_for_inference
         )),
         ModelId::Yolo26MDepth => Box::new(load_variant!(
             Yolo26DepthMConfig,
-            RuntimeModel::Yolo26DepthM
+            RuntimeModel::Yolo26DepthM,
+            prepare_for_inference
         )),
         ModelId::Yolo26LDepth => Box::new(load_variant!(
             Yolo26DepthLConfig,
-            RuntimeModel::Yolo26DepthL
+            RuntimeModel::Yolo26DepthL,
+            prepare_for_inference
         )),
         ModelId::Yolo26XDepth => Box::new(load_variant!(
             Yolo26DepthXConfig,
-            RuntimeModel::Yolo26DepthX
+            RuntimeModel::Yolo26DepthX,
+            prepare_for_inference
         )),
         ModelId::Yolo26NCls => Box::new(load_variant!(Yolo26ClsNConfig, RuntimeModel::Yolo26ClsN)),
         ModelId::Yolo26SCls => Box::new(load_variant!(Yolo26ClsSConfig, RuntimeModel::Yolo26ClsS)),
@@ -1622,39 +1658,6 @@ impl<M: EndToEndSegmenter> EndToEndSegmenter for Box<M> {
     }
 }
 
-/// Uniform semantic-segmentation entry point shared by the YOLO26-sem scale variants, so the
-/// runtime can dispatch to any of them without naming the concrete scale type.
-pub(crate) trait SemanticSegmenter {
-    fn segment_semantic(&self, input: Tensor<4>)
-    -> crate::models::yolo26::semantic::SemanticOutput;
-}
-
-macro_rules! impl_semantic_segmenter {
-    ($family:ident: [$($model:ident),+ $(,)?]) => {
-        $(
-            impl SemanticSegmenter for crate::models::$family::$model {
-                fn segment_semantic(
-                    &self,
-                    input: Tensor<4>,
-                ) -> crate::models::yolo26::semantic::SemanticOutput {
-                    self.forward(input)
-                }
-            }
-        )+
-    };
-}
-
-impl_semantic_segmenter!(yolo26: [Yolo26SemN, Yolo26SemS, Yolo26SemM, Yolo26SemL, Yolo26SemX]);
-
-impl<M: SemanticSegmenter> SemanticSegmenter for Box<M> {
-    fn segment_semantic(
-        &self,
-        input: Tensor<4>,
-    ) -> crate::models::yolo26::semantic::SemanticOutput {
-        (**self).segment_semantic(input)
-    }
-}
-
 /// Host-synced semantic logits for one batch-1 image, in `[class, height, width]` order.
 pub(crate) struct SemanticLogitsCpu {
     pub num_classes: usize,
@@ -1663,26 +1666,14 @@ pub(crate) struct SemanticLogitsCpu {
     pub data: Vec<f32>,
 }
 
-/// Run a semantic model and synchronize its stride-8 logits to the host.
-pub(crate) fn run_semantic_segmentation(
-    model: &impl SemanticSegmenter,
-    input: Tensor<4>,
-) -> SemanticLogitsCpu {
-    let output = model.segment_semantic(input);
-    let [batch, num_classes, height, width] = output.logits.dims();
-    assert_eq!(batch, 1, "batch-1 inference only");
-    let data: Vec<f32> = output
-        .logits
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    SemanticLogitsCpu {
-        num_classes,
-        width,
-        height,
-        data,
-    }
+fn source_crop(prepared: &LetterboxedImage, [canvas_w, canvas_h]: [usize; 2]) -> [usize; 4] {
+    let (source_w, source_h) = prepared.source_dimensions();
+    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
+    let left = (pad_x as usize).min(canvas_w - 1);
+    let top = (pad_y as usize).min(canvas_h - 1);
+    let width = ((source_w as f32 * scale).round() as usize).clamp(1, canvas_w - left);
+    let height = ((source_h as f32 * scale).round() as usize).clamp(1, canvas_h - top);
+    [left, top, width, height]
 }
 
 #[derive(Clone, Copy)]
@@ -1727,16 +1718,11 @@ fn source_map_rows(
     mut visit: impl FnMut(usize, usize, &[f32]),
 ) {
     let (source_w, source_h) = prepared.source_dimensions();
-    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
+    let [left, top, crop_w, crop_h] = source_crop(prepared, [canvas_w, canvas_h]);
     let canvas_x = linear_samples(width, 0, width, canvas_w);
     let canvas_y = linear_samples(height, 0, height, canvas_h);
-    let source_axis = |canvas: usize, source: u32, pad: f32| {
-        let offset = (pad as usize).min(canvas - 1);
-        let extent = ((source as f32 * scale).round() as usize).clamp(1, canvas - offset);
-        linear_samples(canvas, offset, extent, source as usize)
-    };
-    let source_x = source_axis(canvas_w, source_w, pad_x);
-    let source_y = source_axis(canvas_h, source_h, pad_y);
+    let source_x = linear_samples(canvas_w, left, crop_w, source_w as usize);
+    let source_y = linear_samples(canvas_h, top, crop_h, source_h as usize);
     let plane_len = width * height;
     let classes = planes.len() / plane_len;
     let mut cached_y = [None; 2];
@@ -1808,59 +1794,11 @@ fn source_semantic_mask(
     }
 }
 
-/// Uniform depth-estimation entry point shared by the YOLO26-depth scale variants, so the
-/// runtime can dispatch to any of them without naming the concrete scale type.
-pub(crate) trait DepthEstimator {
-    fn estimate_depth(&self, input: Tensor<4>) -> crate::models::yolo26::depth::DepthOutput;
-}
-
-macro_rules! impl_depth_estimator {
-    ($family:ident: [$($model:ident),+ $(,)?]) => {
-        $(
-            impl DepthEstimator for crate::models::$family::$model {
-                fn estimate_depth(
-                    &self,
-                    input: Tensor<4>,
-                ) -> crate::models::yolo26::depth::DepthOutput {
-                    self.forward(input)
-                }
-            }
-        )+
-    };
-}
-
-impl_depth_estimator!(yolo26: [Yolo26DepthN, Yolo26DepthS, Yolo26DepthM, Yolo26DepthL, Yolo26DepthX]);
-
-impl<M: DepthEstimator> DepthEstimator for Box<M> {
-    fn estimate_depth(&self, input: Tensor<4>) -> crate::models::yolo26::depth::DepthOutput {
-        (**self).estimate_depth(input)
-    }
-}
-
 /// Host-synced depth map for one batch-1 image, in `[1, height, width]` order.
 pub(crate) struct DepthMapCpu {
     pub width: usize,
     pub height: usize,
     pub data: Vec<f32>,
-}
-
-/// Run a depth model and synchronize its stride-4 depth map to the host.
-pub(crate) fn run_depth_estimation(model: &impl DepthEstimator, input: Tensor<4>) -> DepthMapCpu {
-    let output = model.estimate_depth(input);
-    let [batch, channels, height, width] = output.depth.dims();
-    assert_eq!(batch, 1, "batch-1 inference only");
-    assert_eq!(channels, 1, "single depth channel");
-    let data: Vec<f32> = output
-        .depth
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    DepthMapCpu {
-        width,
-        height,
-        data,
-    }
 }
 
 /// Map stride-4 depth to a source-image depth map in meters.
@@ -3021,6 +2959,18 @@ impl Predictor {
         Ok((image, detections))
     }
 
+    fn dense_input(&self, image: &DynamicImage) -> Result<(LetterboxedImage, Tensor<4>)> {
+        if image.width() == 0 || image.height() == 0 {
+            return Err("dense prediction requires a nonempty image".into());
+        }
+        Ok(LetterboxedImage::ultralytics_tensor(
+            image,
+            self.input_size,
+            32,
+            &self.device,
+        ))
+    }
+
     /// Run semantic segmentation on an already-decoded image.
     ///
     /// Returns the dense source-image class map (one class id per pixel, argmaxed over the
@@ -3030,35 +2980,44 @@ impl Predictor {
     /// Ultralytics' semantic inference transform: stride-32 rectangular letterbox with RGB
     /// values scaled to `[0, 1]`.
     pub fn predict_semantic(&self, image: &DynamicImage) -> Result<SemanticMask> {
-        let mut prepared = self.prepare_semantic(image)?;
-        let (canvas_width, canvas_height) = (
-            prepared.image().width() as usize,
-            prepared.image().height() as usize,
-        );
-        let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>() / 255.0;
+        if self.task() != ModelTask::Semantic {
+            return Err(format!("{} is not a semantic-segmentation model", self.model_id).into());
+        }
+        let (prepared, input) = self.dense_input(image)?;
+        let [_, _, canvas_height, canvas_width] = input.dims();
         let logits = match &self.model {
-            RuntimeModel::Yolo26SemN(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemS(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemM(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemL(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemX(model) => run_semantic_segmentation(model, input),
-            _ => {
-                return Err(format!(
-                    "{} is not a semantic-segmentation model; dense class maps are available \
-                     for yolo26n/s/m/l/x-sem",
-                    self.model_id
-                )
-                .into());
-            }
+            RuntimeModel::Yolo26SemN(model) => model.forward(input).logits,
+            RuntimeModel::Yolo26SemS(model) => model.forward(input).logits,
+            RuntimeModel::Yolo26SemM(model) => model.forward(input).logits,
+            RuntimeModel::Yolo26SemL(model) => model.forward(input).logits,
+            RuntimeModel::Yolo26SemX(model) => model.forward(input).logits,
+            _ => unreachable!("checked model task"),
         };
-        if logits.num_classes != self.class_names.len() {
+        let [batch, num_classes, height, width] = logits.dims();
+        debug_assert_eq!(batch, 1);
+        if num_classes != self.class_names.len() {
             return Err(format!(
-                "semantic logits have {} classes but the artifact class table has {}",
-                logits.num_classes,
+                "semantic logits have {num_classes} classes but the artifact class table has {}",
                 self.class_names.len()
             )
             .into());
         }
+        #[cfg(feature = "gpu")]
+        {
+            let canvas = [canvas_width, canvas_height];
+            let (w, h) = prepared.source_dimensions();
+            if let Some(mask) =
+                semantic_gpu::project(&logits, canvas, source_crop(&prepared, canvas), [w, h])?
+            {
+                return Ok(mask);
+            }
+        }
+        let logits = SemanticLogitsCpu {
+            num_classes,
+            height,
+            width,
+            data: logits.into_data().convert::<f32>().try_into_vec()?,
+        };
         Ok(source_semantic_mask(
             &logits,
             canvas_width,
@@ -3077,25 +3036,6 @@ impl Predictor {
         Ok((image, mask))
     }
 
-    /// Letterbox an image the way the loaded semantic model expects.
-    fn prepare_semantic(&self, image: &DynamicImage) -> Result<LetterboxedImage> {
-        match &self.model {
-            RuntimeModel::Yolo26SemN(_)
-            | RuntimeModel::Yolo26SemS(_)
-            | RuntimeModel::Yolo26SemM(_)
-            | RuntimeModel::Yolo26SemL(_)
-            | RuntimeModel::Yolo26SemX(_) => {
-                Ok(LetterboxedImage::ultralytics(image, self.input_size, 32))
-            }
-            _ => Err(format!(
-                "{} is not a semantic-segmentation model; dense class maps are available \
-                 for yolo26n/s/m/l/x-sem",
-                self.model_id
-            )
-            .into()),
-        }
-    }
-
     /// Run monocular depth estimation on an already-decoded image.
     ///
     /// Returns the dense source-image depth map in meters. Requires a YOLO26 `-depth` model;
@@ -3103,26 +3043,25 @@ impl Predictor {
     /// depth inference transform: stride-32 rectangular letterbox with RGB values scaled to
     /// `[0, 1]`.
     pub fn predict_depth(&self, image: &DynamicImage) -> Result<DepthMap> {
-        let mut prepared = self.prepare_depth(image)?;
-        let (canvas_width, canvas_height) = (
-            prepared.image().width() as usize,
-            prepared.image().height() as usize,
-        );
-        let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>() / 255.0;
+        if self.task() != ModelTask::Depth {
+            return Err(format!("{} is not a depth-estimation model", self.model_id).into());
+        }
+        let (prepared, input) = self.dense_input(image)?;
+        let [_, _, canvas_height, canvas_width] = input.dims();
         let depth = match &self.model {
-            RuntimeModel::Yolo26DepthN(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthS(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthM(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthL(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthX(model) => run_depth_estimation(model, input),
-            _ => {
-                return Err(format!(
-                    "{} is not a depth-estimation model; dense depth maps are available \
-                     for yolo26n/s/m/l/x-depth",
-                    self.model_id
-                )
-                .into());
-            }
+            RuntimeModel::Yolo26DepthN(model) => model.forward(input).depth,
+            RuntimeModel::Yolo26DepthS(model) => model.forward(input).depth,
+            RuntimeModel::Yolo26DepthM(model) => model.forward(input).depth,
+            RuntimeModel::Yolo26DepthL(model) => model.forward(input).depth,
+            RuntimeModel::Yolo26DepthX(model) => model.forward(input).depth,
+            _ => unreachable!("checked model task"),
+        };
+        let [batch, channels, height, width] = depth.dims();
+        debug_assert_eq!([batch, channels], [1, 1]);
+        let depth = DepthMapCpu {
+            width,
+            height,
+            data: depth.into_data().convert::<f32>().try_into_vec()?,
         };
         Ok(source_depth_map(
             &depth,
@@ -3137,25 +3076,6 @@ impl Predictor {
         let image = image::open(path)?;
         let map = self.predict_depth(&image)?;
         Ok((image, map))
-    }
-
-    /// Letterbox an image the way the loaded depth model expects.
-    fn prepare_depth(&self, image: &DynamicImage) -> Result<LetterboxedImage> {
-        match &self.model {
-            RuntimeModel::Yolo26DepthN(_)
-            | RuntimeModel::Yolo26DepthS(_)
-            | RuntimeModel::Yolo26DepthM(_)
-            | RuntimeModel::Yolo26DepthL(_)
-            | RuntimeModel::Yolo26DepthX(_) => {
-                Ok(LetterboxedImage::ultralytics(image, self.input_size, 32))
-            }
-            _ => Err(format!(
-                "{} is not a depth-estimation model; dense depth maps are available \
-                 for yolo26n/s/m/l/x-depth",
-                self.model_id
-            )
-            .into()),
-        }
     }
 
     /// Run image classification on an already-decoded image.

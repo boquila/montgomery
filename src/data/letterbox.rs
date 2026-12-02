@@ -1,7 +1,21 @@
+use burn::tensor::{Device, Tensor, TensorData};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, imageops};
 
 fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbImage {
+    let mut image = RgbImage::new(width, height);
+    resize_opencv_linear_into(source, width, height, |x, y, rgb| {
+        image.put_pixel(x as u32, y as u32, Rgb(rgb));
+    });
+    image
+}
+
+fn resize_opencv_linear_into(
+    source: &DynamicImage,
+    width: u32,
+    height: u32,
+    mut write: impl FnMut(usize, usize, [u8; 3]),
+) {
     // Borrow the RGB8 buffer when the source already is RGB8 to avoid a full-frame clone;
     // otherwise convert once (same pixels `to_rgb8()` produced).
     let owned;
@@ -12,6 +26,16 @@ fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbIm
             (owned.as_raw().as_slice(), owned.width(), owned.height())
         }
     };
+    if source_width == width && source_height == height {
+        if width != 0 {
+            for (y, row) in source_raw.chunks_exact(width as usize * 3).enumerate() {
+                for (x, &rgb) in row.as_chunks::<3>().0.iter().enumerate() {
+                    write(x, y, rgb);
+                }
+            }
+        }
+        return;
+    }
     let scale_x = source_width as f64 / width as f64;
     let scale_y = source_height as f64 / height as f64;
     let max_x = source_width as f64 - 1.0;
@@ -46,13 +70,11 @@ fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbIm
         wy_table.push(source_y.clamp(0.0, max_y) - y0 as f64);
     }
 
-    let mut output = vec![0u8; width * height * 3];
     for y in 0..height {
         let y0 = y0_table[y] * source_width;
         let y1 = y1_table[y] * source_width;
         let weight_y = wy_table[y];
         let inv_weight_y = 1.0 - weight_y;
-        let row = y * width * 3;
         for x in 0..width {
             let x0 = x0_table[x];
             let x1 = x1_table[x];
@@ -62,20 +84,18 @@ fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbIm
             let tr = y0 + x1;
             let bl = y1 + x0;
             let br = y1 + x1;
-            let out = row + x * 3;
-            for channel in 0..3 {
+            let rgb = std::array::from_fn(|channel| {
                 let top = source_raw[tl * 3 + channel] as f64 * inv_weight_x
                     + source_raw[tr * 3 + channel] as f64 * weight_x;
                 let bottom = source_raw[bl * 3 + channel] as f64 * inv_weight_x
                     + source_raw[br * 3 + channel] as f64 * weight_x;
-                output[out + channel] = (top * inv_weight_y + bottom * weight_y)
+                (top * inv_weight_y + bottom * weight_y)
                     .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
+                    .clamp(0.0, 255.0) as u8
+            });
+            write(x, y, rgb);
         }
     }
-    ImageBuffer::from_raw(width as u32, height as u32, output)
-        .expect("pre-sized resize buffer matches dimensions")
 }
 
 /// Resize an RGB8 image with the `fast_image_resize` crate (runtime-dispatched SIMD kernels).
@@ -150,12 +170,104 @@ impl LetterboxedImage {
     /// the preprocessing-parity budget of `measures_ultralytics_preprocessing_fixture_parity`,
     /// while its parity-preserving U16 pipeline is slower than this loop.
     pub(crate) fn ultralytics(source: &DynamicImage, size: usize, stride: usize) -> Self {
+        let (mut prepared, [width, height], [canvas_w, canvas_h]) =
+            Self::ultralytics_geometry(source, size, stride);
+        let resized = resize_opencv_linear(source, width, height);
+        let canvas = if [width, height] == [canvas_w, canvas_h] {
+            resized
+        } else {
+            let mut canvas = ImageBuffer::from_pixel(canvas_w, canvas_h, Rgb([114, 114, 114]));
+            imageops::replace(
+                &mut canvas,
+                &resized,
+                prepared.pad_x.into(),
+                prepared.pad_y.into(),
+            );
+            canvas
+        };
+        prepared.image = DynamicImage::ImageRgb8(canvas);
+        prepared
+    }
+
+    /// Write rounded RGB samples straight to the NCHW upload and retain the inverse geometry.
+    pub(crate) fn ultralytics_tensor(
+        source: &DynamicImage,
+        size: usize,
+        stride: usize,
+        device: &Device,
+    ) -> (Self, Tensor<4>) {
+        let (prepared, [width, height], [canvas_w, canvas_h]) =
+            Self::ultralytics_geometry(source, size, stride);
+        #[cfg(feature = "gpu")]
+        if width > 0
+            && height > 0
+            && *device != Device::flex()
+            && device.settings().float_dtype == burn::tensor::FloatDType::F32
+            && device.supports_dtype(burn::tensor::DType::U8)
+        {
+            use burn::tensor::{
+                DType, Int,
+                module::interpolate,
+                ops::{InterpolateMode, InterpolateOptions, PadMode},
+            };
+            // Transfer the decoded RGB bytes once. The resizer uses half-pixel centers;
+            // quantize back to image intensities before applying the model normalization.
+            let shape = [1, source.height() as usize, source.width() as usize, 3];
+            let bytes = Tensor::<4, Int>::from_data(
+                TensorData::new(source.to_rgb8().into_raw(), shape),
+                (device, DType::U8),
+            );
+            let mut input = bytes.permute([0, 3, 1, 2]).float();
+            if [width, height] != [source.width(), source.height()] {
+                let options = InterpolateOptions::new(InterpolateMode::Bilinear)
+                    .with_align_corners(false)
+                    .with_output_size([height as usize, width as usize]);
+                input = (interpolate(input, options) + 0.5).floor();
+            }
+            if [canvas_w, canvas_h] != [width, height] {
+                let left = prepared.pad_x;
+                let top = prepared.pad_y;
+                let padding = (
+                    left as usize,
+                    (canvas_w - width - left) as usize,
+                    top as usize,
+                    (canvas_h - height - top) as usize,
+                );
+                input = input.pad(padding, PadMode::Constant(114.0));
+            }
+            return (prepared, input / 255.0);
+        }
+        let (canvas_w, canvas_h) = (canvas_w as usize, canvas_h as usize);
+        let plane = canvas_w * canvas_h;
+        let mut chw = vec![114.0_f32; 3 * plane];
+        let (red, green_blue) = chw.split_at_mut(plane);
+        let (green, blue) = green_blue.split_at_mut(plane);
+        let origin = prepared.pad_y as usize * canvas_w + prepared.pad_x as usize;
+        resize_opencv_linear_into(source, width, height, |x, y, rgb| {
+            let i = origin + y * canvas_w + x;
+            red[i] = f32::from(rgb[0]);
+            green[i] = f32::from(rgb[1]);
+            blue[i] = f32::from(rgb[2]);
+        });
+        let input = Tensor::from_data(TensorData::new(chw, [1, 3, canvas_h, canvas_w]), device);
+        (prepared, input / 255.0)
+    }
+
+    fn ultralytics_geometry(
+        source: &DynamicImage,
+        size: usize,
+        stride: usize,
+    ) -> (Self, [u32; 2], [u32; 2]) {
         let source_width = source.width();
         let source_height = source.height();
         let scale = (size as f32 / source_width as f32).min(size as f32 / source_height as f32);
-        let resized_width = (source_width as f32 * scale).round() as u32;
-        let resized_height = (source_height as f32 * scale).round() as u32;
-        let resized = resize_opencv_linear(source, resized_width, resized_height);
+        // Even a subpixel-wide source needs one sampled column (or row) before padding.
+        let fit = |extent: u32| {
+            ((extent as f32 * scale).round() as u32)
+                .max(u32::from(extent != 0))
+                .min(size as u32)
+        };
+        let [resized_width, resized_height] = [source_width, source_height].map(fit);
         let total_pad_x = (size as u32 - resized_width) % stride as u32;
         let total_pad_y = (size as u32 - resized_height) % stride as u32;
         let pad_x = total_pad_x / 2;
@@ -163,17 +275,18 @@ impl LetterboxedImage {
         let canvas_width = resized_width + total_pad_x;
         let canvas_height = resized_height + total_pad_y;
 
-        let mut canvas = ImageBuffer::from_pixel(canvas_width, canvas_height, Rgb([114, 114, 114]));
-        imageops::replace(&mut canvas, &resized, pad_x.into(), pad_y.into());
-
-        Self {
-            image: DynamicImage::ImageRgb8(canvas),
-            scale,
-            pad_x,
-            pad_y,
-            source_width,
-            source_height,
-        }
+        (
+            Self {
+                image: DynamicImage::new_rgb8(0, 0),
+                scale,
+                pad_x,
+                pad_y,
+                source_width,
+                source_height,
+            },
+            [resized_width, resized_height],
+            [canvas_width, canvas_height],
+        )
     }
 
     pub(crate) fn image(&self) -> &DynamicImage {
@@ -284,6 +397,119 @@ mod tests {
             prepared.to_source_box([64.0, 32.0, 320.0, 256.0]),
             [10.0, 5.0, 50.0, 40.0]
         );
+    }
+
+    #[test]
+    fn dense_input_matches_letterboxed_rgb_and_source_geometry() {
+        let device = Device::flex();
+        for (width, height, size) in [
+            (31, 17, 40),
+            (17, 31, 16),
+            (32, 24, 32),
+            (32, 32, 32),
+            (1, 257, 33),
+            (257, 1, 33),
+            (1, 257, 32),
+            (257, 1, 32),
+        ] {
+            let source = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+                Rgb([
+                    (3 * x + 7 * y) as u8,
+                    (11 * x + y) as u8,
+                    (x + 17 * y) as u8,
+                ])
+            }));
+            for image in [&source, &source.grayscale()] {
+                let mut expected = LetterboxedImage::ultralytics(image, size, 8);
+                let (actual, input) = LetterboxedImage::ultralytics_tensor(image, size, 8, &device);
+                assert!(input.dims()[2..].iter().all(|&dimension| dimension > 0));
+                assert_eq!(actual.letterbox_geometry(), expected.letterbox_geometry());
+                assert_eq!(actual.source_dimensions(), expected.source_dimensions());
+                let reference =
+                    crate::image_to_tensor(expected.take_image(), &device).unsqueeze::<4>() / 255.0;
+                assert_eq!(input.into_data(), reference.into_data());
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_one_source_pixel_across_an_extremely_thin_letterbox() {
+        let color = Rgb([33, 66, 99]);
+        for (width, height) in [(1, 257), (257, 1)] {
+            let source = DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, color));
+            let prepared = LetterboxedImage::ultralytics(&source, 32, 32);
+            let canvas = prepared.image().as_rgb8().unwrap();
+            assert_eq!(canvas.dimensions(), (32, 32));
+            assert_eq!(canvas.pixels().filter(|pixel| **pixel == color).count(), 32);
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore = "requires a WGPU adapter"]
+    fn wgpu_dense_input_pixel_parity() {
+        let (device, adapter) = crate::default_wgpu_device();
+        let check = |source: &DynamicImage, size| {
+            let mut reference = LetterboxedImage::ultralytics(source, size, 32);
+            let expected = reference.take_image().into_rgb8();
+            let (geometry, input) = LetterboxedImage::ultralytics_tensor(source, size, 32, &device);
+            assert_eq!(
+                geometry.letterbox_geometry(),
+                reference.letterbox_geometry()
+            );
+            assert_eq!(
+                input.dims(),
+                [1, 3, expected.height() as usize, expected.width() as usize]
+            );
+            let actual = input.into_data();
+            let values = actual.as_slice::<f32>().unwrap();
+            let plane = expected.width() as usize * expected.height() as usize;
+            let mut differing = 0;
+            for (i, pixel) in expected.pixels().enumerate() {
+                for (channel, &byte) in pixel.0.iter().enumerate() {
+                    let value = values[channel * plane + i];
+                    assert!((0.0..=1.0).contains(&value));
+                    let diff = ((value * 255.0).round() as u8).abs_diff(byte);
+                    assert!(diff <= 1, "pixel {i} channel {channel}: error {diff}");
+                    differing += usize::from(diff != 0);
+                }
+            }
+            eprintln!(
+                "{adapter} {}x{} at {size}: {differing}/{} channel values differ",
+                source.width(),
+                source.height(),
+                values.len()
+            );
+        };
+        for (width, height) in [(47, 81), (81, 47), (32, 32), (1, 257), (257, 1)] {
+            let source = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+                Rgb([
+                    (17 * x + 7 * y) as u8,
+                    (11 * x + 19 * y) as u8,
+                    (31 * x + 5 * y) as u8,
+                ])
+            }));
+            for size in [32, 33, 128] {
+                check(&source, size);
+            }
+        }
+        if let Some(dir) = std::env::var_os("MONTGOMERY_DENSE_PARITY_IMAGES") {
+            let mut count = 0;
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                {
+                    let source = image::open(path).unwrap();
+                    for size in [768, 1024] {
+                        check(&source, size);
+                    }
+                    count += 1;
+                }
+            }
+            assert!(count > 0, "no PNG images in MONTGOMERY_DENSE_PARITY_IMAGES");
+        }
     }
 
     #[test]

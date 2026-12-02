@@ -40,6 +40,8 @@ use burn_store::{
     BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot, PytorchStore, PytorchStoreError,
 };
 
+#[cfg(feature = "pretrained")]
+use super::blocks::inference::PrepareForInference;
 use super::blocks::{Conv, ConvConfig};
 use super::body::{Yolo26BodyLarge, Yolo26BodySmall, Yolo26Features};
 
@@ -100,27 +102,42 @@ impl DepthHead {
 
         // Fuse coarse-to-fine: P5 upsampled onto P4, refined, then upsampled onto P3 and
         // refined again. Only these two refinements execute upstream.
-        let fused_p4 = self.refine_1_1.forward(
+        let fused_p4 = self.refine_1_1.forward_depth_3x3(
             self.refine_1_0
-                .forward(bilinear_upsample_align_corners_2x(p5) + p4),
+                .forward_depth_3x3(bilinear_upsample_align_corners_2x(p5) + p4),
         );
-        let fused_p3 = self.refine_0_1.forward(
+        let fused_p3 = self.refine_0_1.forward_depth_3x3(
             self.refine_0_0
-                .forward(bilinear_upsample_align_corners_2x(fused_p4) + p3),
+                .forward_depth_3x3(bilinear_upsample_align_corners_2x(fused_p4) + p3),
         );
 
-        let out = self.head_0.forward(fused_p3);
+        let out = self.head_0.forward_depth_3x3(fused_p3);
         let out = self.head_1.forward(out);
-        let out = self.head_3.forward(self.head_2.forward(out));
-        let depth = out.clamp(-4.0, 5.0).exp();
-        // Log-affine calibration d' = d^a * exp(b), identity when a = 1 and b = 0. The
-        // exp/log formulation broadcasts the scalar buffers without host syncs.
+        let out = self.head_3.forward(self.head_2.forward_depth_3x3(out));
+        // Apply the log-affine calibration in log space before exponentiating once.
         let cal_a = self.cal_a.val().reshape([1, 1, 1, 1]);
         let cal_b = self.cal_b.val().reshape([1, 1, 1, 1]);
-        let calibrated = (cal_a * depth.clone().log()).exp() * cal_b.exp();
+        let calibrated = (out.clamp(-4.0, 5.0) * cal_a + cal_b).exp();
         debug_assert_eq!(calibrated.dims()[0], batch);
         debug_assert_eq!(calibrated.dims()[1], 1);
         DepthOutput { depth: calibrated }
+    }
+
+    #[cfg(feature = "pretrained")]
+    fn prepare_for_inference(&mut self) {
+        for conv in [
+            &mut self.proj_0,
+            &mut self.proj_1,
+            &mut self.proj_2,
+            &mut self.refine_0_0,
+            &mut self.refine_0_1,
+            &mut self.refine_1_0,
+            &mut self.refine_1_1,
+            &mut self.head_0,
+            &mut self.head_2,
+        ] {
+            conv.prepare_depth_conv();
+        }
     }
 }
 
@@ -240,6 +257,12 @@ macro_rules! depth_model {
         }
 
         impl $model {
+            #[cfg(feature = "pretrained")]
+            pub(crate) fn prepare_for_inference(&mut self) {
+                self.body.prepare_for_inference();
+                self.head.prepare_for_inference();
+            }
+
             pub fn forward(&self, input: Tensor<4>) -> DepthOutput {
                 self.head.forward(self.body.forward(input))
             }
