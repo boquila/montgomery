@@ -261,6 +261,7 @@ pub fn tensor_loss(
         DeferredScalar::total(total.clone()),
     ];
     Ok(LossOutput {
+        backward_multiplier: None,
         total,
         total_value: 0.0,
         deferred,

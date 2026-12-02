@@ -8,6 +8,8 @@ use burn::tensor::{Tensor, Transaction, activation::log_sigmoid};
 /// `total` tensor always remains connected to the original model output.
 pub struct LossOutput {
     pub total: Tensor<1>,
+    /// Scale for each microbatch before summing gradients. YOLOX averages the accumulation group.
+    pub backward_multiplier: Option<usize>,
     /// Host diagnostic when the criterion already had to synchronize for its result.
     pub total_value: f32,
     /// Detached scalar diagnostics read together by the engine instead of synchronizing each
@@ -52,6 +54,17 @@ impl DeferredScalar {
 }
 
 impl LossOutput {
+    pub(crate) fn backward_loss(&self, group_len: usize) -> Tensor<1> {
+        let multiplier = self
+            .backward_multiplier
+            .map_or(1.0 / group_len as f64, |n| n as f64);
+        if multiplier == 1.0 {
+            self.total.clone()
+        } else {
+            self.total.clone() * multiplier
+        }
+    }
+
     pub fn has_deferred_total(&self) -> bool {
         self.deferred.iter().any(|value| value.total)
     }
@@ -137,6 +150,30 @@ pub fn sigmoid(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backward_scaling_preserves_the_reported_loss() {
+        let device = burn::tensor::Device::flex().autodiff();
+        for (multiplier, expected_gradient) in [(Some(2), 2.0), (Some(1), 1.0), (None, 0.25)] {
+            let total = Tensor::<1>::from_floats([3.0], &device).require_grad();
+            let output = LossOutput {
+                total: total.clone(),
+                backward_multiplier: multiplier,
+                total_value: 3.0,
+                deferred: Vec::new(),
+                components: Default::default(),
+                targets: 0,
+                foreground: 0,
+                finite: true,
+            };
+            let gradients = output.backward_loss(4).backward();
+            assert_eq!(
+                total.grad(&gradients).unwrap().into_scalar::<f32>(),
+                expected_gradient
+            );
+            assert_eq!(scalar_value(output.total), 3.0);
+        }
+    }
 
     #[test]
     fn extreme_logits_remain_finite() {

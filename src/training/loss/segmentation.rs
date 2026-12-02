@@ -15,93 +15,6 @@ pub struct MaskMatch {
     pub normalized_box: BoxXyxy,
 }
 
-/// Differentiable 2x bilinear upsample with half-pixel centers and clamped borders.
-///
-/// Burn's WGPU JIT backend does not currently implement the backward pass for the generic
-/// bilinear interpolation operator. YOLO26's semantic tower always needs the fixed P3-stride-8 to
-/// mask-stride-4 resize, so expressing that exact resize with slices, arithmetic, and reshapes
-/// keeps the official interpolation geometry while remaining differentiable on WGPU.
-pub fn bilinear_upsample_2x(input: Tensor<4>) -> Tensor<4> {
-    let [batch, channels, height, width] = input.dims();
-    let horizontal_prev = if width == 1 {
-        input.clone()
-    } else {
-        Tensor::cat(
-            vec![
-                input
-                    .clone()
-                    .slice([0..batch, 0..channels, 0..height, 0..1]),
-                input
-                    .clone()
-                    .slice([0..batch, 0..channels, 0..height, 0..width - 1]),
-            ],
-            3,
-        )
-    };
-    let horizontal_next = if width == 1 {
-        input.clone()
-    } else {
-        Tensor::cat(
-            vec![
-                input
-                    .clone()
-                    .slice([0..batch, 0..channels, 0..height, 1..width]),
-                input
-                    .clone()
-                    .slice([0..batch, 0..channels, 0..height, width - 1..width]),
-            ],
-            3,
-        )
-    };
-    let horizontal_even = horizontal_prev * 0.25 + input.clone() * 0.75;
-    let horizontal_odd = input * 0.75 + horizontal_next * 0.25;
-    let horizontal = Tensor::stack::<5>(vec![horizontal_even, horizontal_odd], 4).reshape([
-        batch,
-        channels,
-        height,
-        width * 2,
-    ]);
-
-    let vertical_prev = if height == 1 {
-        horizontal.clone()
-    } else {
-        Tensor::cat(
-            vec![
-                horizontal
-                    .clone()
-                    .slice([0..batch, 0..channels, 0..1, 0..width * 2]),
-                horizontal
-                    .clone()
-                    .slice([0..batch, 0..channels, 0..height - 1, 0..width * 2]),
-            ],
-            2,
-        )
-    };
-    let vertical_next = if height == 1 {
-        horizontal.clone()
-    } else {
-        Tensor::cat(
-            vec![
-                horizontal
-                    .clone()
-                    .slice([0..batch, 0..channels, 1..height, 0..width * 2]),
-                horizontal
-                    .clone()
-                    .slice([0..batch, 0..channels, height - 1..height, 0..width * 2]),
-            ],
-            2,
-        )
-    };
-    let vertical_even = vertical_prev * 0.25 + horizontal.clone() * 0.75;
-    let vertical_odd = horizontal * 0.75 + vertical_next * 0.25;
-    Tensor::stack::<5>(vec![vertical_even, vertical_odd], 3).reshape([
-        batch,
-        channels,
-        height * 2,
-        width * 2,
-    ])
-}
-
 /// Cropped prototype-mask BCE used by YOLOv8/YOLO11/YOLO26 segmentation.
 pub fn instance_mask_loss(
     coefficients: Tensor<3>,
@@ -226,42 +139,71 @@ pub fn semantic_bce_dice_loss(
     coverage: Tensor<3, Bool>,
 ) -> Result<Tensor<1>, &'static str> {
     let [batch, classes, height, width] = logits.dims();
-    if class_map.dims() != [batch, height, width]
-        || coverage.dims() != [batch, height, width]
-        || classes == 0
+    let target_shape = class_map.dims();
+    if target_shape != coverage.dims()
+        || target_shape[0] != batch
+        || target_shape.contains(&0)
+        || [classes, height, width].contains(&0)
     {
         return Err("semantic logits and target shapes disagree");
     }
-    let coverage = coverage.float().unsqueeze_dim::<4>(1);
-    let target = if classes == 1 {
-        // Burn deliberately rejects one-hot encodings with fewer than two classes. A one-class
-        // segmenter still has a valid semantic target: covered pixels belong to its sole object
-        // class and uncovered pixels are background.
-        coverage
-    } else {
-        let one_hot: Tensor<4, Int> = class_map.one_hot(classes);
-        one_hot.permute([0, 3, 1, 2]).float() * coverage
-    };
+
+    // Resize the indexed targets before expanding class channels. PyTorch nearest samples
+    // floor(output_index * input_size / output_size), including for non-integral ratios.
+    let device = logits.device();
+    let mut labels = class_map.mask_fill(coverage.bool_not(), -1);
+    for (axis, output) in [(1, height), (2, width)] {
+        let input = target_shape[axis];
+        if input != output {
+            let indices = (0..output).map(|i| (i * input / output) as i64).collect();
+            labels = labels.select(
+                axis,
+                Tensor::from_data(TensorData::new(indices, [output]), &device),
+            );
+        }
+    }
+    let class_ids =
+        Tensor::<1, Int>::arange(0..classes as i64, &device).reshape([1, classes, 1, 1]);
+    let target = labels.unsqueeze_dim::<4>(1).equal(class_ids).float();
     let bce = bce_with_logits_tensor(logits.clone(), target.clone()).mean();
-    let probabilities = activation::sigmoid(logits);
-    let intersection = (probabilities.clone() * target.clone()).sum();
-    let dice = 1.0 - (intersection * 2.0 + 1.0) / (probabilities.sum() + target.sum() + 1.0);
-    Ok(bce * 0.5 + dice * 0.5)
+    let probabilities = activation::sigmoid(logits).reshape([batch, classes, height * width]);
+    let target = target.reshape([batch, classes, height * width]);
+    let intersection = (probabilities.clone() * target.clone()).sum_dim(2);
+    let dice = (intersection * 2.0 + 1.0) / (probabilities.sum_dim(2) + target.sum_dim(2) + 1.0);
+    Ok(bce * 0.5 + (dice.neg() + 1.0).mean() * 0.5)
 }
 
-/// Compute YOLO26's shared semantic loss once and provide its detached one-to-one counterpart.
-///
-/// `Yolo26SegHead` deliberately exposes the same semantic logits on both branches, with only the
-/// one-to-one view detached. Applying deterministic elementwise/reduction operations before that
-/// detach is value-equivalent and keeps the one-to-one contribution disconnected from the graph.
+/// The two branches share semantic logits, but each requires its own positive assignment.
+/// The one-to-one view of the semantic tower is detached.
 pub fn dual_semantic_bce_dice_loss(
     logits: Tensor<4>,
     class_map: Tensor<3, Int>,
     coverage: Tensor<3, Bool>,
+    [has_many, has_one]: [bool; 2],
 ) -> Result<(Tensor<1>, Tensor<1>), &'static str> {
-    let one_to_many = semantic_bce_dice_loss(logits, class_map, coverage)?;
-    let one_to_one = one_to_many.clone().detach();
-    Ok((one_to_many, one_to_one))
+    if !has_many && !has_one {
+        let zero = connected_zero(logits);
+        return Ok((zero.clone(), zero.detach()));
+    }
+
+    let device = logits.device();
+    let input = if has_many {
+        logits.clone()
+    } else {
+        logits.clone().detach()
+    };
+    let loss = semantic_bce_dice_loss(input, class_map, coverage)?;
+    let one = if has_one {
+        loss.clone().detach()
+    } else {
+        Tensor::zeros([1], &device)
+    };
+    let many = if has_many {
+        loss
+    } else {
+        connected_zero(logits)
+    };
+    Ok((many, one))
 }
 
 #[cfg(test)]
@@ -269,22 +211,9 @@ mod tests {
     use burn::tensor::{Bool, Int, Tensor, TensorData};
 
     use super::{
-        MaskMatch, bilinear_upsample_2x, dual_semantic_bce_dice_loss, instance_mask_loss,
-        semantic_bce_dice_loss,
+        MaskMatch, dual_semantic_bce_dice_loss, instance_mask_loss, semantic_bce_dice_loss,
     };
     use crate::training::{geometry::BoxXyxy, loss::common::bce_with_logits};
-
-    #[test]
-    fn manual_bilinear_upsample_matches_half_pixel_geometry() {
-        let device = burn::tensor::Device::flex();
-        let input = Tensor::<4>::from_floats([[[[1.0, 2.0], [3.0, 4.0]]]], &device);
-        let actual = bilinear_upsample_2x(input).into_data();
-        let expected = [
-            1.0, 1.25, 1.75, 2.0, 1.5, 1.75, 2.25, 2.5, 2.5, 2.75, 3.25, 3.5, 3.0, 3.25, 3.75, 4.0,
-        ];
-        assert_eq!(actual.shape().dims::<4>(), [1, 1, 4, 4]);
-        assert_eq!(actual.as_slice::<f32>().unwrap(), expected);
-    }
 
     #[test]
     fn single_class_semantic_target_uses_coverage_without_one_hot() {
@@ -302,41 +231,65 @@ mod tests {
     }
 
     #[test]
-    fn dual_semantic_loss_reuses_value_but_detaches_one_to_one() {
+    fn resized_semantic_loss_and_branch_gradients_match_ultralytics() {
         let device = burn::tensor::Device::flex().autodiff();
-        let logits =
-            Tensor::<4>::from_floats([[[[0.5, -0.25], [1.0, -2.0]]]], &device).require_grad();
-        let class_map = Tensor::<3, Int>::from_ints([[[0, 0], [0, 0]]], &device);
-        let coverage = Tensor::<3, Bool>::from_bool([[[true, false], [true, false]]], &device);
-
-        let (one_to_many, one_to_one) =
-            dual_semantic_bce_dice_loss(logits.clone(), class_map.clone(), coverage.clone())
+        let class_map = Tensor::<3, Int>::from_ints(
+            [
+                [[2, 0, 0, 1, 1], [1; 5], [2; 5]],
+                [[1, 2, 2, 0, 0], [1; 5], [0; 5]],
+            ],
+            &device,
+        );
+        let mut covered = [[[true; 5]; 3]; 2];
+        covered[1][0][0] = false;
+        let coverage = Tensor::<3, Bool>::from_bool(covered, &device);
+        // Pinned Ultralytics BCEDiceLoss with a one-hot 3x5 target and 1x2 logits.
+        let expected = 0.6161529;
+        let gradients = [
+            0.02953827,
+            -0.03877997,
+            0.02227487,
+            0.03650895,
+            -0.02066506,
+            0.02067388,
+            0.01609237,
+            0.0295413,
+            0.03850496,
+            0.01711368,
+            0.02072054,
+            -0.01757265,
+        ];
+        for has_many in [false, true] {
+            for has_one in [false, true] {
+                let logits = Tensor::<4>::from_data(
+                    TensorData::new(
+                        vec![
+                            0.5_f32, -1.0, -0.25, 1.5, 0.75, -0.5, -1.0, 0.25, 2.0, -0.75, -0.5,
+                            1.0,
+                        ],
+                        [2, 3, 1, 2],
+                    ),
+                    &device,
+                )
+                .require_grad();
+                let (many, one) = dual_semantic_bce_dice_loss(
+                    logits.clone(),
+                    class_map.clone(),
+                    coverage.clone(),
+                    [has_many, has_one],
+                )
                 .unwrap();
-        let values =
-            Tensor::cat(vec![one_to_many.clone().detach(), one_to_one.clone()], 0).into_data();
-        let values = values.as_slice::<f32>().unwrap();
-        assert_eq!(values[0], values[1]);
-
-        // The detached copy contributes its value but must not double the connected gradient.
-        let dual_gradient = logits
-            .grad(&(one_to_many + one_to_one).backward())
-            .unwrap()
-            .into_data();
-        let reference_logits =
-            Tensor::<4>::from_floats([[[[0.5, -0.25], [1.0, -2.0]]]], &device).require_grad();
-        let reference_loss =
-            semantic_bce_dice_loss(reference_logits.clone(), class_map, coverage).unwrap();
-        let reference_gradient = reference_logits
-            .grad(&reference_loss.backward())
-            .unwrap()
-            .into_data();
-        for (actual, expected) in dual_gradient
-            .as_slice::<f32>()
-            .unwrap()
-            .iter()
-            .zip(reference_gradient.as_slice::<f32>().unwrap())
-        {
-            assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
+                for (value, present) in [(many.clone(), has_many), (one.clone(), has_one)] {
+                    let actual = value.into_scalar::<f32>();
+                    let reference = if present { expected } else { 0.0 };
+                    assert!((actual - reference).abs() < 1e-6, "{actual} != {reference}");
+                }
+                let actual = logits.grad(&(many + one).backward()).unwrap().into_data();
+                for (&value, gradient) in actual.as_slice::<f32>().unwrap().iter().zip(gradients) {
+                    let reference = if has_many { gradient } else { 0.0 };
+                    assert!((value - reference).abs() < 1e-6, "{value} != {reference}");
+                }
+            }
         }
     }
 

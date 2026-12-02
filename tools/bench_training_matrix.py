@@ -14,6 +14,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -200,17 +201,45 @@ def command_for(framework: str, scenario: Scenario, project: Path, name: str) ->
     ]
 
 
-def read_curve(path: Path, framework: str, task: str) -> list[float]:
-    if not path.exists():
-        return []
+def read_curve(
+    path: Path, framework: str, task: str, epochs: int
+) -> tuple[list[float], dict[str, list[float]]]:
     with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    if framework == "native":
-        return [float(row["train/loss"]) for row in rows]
-    if task == "classify":
-        return [float(row["train/loss"]) for row in rows]
-    keys = ["train/box_loss", "train/seg_loss", "train/cls_loss", "train/dfl_loss"]
-    return [sum(float(row[key]) for key in keys if key in row and row[key]) for row in rows]
+        reader = csv.DictReader(handle)
+        rows = list(reader)
+        fields = reader.fieldnames or []
+    if [int(row["epoch"]) for row in rows] != list(range(1, epochs + 1)):
+        raise ValueError(f"{path} must contain one row for each of the {epochs} training epochs")
+
+    required = {"train/loss"}
+    if framework == "ultralytics" and task != "classify":
+        required = {"train/box_loss", "train/cls_loss"}
+        regression = {"train/dfl_loss", "train/l1_loss"}.intersection(fields)
+        if not regression:
+            raise ValueError(f"{path} is missing the DFL or L1 regression loss")
+        required.update(regression)
+        if task == "segment":
+            required.update(("train/seg_loss", "train/sem_loss"))
+    if missing := required.difference(fields):
+        raise ValueError(f"{path} is missing loss columns: {sorted(missing)}")
+    curves = {}
+    for key in fields:
+        if key != "train/loss" and not (key.startswith("train/") and key.endswith("_loss")):
+            continue
+        # Native writes a common CSV header and leaves unused components empty.
+        if framework == "native" and key not in required and all(row[key] == "" for row in rows):
+            continue
+        values = [float(row[key]) for row in rows]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError(f"{path} contains a non-finite {key}")
+        curves[key] = values
+    if "train/loss" in required:
+        total = curves.pop("train/loss")
+    else:
+        total = [sum(epoch_values) for epoch_values in zip(*curves.values(), strict=True)]
+        if not all(math.isfinite(value) for value in total):
+            raise ValueError(f"{path} contains a non-finite sum of training losses")
+    return total, curves
 
 
 def find_native_run(stdout: str) -> Path:
@@ -333,7 +362,7 @@ def run_once(
                 "native benchmark requires FP32 training tensors "
                 f"(reported {framework_metadata.get('tensor_storage')!r})"
             )
-        curve = read_curve(metrics, framework, scenario.task)
+        curve, components = read_curve(metrics, framework, scenario.task, scenario.epochs)
     except Exception as error:
         raise ObservedCommandError(
             f"{scenario.id} {framework} output parsing failed: {error}",
@@ -358,7 +387,8 @@ def run_once(
         "framework_metadata": framework_metadata,
         "run_dir": str(run_dir.relative_to(ROOT)),
         "loss_curve": curve,
-        "final_loss": curve[-1] if curve else None,
+        "loss_components": components,
+        "final_loss": curve[-1],
         "resources": resources,
     }
     if validate:
@@ -635,7 +665,7 @@ def main() -> None:
     output_root = output.parent
     output_root.mkdir(parents=True, exist_ok=True)
     new_result: dict[str, Any] = {
-        "schema": "montgomery-training-comparison-v5",
+        "schema": "montgomery-training-comparison-v6",
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "methodology": {
             "timer": "external process wall clock",
@@ -648,6 +678,11 @@ def main() -> None:
             "seed": 0,
             "precision": "FP32 training tensors, backend-default arithmetic, Ultralytics AMP disabled",
             "optimizer": "AdamW",
+            "loss_curve": (
+                "Montgomery reports its training total. Ultralytics reports the sum of its "
+                "logged training components, including the semantic term for segmentation. "
+                "For YOLO26, Ultralytics logs only the one-to-one head."
+            ),
             "validation_in_timed_region": False,
             "post_training_validation": "first trial of each ten-epoch convergence scenario",
             "checkpoint_each_epoch": True,

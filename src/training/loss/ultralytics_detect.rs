@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction, activation};
 
 use crate::training::{
-    assign::tal::{TalGroundTruth, TalPredictions, assign},
+    assign::tal::{TalGroundTruth, TalPredictions, assign, assign_one_to_one},
     geometry::{AnchorPoint, FeatureLevelLayout, make_anchors},
 };
 
@@ -18,6 +18,7 @@ pub type DetectionLossWithMatches = (
 pub struct DetectionLossConfig {
     pub reg_max: usize,
     pub top_k: usize,
+    pub one_to_one: bool,
     pub box_gain: f32,
     pub class_gain: f32,
     pub regression_gain: f32,
@@ -29,6 +30,7 @@ impl DetectionLossConfig {
         Self {
             reg_max: 16,
             top_k,
+            one_to_one: false,
             box_gain: 7.5,
             class_gain: 0.5,
             regression_gain: 1.5,
@@ -40,10 +42,18 @@ impl DetectionLossConfig {
         Self {
             reg_max: 1,
             top_k,
+            one_to_one: false,
             box_gain: 7.5,
             class_gain: 0.5,
             regression_gain: 1.5,
             image_size,
+        }
+    }
+
+    pub fn one_to_one(self) -> Self {
+        Self {
+            one_to_one: true,
+            ..self
         }
     }
 }
@@ -75,7 +85,6 @@ struct AnchorGeometry {
 struct PreparedDetectionLoss {
     raw_boxes: Tensor<3>,
     raw_scores: Tensor<3>,
-    distances: Tensor<3>,
     decoded: Tensor<3>,
     anchors: Arc<[AnchorPoint]>,
     anchor_tensor: Tensor<3>,
@@ -86,6 +95,56 @@ struct PreparedDetectionLoss {
     anchor_count: usize,
     config: DetectionLossConfig,
     profile_started: Option<std::time::Instant>,
+}
+
+fn target_class_ids(targets: &[Vec<TalGroundTruth>]) -> Vec<usize> {
+    let mut ids: Vec<_> = targets.iter().flatten().map(|gt| gt.class_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn read_assignments<const N: usize>(
+    heads: [&PreparedDetectionLoss; N],
+    class_ids: &[usize],
+) -> Result<[(TensorData, TensorData); N], &'static str> {
+    let mut transaction = Transaction::default();
+    for head in heads {
+        transaction = transaction.register(head.decoded.clone().detach());
+        if head.classes == 0 {
+            return Err("prediction class count must be positive");
+        }
+        let Some((&first, &last)) = class_ids.first().zip(class_ids.last()) else {
+            continue;
+        };
+        if last >= head.classes {
+            return Err("ground-truth class outside prediction channels");
+        }
+        let mut scores = head.raw_scores.clone().detach();
+        if class_ids.len() < head.classes {
+            scores = if last - first + 1 == class_ids.len() {
+                scores.slice_dim(1, first..last + 1)
+            } else {
+                let indices = class_ids.iter().map(|&id| id as i64).collect();
+                let indices = Tensor::<1, Int>::from_data(
+                    TensorData::new(indices, [class_ids.len()]),
+                    &scores.device(),
+                );
+                scores.select(1, indices)
+            };
+        }
+        transaction = transaction.register(activation::sigmoid(scores));
+    }
+    let mut data = transaction.execute().into_iter();
+    Ok(std::array::from_fn(|_| {
+        let boxes = data.next().expect("registered assignment boxes");
+        let scores = if class_ids.is_empty() {
+            TensorData::new(Vec::<f32>::new(), [0])
+        } else {
+            data.next().expect("registered assignment scores")
+        };
+        (boxes, scores)
+    }))
 }
 
 fn prepare_detection_loss(
@@ -164,7 +223,7 @@ fn prepare_detection_loss(
         raw_boxes.clone().swap_dims(1, 2)
     };
     let left_top = distances.clone().slice([0..batch, 0..anchor_count, 0..2]);
-    let right_bottom = distances.clone().slice([0..batch, 0..anchor_count, 2..4]);
+    let right_bottom = distances.slice([0..batch, 0..anchor_count, 2..4]);
     let decoded = Tensor::cat(
         vec![
             anchor_tensor.clone() - left_top,
@@ -175,7 +234,6 @@ fn prepare_detection_loss(
     Ok(PreparedDetectionLoss {
         raw_boxes,
         raw_scores,
-        distances,
         decoded,
         anchors,
         anchor_tensor,
@@ -245,23 +303,12 @@ pub fn tensor_dual_loss_with_matches(
         Some(shared_geometry),
     )?;
     let profile_started = many.profile_started;
-    let [many_decoded, many_score, one_decoded, one_score] = Transaction::default()
-        .register(many.decoded.clone().detach())
-        .register(activation::sigmoid(
-            many.raw_scores.clone().detach().swap_dims(1, 2),
-        ))
-        .register(one.decoded.clone().detach())
-        .register(activation::sigmoid(
-            one.raw_scores.clone().detach().swap_dims(1, 2),
-        ))
-        .execute()
-        .try_into()
-        .expect("dual assignment transaction must preserve all tensors");
+    let class_ids = target_class_ids(targets);
+    let [many_data, one_data] = read_assignments([&many, &one], &class_ids)?;
     let readback_elapsed = profile_started.map(|started| started.elapsed());
     let many =
-        finish_prepared_detection_loss(many, targets, many_decoded, many_score, readback_elapsed)?;
-    let one =
-        finish_prepared_detection_loss(one, targets, one_decoded, one_score, readback_elapsed)?;
+        finish_prepared_detection_loss(many, targets, &class_ids, many_data, readback_elapsed)?;
+    let one = finish_prepared_detection_loss(one, targets, &class_ids, one_data, readback_elapsed)?;
     Ok((many, one))
 }
 
@@ -276,45 +323,31 @@ pub fn tensor_loss_with_matches(
     let prepared =
         prepare_detection_loss(raw_boxes, raw_scores, levels, targets.len(), config, None)?;
     let profile_started = prepared.profile_started;
-    let [decoded_data, score_data] = Transaction::default()
-        .register(prepared.decoded.clone().detach())
-        .register(activation::sigmoid(
-            prepared.raw_scores.clone().detach().swap_dims(1, 2),
-        ))
-        .execute()
-        .try_into()
-        .expect("assignment transaction must preserve both tensors");
+    let class_ids = target_class_ids(targets);
+    let [data] = read_assignments([&prepared], &class_ids)?;
     let readback_elapsed = profile_started.map(|started| started.elapsed());
-    finish_prepared_detection_loss(
-        prepared,
-        targets,
-        decoded_data,
-        score_data,
-        readback_elapsed,
-    )
+    finish_prepared_detection_loss(prepared, targets, &class_ids, data, readback_elapsed)
 }
 
 fn finish_prepared_detection_loss(
     prepared: PreparedDetectionLoss,
     targets: &[Vec<TalGroundTruth>],
-    decoded_data: TensorData,
-    score_data: TensorData,
+    class_ids: &[usize],
+    (decoded_data, score_data): (TensorData, TensorData),
     readback_elapsed: Option<std::time::Duration>,
 ) -> Result<DetectionLossWithMatches, &'static str> {
     let PreparedDetectionLoss {
         raw_boxes,
         raw_scores,
-        distances,
         decoded,
         anchors,
-        anchor_tensor,
-        stride_tensor,
         device,
         batch,
         classes,
         anchor_count,
         config,
         profile_started,
+        ..
     } = prepared;
     let host_started = profile_started.map(|_| std::time::Instant::now());
     let decoded_host = decoded_data
@@ -327,25 +360,28 @@ fn finish_prepared_detection_loss(
     let mut positive_score_indices = Vec::new();
     let mut positive_scores = Vec::new();
     let mut dense_weights = vec![0_f32; batch * anchor_count];
-    let mut dense_distribution = if config.reg_max > 1 {
-        vec![0_f32; batch * anchor_count * 4 * config.reg_max]
-    } else {
-        Vec::new()
-    };
+    let mut dfl_indices = Vec::new();
+    let mut dfl_distribution = Vec::new();
     let mut target_count = 0;
     let mut mask_matches = Vec::new();
     for (image, image_targets) in targets.iter().enumerate().take(batch) {
         target_count += image_targets.len();
         let box_start = image * anchor_count * 4;
-        let score_start = image * anchor_count * classes;
+        let scores_per_image = anchor_count * class_ids.len();
+        let score_start = image * scores_per_image;
         // DFL-free YOLO26 distances are raw signed outputs. Early in fine-tuning they can decode
         // to inverted edges; those predictions have zero overlap and remain valid candidates.
-        let predictions = TalPredictions::new(
+        let predictions = TalPredictions::for_target_classes(
             &decoded_host[box_start..box_start + anchor_count * 4],
-            &score_host[score_start..score_start + anchor_count * classes],
-            classes,
+            &score_host[score_start..score_start + scores_per_image],
+            class_ids,
         )?;
-        for matched in assign(image_targets, predictions, &anchors, config.top_k)? {
+        let matches = if config.one_to_one && config.top_k > 1 {
+            assign_one_to_one(image_targets, predictions, &anchors, config.top_k)?
+        } else {
+            assign(image_targets, predictions, &anchors, config.top_k)?
+        };
+        for matched in matches {
             let truth = &image_targets[matched.gt_index];
             if truth.class_id >= classes {
                 return Err("target class is outside prediction channels");
@@ -357,7 +393,9 @@ fn finish_prepared_detection_loss(
                 truth.bbox.xmax,
                 truth.bbox.ymax,
             ]);
-            positive_score_indices.push((flat * classes + truth.class_id) as i64);
+            let score_index =
+                (image * classes + truth.class_id) * anchor_count + matched.anchor_index;
+            positive_score_indices.push(score_index as i64);
             positive_scores.push(matched.target_score);
             dense_weights[flat] = matched.target_score;
             mask_matches.push(crate::training::loss::segmentation::MaskMatch {
@@ -372,6 +410,7 @@ fn finish_prepared_detection_loss(
                 ])?,
             });
             if config.reg_max > 1 {
+                dfl_indices.extend([image as i64, matched.anchor_index as i64]);
                 let anchor = anchors[matched.anchor_index];
                 let distances = [
                     anchor.grid_xy[0] - truth.bbox.xmin / anchor.stride,
@@ -379,12 +418,13 @@ fn finish_prepared_detection_loss(
                     truth.bbox.xmax / anchor.stride - anchor.grid_xy[0],
                     truth.bbox.ymax / anchor.stride - anchor.grid_xy[1],
                 ];
-                for (side, distance) in distances.into_iter().enumerate() {
+                for distance in distances {
                     let (left, right, left_weight, right_weight) =
                         dfl_target(distance.max(0.0), config.reg_max)?;
-                    let offset = (flat * 4 + side) * config.reg_max;
-                    dense_distribution[offset + left] = left_weight;
-                    dense_distribution[offset + right] = right_weight;
+                    let offset = dfl_distribution.len();
+                    dfl_distribution.resize(offset + config.reg_max, 0.0);
+                    dfl_distribution[offset + left] = left_weight * matched.target_score;
+                    dfl_distribution[offset + right] = right_weight * matched.target_score;
                 }
             }
         }
@@ -408,45 +448,26 @@ fn finish_prepared_detection_loss(
         score_sum,
         &device,
     );
-    let ciou = ciou_tensor(decoded, target_boxes.clone());
+    let ciou = ciou_tensor(decoded.clone(), target_boxes.clone());
     let box_loss = ((ciou.neg() + 1.0) * target_weights.clone()).sum() / score_sum;
     let regression_loss = if config.reg_max > 1 {
-        let target_distribution = Tensor::from_data(
-            TensorData::new(dense_distribution, [batch, anchor_count, 4, config.reg_max]),
-            &device,
-        );
-        let logits = raw_boxes
-            .reshape([batch, 4, config.reg_max, anchor_count])
-            .permute([0, 3, 1, 2]);
-        let per_side = -(activation::log_softmax(logits, 3) * target_distribution)
-            .sum_dim(3)
-            .squeeze_dim::<3>(3);
-        (per_side * target_weights).sum() / score_sum
+        if foreground == 0 {
+            // The zero-weight box loss already supplies a connected zero.
+            box_loss.clone()
+        } else {
+            matched_dfl_loss(raw_boxes, dfl_indices, dfl_distribution, score_sum)
+        }
     } else {
-        let width = config.image_size[1] as f64;
-        let height = config.image_size[0] as f64;
-        let target_left_top = anchor_tensor.clone()
-            - target_boxes
-                .clone()
-                .slice([0..batch, 0..anchor_count, 0..2])
-                / stride_tensor.clone();
-        let target_right_bottom =
-            target_boxes.slice([0..batch, 0..anchor_count, 2..4]) / stride_tensor - anchor_tensor;
-        let target_distances = Tensor::cat(vec![target_left_top, target_right_bottom], 2);
+        let [height, width] = config.image_size.map(|size| size as f32);
         let normalization = Tensor::<3>::from_data(
             TensorData::new(
-                vec![
-                    1.0 / width as f32,
-                    1.0 / height as f32,
-                    1.0 / width as f32,
-                    1.0 / height as f32,
-                ],
+                vec![1.0 / width, 1.0 / height, 1.0 / width, 1.0 / height],
                 [1, 1, 4],
             ),
             &device,
         );
-        ((distances - target_distances).abs() * normalization * target_weights).sum()
-            / (score_sum * 4.0)
+        // Absolute side-distance errors equal absolute decoded edge errors in pixel units.
+        ((decoded - target_boxes).abs() * normalization * target_weights).sum() / (score_sum * 4.0)
     };
     let total = box_loss.clone() * config.box_gain as f64
         + class_loss.clone() * config.class_gain as f64
@@ -455,13 +476,15 @@ fn finish_prepared_detection_loss(
         (readback_elapsed, host_elapsed, loss_started)
     {
         eprintln!(
-            "tal-profile top_k={} anchors={} foreground={} readback_ms={:.3} host_ms={:.3} loss_enqueue_ms={:.3}",
+            "tal-profile top_k={} anchors={} foreground={} readback_ms={:.3} host_ms={:.3} loss_enqueue_ms={:.3} score_channels={} score_bytes={}",
             config.top_k,
             anchor_count,
             foreground,
             readback.as_secs_f64() * 1e3,
             host.as_secs_f64() * 1e3,
             loss_started.elapsed().as_secs_f64() * 1e3,
+            class_ids.len(),
+            std::mem::size_of_val(score_host),
         );
     }
     let deferred = vec![
@@ -479,6 +502,7 @@ fn finish_prepared_detection_loss(
     ];
     Ok((
         LossOutput {
+            backward_multiplier: Some(batch),
             total,
             total_value: 0.0,
             deferred,
@@ -491,6 +515,22 @@ fn finish_prepared_detection_loss(
     ))
 }
 
+fn matched_dfl_loss(
+    raw_boxes: Tensor<3>,
+    indices: Vec<i64>,
+    weighted_targets: Vec<f32>,
+    score_sum: f64,
+) -> Tensor<1> {
+    let [_, channels, _] = raw_boxes.dims();
+    let count = indices.len() / 2;
+    let device = raw_boxes.device();
+    let indices = Tensor::<2, Int>::from_data(TensorData::new(indices, [count, 2]), &device);
+    let logits = raw_boxes.swap_dims(1, 2).gather_nd::<2, 2>(indices);
+    let shape = [count, 4, channels / 4];
+    let targets = Tensor::from_data(TensorData::new(weighted_targets, shape), &device);
+    -(activation::log_softmax(logits.reshape(shape), 2) * targets).sum() / (score_sum * 4.0)
+}
+
 fn sparse_classification_loss(
     raw_scores: Tensor<3>,
     positive_indices: Vec<i64>,
@@ -499,9 +539,7 @@ fn sparse_classification_loss(
     device: &Device,
 ) -> Tensor<1> {
     let [batch, classes, anchors] = raw_scores.dims();
-    let logits = raw_scores
-        .swap_dims(1, 2)
-        .reshape([batch * anchors * classes]);
+    let logits = raw_scores.reshape([batch * classes * anchors]);
     let zero_target_loss = (logits.clone() - activation::log_sigmoid(logits.clone())).sum();
     if positive_indices.is_empty() {
         return zero_target_loss / normalization;
@@ -560,7 +598,7 @@ fn ciou_tensor(predicted: Tensor<3>, target: Tensor<3>) -> Tensor<3> {
     );
     let v = (target_angle - pred_angle).powi_scalar(2) * (4.0 / std::f64::consts::PI.powi(2));
     let alpha = v.clone() / ((overlap.clone().neg() + 1.0) + v.clone() + 1e-7);
-    overlap - center_distance / diagonal - alpha * v
+    overlap - center_distance / diagonal - alpha.detach() * v
 }
 
 // A zero-sized box has no aspect direction. Define its angle and angular gradient
@@ -581,11 +619,271 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_class_readback_matches_full_scores_and_assignments() {
+        let device = Device::flex();
+        let [batch, classes, anchors] = [2, 6, 4];
+        let raw_scores = Tensor::<3>::from_data(
+            TensorData::new(
+                (0..batch * classes * anchors)
+                    .map(|i| ((i / 2 * 7) % 17) as f32 - 8.0)
+                    .collect(),
+                [batch, classes, anchors],
+            ),
+            &device,
+        );
+        let full = activation::sigmoid(raw_scores.clone().swap_dims(1, 2)).into_data();
+        let full = full.as_slice::<f32>().unwrap();
+        let levels = [FeatureLevelLayout {
+            height: 1,
+            width: anchors,
+            stride: 1,
+        }];
+        // All anchors decode to the same full-image box; repeated scores then exercise ties.
+        let raw_boxes = Tensor::<3>::from_data(
+            TensorData::new(
+                [
+                    0.5_f32, 1.5, 2.5, 3.5, 0.5, 0.5, 0.5, 0.5, 3.5, 2.5, 1.5, 0.5, 0.5, 0.5, 0.5,
+                    0.5,
+                ]
+                .repeat(batch),
+                [batch, 4, anchors],
+            ),
+            &device,
+        );
+        let head = prepare_detection_loss(
+            raw_boxes,
+            raw_scores,
+            &levels,
+            batch,
+            DetectionLossConfig::direct([1, anchors], 2),
+            None,
+        )
+        .unwrap();
+        let bbox = crate::training::geometry::BoxXyxy::new([0., 0., 4., 1.]).unwrap();
+        for labels in [
+            [vec![4, 1, 4], vec![1]], // Disjoint channels and repeated IDs.
+            [vec![4], vec![]],        // A single channel and an empty image.
+            [vec![3, 2], vec![4]],    // Consecutive channels.
+            [vec![0, 1, 2], vec![3, 4, 5]],
+            [vec![], vec![]],
+        ] {
+            let targets = labels.map(|image| {
+                image
+                    .into_iter()
+                    .map(|class_id| TalGroundTruth { class_id, bbox })
+                    .collect()
+            });
+            let ids = target_class_ids(&targets);
+            let [(boxes, scores)] = read_assignments([&head], &ids).unwrap();
+            let boxes = boxes.as_slice::<f32>().unwrap();
+            let scores = scores.as_slice::<f32>().unwrap();
+            assert_eq!(scores.len(), batch * anchors * ids.len());
+            for (image, targets) in targets.iter().enumerate() {
+                let boxes = &boxes[image * anchors * 4..(image + 1) * anchors * 4];
+                let dense = &full[image * anchors * classes..(image + 1) * anchors * classes];
+                let compact =
+                    &scores[image * anchors * ids.len()..(image + 1) * anchors * ids.len()];
+                for (column, &id) in ids.iter().enumerate() {
+                    for anchor in 0..anchors {
+                        assert_eq!(
+                            compact[column * anchors + anchor],
+                            dense[anchor * classes + id]
+                        );
+                    }
+                }
+                let expected = TalPredictions::new(boxes, dense, classes).unwrap();
+                let actual = TalPredictions::for_target_classes(boxes, compact, &ids).unwrap();
+                for k in [1, 2] {
+                    assert_eq!(
+                        assign(targets, actual, &head.anchors, k).unwrap(),
+                        assign(targets, expected, &head.anchors, k).unwrap(),
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            read_assignments([&head], &[classes]).unwrap_err(),
+            "ground-truth class outside prediction channels"
+        );
+    }
+
+    #[test]
     fn dfl_clamps_upper_bin() {
         let (left, right, lw, rw) = dfl_target(100.0, 16).unwrap();
         assert_eq!((left, right), (14, 15));
         assert!((lw + rw - 1.0).abs() < 1e-6);
         assert!(dfl_loss(&[0.0; 16], 100.0).unwrap().is_finite());
+    }
+
+    #[test]
+    fn matched_dfl_agrees_with_dense_loss_and_all_logit_gradients() {
+        let device = Device::flex().autodiff();
+        let [batch, anchors, bins] = [2, 4, 4];
+        let data = TensorData::new(
+            (0..batch * 4 * bins * anchors)
+                .map(|i| (i * 3 % 17) as f32 * 0.2 - 1.0)
+                .collect(),
+            [batch, 4 * bins, anchors],
+        );
+        let matches = [(1, 2, 0.3_f32), (0, 3, 0.8), (1, 0, 0.6)];
+        for count in [0, 1, 3] {
+            let mut dense_targets = vec![0.0_f32; batch * anchors * 4 * bins];
+            let mut weights = vec![0.0_f32; batch * anchors];
+            let mut indices = Vec::new();
+            let mut compact_targets = vec![0.0_f32; count * 4 * bins];
+            for (p, &(image, anchor, weight)) in matches[..count].iter().enumerate() {
+                indices.extend([image as i64, anchor as i64]);
+                let flat = image * anchors + anchor;
+                weights[flat] = weight;
+                for side in 0..4 {
+                    let distance = (side + p) as f32 * 0.75;
+                    let (left, right, lw, rw) = dfl_target(distance, bins).unwrap();
+                    for (bin, value) in [(left, lw), (right, rw)] {
+                        dense_targets[(flat * 4 + side) * bins + bin] = value;
+                        compact_targets[(p * 4 + side) * bins + bin] = value * weight;
+                    }
+                }
+            }
+            let score_sum = weights.iter().sum::<f32>().max(1.0) as f64;
+            let dense_logits = Tensor::<3>::from_data(data.clone(), &device).require_grad();
+            let logits = dense_logits
+                .clone()
+                .reshape([batch, 4, bins, anchors])
+                .permute([0, 3, 1, 2]);
+            let targets = Tensor::from_data(
+                TensorData::new(dense_targets, [batch, anchors, 4, bins]),
+                &device,
+            );
+            let weights = Tensor::from_data(TensorData::new(weights, [batch, anchors, 1]), &device);
+            let sides = -(activation::log_softmax(logits, 3) * targets)
+                .sum_dim(3)
+                .squeeze_dim::<3>(3);
+            let expected = (sides * weights).sum() / (score_sum * 4.0);
+            let raw = Tensor::<3>::from_data(data.clone(), &device).require_grad();
+            let actual = if count == 0 {
+                let config = DetectionLossConfig {
+                    reg_max: bins,
+                    box_gain: 0.0,
+                    class_gain: 0.0,
+                    regression_gain: 1.0,
+                    ..DetectionLossConfig::dfl([1, anchors], 1)
+                };
+                tensor_loss(
+                    raw.clone(),
+                    Tensor::zeros([batch, 1, anchors], &device),
+                    &[FeatureLevelLayout {
+                        height: 1,
+                        width: anchors,
+                        stride: 1,
+                    }],
+                    &[vec![], vec![]],
+                    config,
+                )
+                .unwrap()
+                .total
+            } else {
+                matched_dfl_loss(raw.clone(), indices, compact_targets, score_sum)
+            };
+            let [actual_value, expected_value] =
+                super::super::common::scalar_values([actual.clone(), expected.clone()]);
+            assert!((actual_value - expected_value).abs() < 1e-6);
+            let actual_gradient = raw.grad(&actual.backward()).unwrap().into_data();
+            let expected_gradient = dense_logits.grad(&expected.backward()).unwrap().into_data();
+            for (a, e) in actual_gradient
+                .as_slice::<f32>()
+                .unwrap()
+                .iter()
+                .zip(expected_gradient.as_slice::<f32>().unwrap())
+            {
+                assert!(
+                    (a - e).abs() < 1e-6,
+                    "count={count} actual={a} expected={e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn regression_values_and_gradients_match_ultralytics_on_a_rectangular_image() {
+        // Ultralytics 461196c TaskAlignedAssigner + BboxLoss, one stride-8 anchor.
+        let cases = [
+            (
+                1,
+                vec![0.25_f32, 0.5, 0.75, 0.5],
+                0.02506157,
+                vec![-0.02506157, 0.05012314, 0.02506157, 0.05012314],
+            ),
+            (
+                2,
+                vec![0.2, -0.1, -0.3, 0.7, 0.1, 0.4, 0.6, -0.2],
+                0.33878076,
+                vec![
+                    -0.00567511,
+                    0.00567511,
+                    -0.03996782,
+                    0.03996783,
+                    -0.02238756,
+                    0.02238756,
+                    0.00729343,
+                    -0.00729343,
+                ],
+            ),
+        ];
+        let device = Device::flex().autodiff();
+        let targets = [vec![TalGroundTruth {
+            class_id: 0,
+            bbox: crate::training::geometry::BoxXyxy::new([1., 1., 7., 7.]).unwrap(),
+        }]];
+        for (reg_max, values, expected, gradient) in cases {
+            let raw = Tensor::<3>::from_data(TensorData::new(values, [1, reg_max * 4, 1]), &device)
+                .require_grad();
+            let config = DetectionLossConfig {
+                reg_max,
+                class_gain: 0.0,
+                box_gain: 0.0,
+                regression_gain: 1.0,
+                ..DetectionLossConfig::direct([16, 32], 1)
+            };
+            let loss = tensor_loss(
+                raw.clone(),
+                Tensor::zeros([1, 1, 1], &device),
+                &[FeatureLevelLayout {
+                    height: 1,
+                    width: 1,
+                    stride: 8,
+                }],
+                &targets,
+                config,
+            )
+            .unwrap();
+            let value = super::super::common::scalar_value(loss.total.clone());
+            assert!(
+                (value - expected).abs() < 2e-6,
+                "reg_max={reg_max}: {value}"
+            );
+            let result = raw.grad(&loss.total.backward()).unwrap().into_data();
+            for (&actual, expected) in result.as_slice::<f32>().unwrap().iter().zip(gradient) {
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "reg_max={reg_max}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ciou_gradient_matches_ultralytics_for_different_aspect_ratios() {
+        let device = Device::flex().autodiff();
+        let predicted = Tensor::<3>::from_floats([[[1., 2., 8., 8.]]], &device).require_grad();
+        let target = Tensor::from_floats([[[0., 3., 5., 12.]]], &device);
+        let overlap = ciou_tensor(predicted.clone(), target).sum();
+        let value = super::super::common::scalar_value(overlap.clone());
+        assert!((value - 0.23253828).abs() < 1e-6);
+        let gradient = predicted.grad(&overlap.backward()).unwrap().into_data();
+        let expected = [-0.0809873, 0.03720006, -0.03420891, 0.06318862];
+        for (&actual, expected) in gradient.as_slice::<f32>().unwrap().iter().zip(expected) {
+            assert!((actual - expected).abs() < 2e-6, "{actual} vs {expected}");
+        }
     }
 
     #[test]
@@ -598,7 +896,7 @@ mod tests {
             &device,
         );
         let dense_targets = Tensor::<3>::from_data(
-            TensorData::new(vec![0.0, 0.0, 0.75, 0.0, 0.4, 0.0], [1, 3, 2]),
+            TensorData::new(vec![0.0, 0.0, 0.75, 0.0, 0.0, 0.4], [1, 3, 2]),
             &device,
         );
         let dense = super::super::common::bce_with_logits_tensor(
@@ -608,7 +906,7 @@ mod tests {
         .sum()
             / 1.15;
         let sparse =
-            sparse_classification_loss(raw_scores, vec![2, 4], vec![0.75, 0.4], 1.15, &device);
+            sparse_classification_loss(raw_scores, vec![1, 5], vec![0.75, 0.4], 1.15, &device);
         let dense = super::super::common::scalar_value(dense);
         let sparse = super::super::common::scalar_value(sparse);
         assert!(
@@ -641,7 +939,11 @@ mod tests {
         let normalization = positive_scores.iter().copied().sum::<f32>().max(1.0) as f64;
         let mut targets = vec![0.0; count];
         for (&index, &score) in positive_indices.iter().zip(&positive_scores) {
-            targets[index as usize] = score;
+            let index = index as usize;
+            let image = index / (CLASSES * ANCHORS);
+            let class = index / ANCHORS % CLASSES;
+            let anchor = index % ANCHORS;
+            targets[(image * ANCHORS + anchor) * CLASSES + class] = score;
         }
 
         let dense_logits = Tensor::<3>::from_data(
@@ -715,7 +1017,12 @@ mod tests {
         .unwrap();
         assert!(loss.finite);
         assert_eq!(loss.targets, 1);
-        assert_eq!(loss.foreground, 0);
+        // The only anchor lies inside the GT. TAL retains it with a zero target score.
+        assert_eq!(loss.foreground, 1);
+        assert!(
+            (super::super::common::scalar_value(loss.total) - 0.5 * std::f32::consts::LN_2).abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -813,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_loss_backward_is_finite_for_unmatched_zero_boxes() {
+    fn direct_loss_backward_is_finite_for_zero_weight_boxes() {
         let device = Device::flex().autodiff();
         for has_target in [false, true] {
             let raw_boxes = Tensor::<3>::zeros([1, 4, 1], &device).require_grad();
@@ -838,7 +1145,7 @@ mod tests {
                 DetectionLossConfig::direct([8, 8], 1),
             )
             .unwrap();
-            assert_eq!(loss.foreground, 0);
+            assert_eq!(loss.foreground, usize::from(has_target));
             assert!(loss.total.clone().into_scalar::<f32>().is_finite());
             let gradients = loss.total.backward();
             let box_gradient = raw_boxes.grad(&gradients).unwrap().into_data();

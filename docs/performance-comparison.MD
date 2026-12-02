@@ -125,6 +125,8 @@ The runs measure speed and memory. In addition to differing warm-up schedules, t
 
 ## Results and reproduction
 
+The frozen December matrix uses benchmark format v5. Its Ultralytics loss curves omit the YOLO26 L1 term and the auxiliary semantic term for segmentation. The semantic term is zero for YOLOv8 and YOLO11. Format v6 records every reported training component and checks that every requested epoch has finite losses. Montgomery reports the weighted total across both YOLO26 heads. Ultralytics reports the one-to-one head in its training CSV. Wall times are measured independently of these diagnostics.
+
 The raw files preserve timings, memory summaries, task settings and failed attempts. [December results](assets/training-benchmark-results.json) · [September results](https://github.com/boquila/montgomery/blob/522ac5442d716c4e220bb851674d9d602e20911d/docs/assets/training-benchmark-results.json)
 
 All 114 timed commands, 42 warm-ups and 42 memory runs completed with three finite epoch losses each. The 42 resource passes collected 11,716 samples with GPU attribution and no reported monitoring errors. Montgomery's path-and-length dataset fingerprints matched September. Independent byte comparisons matched all 204 prepared image and label files to their source archives. Atlas was reported stopped during the 14th case, YOLOv8n segmentation at 1280 px, and restarted after five tag cases. During later controls, ten-second samples attributed up to 31.5% of machine CPU and no GPU-engine activity to processes named Atlas. CPU contention can affect these end-to-end times. The September dirty checkout and the intervening application changes prevent assigning the entire historical delta to dependencies.

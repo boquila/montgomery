@@ -291,6 +291,7 @@ fn combine_dual(
     let finite =
         one_to_many.finite && one_to_one.finite && (has_deferred_total || total_value.is_finite());
     crate::training::loss::common::LossOutput {
+        backward_multiplier: one_to_many.backward_multiplier,
         total,
         total_value,
         deferred,
@@ -328,7 +329,7 @@ macro_rules! dual_detect_task {
                     (
                         output.one_to_one.boxes,
                         output.one_to_one.scores,
-                        ultralytics_detect::DetectionLossConfig::$config([height, width], $forward),
+                        ultralytics_detect::DetectionLossConfig::$config([height, width], $forward).one_to_one(),
                     ),
                     &levels,
                     &targets,
@@ -420,7 +421,7 @@ macro_rules! yolo26_segment_task {
                     (
                         output.detection.one_to_one.boxes,
                         output.detection.one_to_one.scores,
-                        ultralytics_detect::DetectionLossConfig::direct([height, width], 7),
+                        ultralytics_detect::DetectionLossConfig::direct([height, width], 7).one_to_one(),
                     ),
                     &levels,
                     &targets,
@@ -438,9 +439,10 @@ macro_rules! yolo26_segment_task {
                     &one_matches,
                 ).map_err(str::to_string)?;
                 let (many_semantic, one_semantic) = segmentation::dual_semantic_bce_dice_loss(
-                    segmentation::bilinear_upsample_2x(output.one_to_many_semantic),
+                    output.one_to_many_semantic,
                     batch.semantic_class_map.clone(),
                     batch.semantic_coverage.clone(),
+                    [!many_matches.is_empty(), !one_matches.is_empty()],
                 ).map_err(str::to_string)?;
                 many.total = many.total
                     + (many_mask.clone() + many_semantic.clone())

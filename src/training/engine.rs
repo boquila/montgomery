@@ -221,7 +221,6 @@ impl Trainer {
                         .map_err(|error| EngineError(error.to_string()))?;
                     forward_time += forward_started.elapsed();
                 }
-                group_device = Some(device);
                 let total_value = output.total_value;
                 let has_deferred_total = output.has_deferred_total();
                 if !output.finite || (!has_deferred_total && !total_value.is_finite()) {
@@ -235,19 +234,16 @@ impl Trainer {
                     loss_sum += f64::from(total_value);
                 }
                 let output_deferred = std::mem::take(&mut output.deferred);
-                let backward_loss = if group_len == 1 {
-                    output.total
-                } else {
-                    output.total / group_len as f64
-                };
+                let backward_loss = output.backward_loss(group_len);
                 let backward_started = Instant::now();
                 let gradients = GradientsParams::from_grads(backward_loss.backward(), &model);
-                if let Some(device) = &group_device {
+                if profile {
                     device
                         .sync()
                         .map_err(|error| EngineError(error.to_string()))?;
                     backward_time += backward_started.elapsed();
                 }
+                group_device = Some(device);
                 if gradients.is_empty() {
                     return Err(EngineError("loss produced no model gradients".into()));
                 }

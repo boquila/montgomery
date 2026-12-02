@@ -1,4 +1,4 @@
-use crate::training::geometry::{AnchorPoint, BoxXyxy, iou::iou};
+use crate::training::geometry::{AnchorPoint, BoxXyxy, iou::ciou};
 
 #[derive(Debug, Clone)]
 pub struct TalGroundTruth {
@@ -10,7 +10,13 @@ pub struct TalGroundTruth {
 pub struct TalPredictions<'a> {
     boxes: &'a [f32],
     class_scores: &'a [f32],
-    class_count: usize,
+    layout: ScoreLayout<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ScoreLayout<'a> {
+    AnchorMajor(usize),
+    ClassMajor(&'a [usize]),
 }
 
 impl<'a> TalPredictions<'a> {
@@ -22,9 +28,30 @@ impl<'a> TalPredictions<'a> {
         if class_count == 0 {
             return Err("prediction class count must be positive");
         }
+        Self::from_packed(boxes, class_scores, ScoreLayout::AnchorMajor(class_count))
+    }
+
+    /// Scores for the sorted target class IDs, with contiguous anchors for each class.
+    pub(crate) fn for_target_classes(
+        boxes: &'a [f32],
+        class_scores: &'a [f32],
+        class_ids: &'a [usize],
+    ) -> Result<Self, &'static str> {
+        Self::from_packed(boxes, class_scores, ScoreLayout::ClassMajor(class_ids))
+    }
+
+    fn from_packed(
+        boxes: &'a [f32],
+        class_scores: &'a [f32],
+        layout: ScoreLayout<'a>,
+    ) -> Result<Self, &'static str> {
         if !boxes.len().is_multiple_of(4) {
             return Err("prediction boxes are not packed XYXY values");
         }
+        let class_count = match layout {
+            ScoreLayout::AnchorMajor(count) => count,
+            ScoreLayout::ClassMajor(ids) => ids.len(),
+        };
         if class_scores.len() != boxes.len() / 4 * class_count {
             return Err("prediction score and box counts differ");
         }
@@ -34,7 +61,7 @@ impl<'a> TalPredictions<'a> {
         Ok(Self {
             boxes,
             class_scores,
-            class_count,
+            layout,
         })
     }
 
@@ -52,8 +79,15 @@ impl<'a> TalPredictions<'a> {
         }
     }
 
-    fn class_score(self, index: usize, class_id: usize) -> f32 {
-        self.class_scores[index * self.class_count + class_id]
+    fn class_offset_stride(self, class_id: usize) -> Result<(usize, usize), &'static str> {
+        match self.layout {
+            ScoreLayout::AnchorMajor(count) if class_id < count => Ok((class_id, count)),
+            ScoreLayout::ClassMajor(ids) => ids
+                .binary_search(&class_id)
+                .map(|column| (column * self.len(), 1))
+                .map_err(|_| "ground-truth class outside prediction channels"),
+            _ => Err("ground-truth class outside prediction channels"),
+        }
     }
 }
 
@@ -73,79 +107,166 @@ pub fn assign(
     anchors: &[AnchorPoint],
     top_k: usize,
 ) -> Result<Vec<TalMatch>, &'static str> {
+    assign_inner(ground_truth, predictions, anchors, top_k, false)
+}
+
+/// YOLO26 selects one aligned anchor per target after overlapping targets resolve ownership.
+pub(crate) fn assign_one_to_one(
+    ground_truth: &[TalGroundTruth],
+    predictions: TalPredictions<'_>,
+    anchors: &[AnchorPoint],
+    top_k: usize,
+) -> Result<Vec<TalMatch>, &'static str> {
+    assign_inner(ground_truth, predictions, anchors, top_k, true)
+}
+
+struct TargetRegion {
+    bbox: BoxXyxy,
+    region: BoxXyxy,
+    score_offset: usize,
+    score_stride: usize,
+}
+
+impl TargetRegion {
+    fn contains(&self, anchor: AnchorPoint) -> bool {
+        let [x, y] = anchor.grid_xy.map(|v| v * anchor.stride);
+        x - self.region.xmin > 1e-9
+            && y - self.region.ymin > 1e-9
+            && self.region.xmax - x > 1e-9
+            && self.region.ymax - y > 1e-9
+    }
+
+    fn alignment(&self, predictions: TalPredictions<'_>, index: usize, overlap: f32) -> f32 {
+        predictions.class_scores[self.score_offset + index * self.score_stride]
+            .max(0.0)
+            .sqrt()
+            * overlap.powi(6)
+    }
+}
+
+fn assign_inner(
+    ground_truth: &[TalGroundTruth],
+    predictions: TalPredictions<'_>,
+    anchors: &[AnchorPoint],
+    top_k: usize,
+    one_to_one: bool,
+) -> Result<Vec<TalMatch>, &'static str> {
     if predictions.len() != anchors.len() {
         return Err("prediction and anchor counts differ");
     }
     if top_k == 0 {
         return Err("top_k must be positive");
     }
-    let mut matches = Vec::with_capacity(ground_truth.len().saturating_mul(top_k));
-    let mut candidates = Vec::with_capacity(top_k);
+    if ground_truth.is_empty() {
+        return Ok(Vec::new());
+    }
+    let top_k = top_k.min(anchors.len());
+    let first_stride = anchors.first().map_or(0.0, |anchor| anchor.stride);
+    let small_extent = anchors
+        .iter()
+        .find(|anchor| anchor.level != 0)
+        .map_or(first_stride, |anchor| anchor.stride);
+    let mut regions = Vec::with_capacity(ground_truth.len());
+    let mut matches =
+        Vec::with_capacity(ground_truth.len().saturating_mul(top_k).min(anchors.len()));
+    let mut candidates = Vec::<TalMatch>::with_capacity(top_k);
     for (gt_index, gt) in ground_truth.iter().enumerate() {
-        if gt.class_id >= predictions.class_count {
-            return Err("ground-truth class outside prediction channels");
+        let (score_offset, score_stride) = predictions.class_offset_stride(gt.class_id)?;
+        let mut region = gt.bbox.to_xywh();
+        if region.width < first_stride {
+            region.width = small_extent;
         }
+        if region.height < first_stride {
+            region.height = small_extent;
+        }
+        let target = TargetRegion {
+            bbox: gt.bbox,
+            region: region.to_xyxy(),
+            score_offset,
+            score_stride,
+        };
         candidates.clear();
-        for (anchor_index, anchor) in anchors.iter().enumerate() {
-            let point = [
-                anchor.grid_xy[0] * anchor.stride,
-                anchor.grid_xy[1] * anchor.stride,
-            ];
-            if point[0] <= gt.bbox.xmin
-                || point[0] >= gt.bbox.xmax
-                || point[1] <= gt.bbox.ymin
-                || point[1] >= gt.bbox.ymax
-            {
+        for (anchor_index, &anchor) in anchors.iter().enumerate() {
+            let inside = target.contains(anchor);
+            // Ranking precedes the in-box mask. With lower indices winning ties, an
+            // out-of-box (zero metric) anchor past the first k can never enter the top k.
+            if !inside && anchor_index >= top_k {
                 continue;
             }
-            let overlap = iou(gt.bbox, predictions.bbox(anchor_index));
-            let alignment = predictions
-                .class_score(anchor_index, gt.class_id)
-                .max(0.0)
-                .powf(0.5)
-                * overlap.max(0.0).powf(6.0);
-            let candidate = (anchor_index, alignment, overlap);
-            let position = candidates
-                .partition_point(|existing| candidate_order(existing, &candidate).is_lt());
+            let overlap = if inside {
+                ciou(gt.bbox, predictions.bbox(anchor_index)).max(0.0)
+            } else {
+                0.0
+            };
+            let alignment = target.alignment(predictions, anchor_index, overlap);
+            let position =
+                candidates.partition_point(|existing| existing.target_score >= alignment);
             if position < top_k {
                 if candidates.len() == top_k {
                     candidates.pop();
                 }
-                candidates.insert(position, candidate);
+                candidates.insert(
+                    position,
+                    TalMatch {
+                        anchor_index,
+                        gt_index,
+                        target_score: alignment,
+                        overlap,
+                    },
+                );
             }
         }
-        candidates.retain(|candidate| candidate.1 > 0.0);
-        let Some(&(_, max_alignment, _)) = candidates.first() else {
-            continue;
-        };
-        // Normalize against this GT's top-k before resolving ownership across GTs.
-        let max_overlap = candidates
-            .iter()
-            .map(|candidate| candidate.2)
-            .fold(0.0, f32::max);
-        for &(anchor_index, alignment, overlap) in &candidates {
-            matches.push(TalMatch {
-                anchor_index,
-                gt_index,
-                target_score: alignment * max_overlap / (max_alignment + 1e-9),
-                overlap,
-            });
+        matches.extend(
+            candidates
+                .iter()
+                .filter(|m| target.contains(anchors[m.anchor_index]))
+                .copied(),
+        );
+        regions.push(target);
+    }
+    // At a conflict, Ultralytics searches every GT, including those whose top k excluded
+    // this anchor. Recompute just the contested overlaps to keep scratch storage sparse.
+    matches.sort_unstable_by_key(|m| m.anchor_index);
+    for tied in matches.chunk_by_mut(|a, b| a.anchor_index == b.anchor_index) {
+        if tied.len() > 1 {
+            let winner = &mut tied[0];
+            let index = winner.anchor_index;
+            let mut best = (0, 0.0);
+            for (gt_index, target) in regions.iter().enumerate() {
+                if target.contains(anchors[index]) {
+                    let overlap = ciou(target.bbox, predictions.bbox(index)).max(0.0);
+                    if overlap > best.1 {
+                        best = (gt_index, overlap);
+                    }
+                }
+            }
+            winner.gt_index = best.0;
+            winner.overlap = best.1;
+            winner.target_score = regions[best.0].alignment(predictions, index, best.1);
         }
     }
-
-    // Resolve conflicts by overlap, with GT index as the stable secondary key.
-    matches.sort_unstable_by(|a, b| {
-        a.anchor_index
-            .cmp(&b.anchor_index)
-            .then_with(|| b.overlap.total_cmp(&a.overlap))
-            .then_with(|| a.gt_index.cmp(&b.gt_index))
-    });
     matches.dedup_by_key(|matched| matched.anchor_index);
+    if one_to_one && top_k > 1 {
+        // A missing anchor has metric zero; ties resolve to the lowest anchor index.
+        let mut best = vec![(0.0, 0); regions.len()];
+        for m in &matches {
+            if m.target_score > best[m.gt_index].0 {
+                best[m.gt_index] = (m.target_score, m.anchor_index);
+            }
+        }
+        matches.retain(|m| m.anchor_index == best[m.gt_index].1);
+    }
+    let mut maxima = vec![(0.0_f32, 0.0_f32); regions.len()];
+    for m in &matches {
+        let (alignment, overlap) = &mut maxima[m.gt_index];
+        *alignment = alignment.max(m.target_score);
+        *overlap = overlap.max(m.overlap);
+    }
+    for m in &mut matches {
+        let (alignment, overlap) = maxima[m.gt_index];
+        m.target_score = m.target_score * overlap / (alignment + 1e-9);
+    }
     Ok(matches)
-}
-
-fn candidate_order(a: &(usize, f32, f32), b: &(usize, f32, f32)) -> std::cmp::Ordering {
-    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
 #[cfg(test)]
@@ -177,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn conflict_loser_keeps_its_original_normalization() {
+    fn normalizes_only_anchors_retained_after_conflicts() {
         let anchors = crate::training::geometry::make_anchors(&[
             crate::training::geometry::FeatureLevelLayout {
                 height: 1,
@@ -192,13 +313,115 @@ mod tests {
         let truth = [ground_truth(20.0), ground_truth(30.0), ground_truth(20.0)];
         let boxes = [0.0, 0.0, 20.0, 20.0, 0.0, 0.0, 15.0, 15.0];
         let predictions = TalPredictions::new(&boxes, &[1.0, 1.0], 1).unwrap();
-        let before_conflict = assign(&truth[1..2], predictions, &anchors, 2).unwrap();
         let matches = assign(&truth, predictions, &anchors, 2).unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!((matches[0].anchor_index, matches[0].gt_index), (0, 0));
         assert_eq!((matches[1].anchor_index, matches[1].gt_index), (1, 1));
-        assert!(before_conflict[1].target_score < before_conflict[1].overlap);
-        assert_eq!(matches[1].target_score, before_conflict[1].target_score);
+        assert_eq!(matches[0].target_score, 1.0);
+        assert!((matches[1].target_score - 0.18749568).abs() < 1e-6);
+        // Using top_k=1 up front would lose GT 1 because both prefer anchor 0.
+        assert_eq!(
+            assign_one_to_one(&truth, predictions, &anchors, 2).unwrap(),
+            matches
+        );
+    }
+
+    #[test]
+    fn conflict_can_be_won_by_a_gt_that_did_not_nominate_the_anchor() {
+        let anchors = crate::training::geometry::make_anchors(&[
+            crate::training::geometry::FeatureLevelLayout {
+                height: 2,
+                width: 2,
+                stride: 8,
+            },
+        ]);
+        let anchors = &anchors[..3];
+        let truth = [12.0, 13.0, 16.0]
+            .into_iter()
+            .enumerate()
+            .map(|(class_id, edge)| TalGroundTruth {
+                class_id,
+                bbox: BoxXyxy::new([0.0, 0.0, edge, edge]).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let boxes = [0., 0., 16., 16., 0., 0., 16., 16., 3., 3., 14., 14.];
+        let scores = [0.99, 0.98, 0.2, 0.4, 0.4, 0.99, 0.4, 0.4, 0.9];
+        let predictions = TalPredictions::new(&boxes, &scores, 3).unwrap();
+        let matches = assign(&truth, predictions, anchors, 1).unwrap();
+        assert_eq!(
+            matches
+                .iter()
+                .map(|m| (m.anchor_index, m.gt_index))
+                .collect::<Vec<_>>(),
+            [(0, 2), (1, 2)]
+        );
+        assert!((matches[0].target_score - 0.44946662).abs() < 1e-6);
+        assert_eq!(matches[1].target_score, 1.0);
+    }
+
+    #[test]
+    fn expands_only_the_small_dimension_and_uses_original_box_for_ciou() {
+        use crate::training::geometry::{FeatureLevelLayout, make_anchors};
+        let anchors = make_anchors(&[
+            FeatureLevelLayout {
+                height: 1,
+                width: 2,
+                stride: 8,
+            },
+            FeatureLevelLayout {
+                height: 1,
+                width: 1,
+                stride: 16,
+            },
+        ]);
+        let truth = [TalGroundTruth {
+            class_id: 0,
+            bbox: BoxXyxy::new([6., 1., 7., 12.]).unwrap(),
+        }];
+        let boxes = [6., 1., 7., 12., 5., 1., 7., 12., 6., 1., 7., 12.];
+        let predictions = TalPredictions::new(&boxes, &[1., 0.81, 0.4], 1).unwrap();
+        // Expected scores generated by TaskAlignedAssigner at Ultralytics 461196cf.
+        let matches = assign(&truth, predictions, &anchors, 3).unwrap();
+        assert_eq!(matches.len(), 3);
+        for (m, expected) in matches.iter().zip([1., 0.01372494, 0.6324555]) {
+            assert!((m.target_score - expected).abs() < 1e-6);
+        }
+        assert_eq!(
+            assign_one_to_one(&truth, predictions, &anchors, 3).unwrap(),
+            matches[..1]
+        );
+    }
+
+    #[test]
+    fn tied_zero_metrics_are_ranked_before_the_inside_mask() {
+        use crate::training::geometry::{FeatureLevelLayout, make_anchors};
+        let anchors = make_anchors(&[FeatureLevelLayout {
+            height: 1,
+            width: 4,
+            stride: 8,
+        }]);
+        let truth = [TalGroundTruth {
+            class_id: 0,
+            bbox: BoxXyxy::new([8., 0., 32., 9.]).unwrap(),
+        }];
+        let boxes = [50., 50., 60., 60.].repeat(4);
+        let predictions = TalPredictions::new(&boxes, &[0.5; 4], 1).unwrap();
+        // The native tie rule picks 0 and 1; only anchor 1 lies inside the GT.
+        let matches = assign(&truth, predictions, &anchors, 2).unwrap();
+        assert_eq!(
+            matches,
+            [TalMatch {
+                anchor_index: 1,
+                gt_index: 0,
+                target_score: 0.0,
+                overlap: 0.0
+            }]
+        );
+        assert!(
+            assign_one_to_one(&truth, predictions, &anchors, 2)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -222,6 +445,11 @@ mod tests {
             class_id: 1,
             bbox: BoxXyxy::new([0.0, 0.0, 30.0, 30.0]).unwrap(),
         }];
-        assert_eq!(assign(&truth, predictions, &anchors, 10).unwrap().len(), 2);
+        let matches = assign(&truth, predictions, &anchors, 10).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            assign(&truth, predictions, &anchors, usize::MAX).unwrap(),
+            matches
+        );
     }
 }
