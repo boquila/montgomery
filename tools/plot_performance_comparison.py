@@ -128,10 +128,6 @@ def training_charts(training, output):
 def comparison_charts(training, inference, output):
     training_charts(training, output)
     infer_rows = []
-    includes_load = {"load_ms" in trial for entry in inference for key in FRAMEWORKS for trial in entry["trials"][key]}
-    if len(includes_load) != 1:
-        raise ValueError("the inference runs must use the same timing boundaries")
-    first_heading = "Load + first image · s" if includes_load.pop() else "First after load · s"
     for entry in inference:
         row = dict(entry)
         for key in FRAMEWORKS:
@@ -139,11 +135,11 @@ def comparison_charts(training, inference, output):
             times = [ms for trial in trials for ms in trial["measured_ms"]]
             resources = entry["resources"][key]
             row[key] = {"median": statistics.median(times), "p95": np.percentile(times, 95),
-                        "first": statistics.median(trial.get("load_ms", 0) + trial["priming_ms"][0] for trial in trials) / 1000,
+                        "first": statistics.median(trial["load_ms"] + trial["priming_ms"][0] for trial in trials) / 1000,
                         "ram": gib(resources["process_tree"]["peak_rss_bytes"]),
                         "vram": gib(resources["gpu"]["peak_dedicated_bytes"])}
         infer_rows.append(row)
-    latency = [("median", "Median · ms"), ("p95", "95th percentile · ms"), ("first", first_heading)]
+    latency = [("median", "Median · ms"), ("p95", "95th percentile · ms"), ("first", "Load + first image · s")]
     paired_metrics(infer_rows, latency, output / "inference-latency.png", "Inference latency")
     paired_metrics(infer_rows, MEMORY, output / "inference-memory.png", "Inference memory")
     return infer_rows

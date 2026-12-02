@@ -109,7 +109,9 @@ def validate(train, infer):
             raise ValueError(f"checkpoint mismatch for {model['model']}")
         for key in ("native", "ultralytics"):
             trials = model["trials"][key]
-            if (len(trials) != 2 or any(len(t["measured_ms"]) != 16 or len(t["priming_ms"]) != 8 for t in trials)
+            if (len(trials) != 2 or any(len(t["measured_ms"]) != 16 or len(t["priming_ms"]) != 8
+                                        or not 0 < t.get("load_ms", 0) < math.inf
+                                        for t in trials)
                     or not model["resources"][key]["process_tree"]["peak_rss_bytes"]):
                 raise ValueError(f"incomplete inference samples for {model['model']}")
         if model["task"] in {"detect", "segment"}:
@@ -140,6 +142,12 @@ def publish(directory):
         table.append(f"| {size} px {name} | {native:.2f} s | {ultra:.2f} s | {wins}/{len(pairs)} |")
 
     gpu = infer["host"].get("gpu") or "GPU"
+    revision = train["source"]["revision"]
+    ultra = infer["source"]["ultralytics"]
+    origin = infer["source"].get("ultralytics_origin") or {}
+    ultra_commit = origin.get("vcs_info", {}).get("commit_id")
+    ultra_url = (f"https://github.com/ultralytics/ultralytics/commit/{ultra_commit}"
+                 if ultra_commit else f"https://pypi.org/project/ultralytics/{ultra}/")
     latency = sum(r["native"]["median"] < r["ultralytics"]["median"] for r in infer_rows)
     p95 = sum(r["native"]["p95"] < r["ultralytics"]["p95"] for r in infer_rows)
     report = f"""# Montgomery vs Ultralytics
@@ -162,17 +170,16 @@ Three epochs at batch 2 with four workers, including startup and resumable check
 
 Batch 1 on eight predecoded COCO8 photos. Median and p95 cover 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14.
 
-![Median and p95 prediction latency in milliseconds and first-image latency in seconds.](assets/inference-latency.png)
+![Median and p95 prediction latency in milliseconds, and model load plus first prediction in seconds.](assets/inference-latency.png)
 
 ![Peak RAM and dedicated VRAM in GiB for 14 inference workloads.](assets/inference-memory.png)
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 
-[Raw training and inference measurements and build IDs (JSON)](performance-comparison.json)
+[Raw measurements (JSON)](performance-comparison.json) · [Montgomery `{revision[:7]}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
 `uv run --locked --project tools tools/benchmark_performance.py`
 """
-    revision = train["source"]["revision"]
     tags = subprocess.check_output(["git", "tag", "--points-at", revision], cwd=ROOT, text=True).splitlines()
     train["host"]["gpu"] = infer["host"].get("gpu")
     train["inputs"] = {"ultralytics_release_assets_sha256": INPUTS, "burnpacks_sha256": {
