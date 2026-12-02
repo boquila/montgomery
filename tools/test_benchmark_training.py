@@ -142,6 +142,17 @@ class BenchmarkTrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             matrix.validate_resume_compatibility(requested, {**requested, "source": {}})
 
+    def test_resume_can_add_a_model_but_must_match_previous_weights(self) -> None:
+        weights = {"native": "burnpack", "ultralytics": "checkpoint"}
+        existing = {
+            "schema": "v6", "methodology": {}, "source": {"native_binary_sha256": "binary"},
+            "scenarios": [{"scenario": {"model": "yolo11n"}}], "weights_sha256": {"yolo11n": weights},
+        }
+        extended = {**existing, "weights_sha256": {"yolo11n": weights, "yolo26n": weights}}
+        matrix.validate_resume_compatibility(existing, extended)
+        with self.assertRaisesRegex(ValueError, "different weights"):
+            matrix.validate_resume_compatibility(existing, {**extended, "weights_sha256": {"yolo11n": {}}})
+
 
 if __name__ == "__main__":
     unittest.main()

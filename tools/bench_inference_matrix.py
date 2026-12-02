@@ -6,7 +6,6 @@ Image.open(jpg).convert("RGB").save(png). The runners read the same PNGs in file
 """
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -20,12 +19,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from bench_training_matrix import ROOT, SCENARIOS, run_observed
-
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+from bench_training_matrix import ROOT, SCENARIOS, run_observed, sha256
 
 
 def observe(command, pixels, task, size, monitor=False):

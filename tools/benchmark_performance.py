@@ -15,14 +15,14 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from dataclasses import asdict
 from importlib.metadata import distribution
 from pathlib import Path
 from urllib.request import urlretrieve
 
 from PIL import Image
 
-from bench_inference_matrix import sha256
-from bench_training_matrix import ROOT, selected_scenarios
+from bench_training_matrix import ROOT, selected_scenarios, sha256, training_weight_hashes
 from prepare_training_benchmark_data import link_or_copy, main as prepare_data
 
 TOOLS = ROOT / "tools"
@@ -88,13 +88,17 @@ def validate(train, infer):
     expected = selected_scenarios([], docs_matrix=True)
     train_models = {s.model for s in expected}
     expected_models = train_models | {"yolo26n-depth", "yolo26n-sem"}
-    if (train["failures"] or sorted(r["scenario"]["id"] for r in rows) != sorted(s.id for s in expected)
+    expected_scenarios = {s.id: asdict(s) for s in expected}
+    if (train["failures"] or len(rows) != len(expected_scenarios)
+            or {r["scenario"]["id"]: r["scenario"] for r in rows} != expected_scenarios
             or sorted(m["model"] for m in models) != sorted(expected_models)):
         raise ValueError("incomplete benchmark matrices")
     if (train["source"]["revision"] != infer["source"]["revision"]
             or train["source"]["checkout_cargo_lock_sha256"] != infer["source"]["cargo_lock_sha256"]
             or train["host"]["platform"] != infer["host"]["platform"]):
         raise ValueError("the two matrices were measured on different checkouts or hosts")
+    gpu = (infer["host"].get("gpu") or "").split(",")[0]
+    source = infer["source"]
     for entry in rows:
         for key in ("native", "ultralytics"):
             times = [trial["wall_seconds"] for trial in entry["trials"][key]]
@@ -103,17 +107,34 @@ def validate(train, infer):
                     or statistics.median(times) != entry["summary"][key]["median_seconds"]
                     or len(memory) != 1 or not memory[0]["resources"]["process_tree"]["peak_rss_bytes"]):
                 raise ValueError(f"incomplete training samples for {entry['scenario']['id']}")
+        for trial in entry["trials"]["ultralytics"] + entry["resource_trials"]["ultralytics"]:
+            trainer = trial["framework_metadata"]
+            if (trainer["torch"] != source["torch"] or trainer["ultralytics"] != source["ultralytics"]
+                    or (gpu and trainer["device"] != gpu)):
+                raise ValueError("training and inference used different software or GPUs")
     count_differences = []
     for model in models:
         if model["weights_sha256"]["ultralytics"] != INPUTS["v8.4.0"][model["model"] + ".pt"]:
             raise ValueError(f"checkpoint mismatch for {model['model']}")
+        if model["model"] in train_models:
+            if "weights_sha256" in train:
+                weights_match = train["weights_sha256"][model["model"]] == model["weights_sha256"]
+            else:
+                measured = train["inputs"]["burnpacks_sha256"]
+                weights_match = measured[model["model"] + ".bpk"] == model["weights_sha256"]["native"]
+            if not weights_match:
+                raise ValueError(f"training and inference weights differ for {model['model']}")
         for key in ("native", "ultralytics"):
             trials = model["trials"][key]
-            if (len(trials) != 2 or any(len(t["measured_ms"]) != 16 or len(t["priming_ms"]) != 8
-                                        or not 0 < t.get("load_ms", 0) < math.inf
-                                        for t in trials)
-                    or not model["resources"][key]["process_tree"]["peak_rss_bytes"]):
+            if len(trials) != 2 or not model["resources"][key]["process_tree"]["peak_rss_bytes"]:
                 raise ValueError(f"incomplete inference samples for {model['model']}")
+            for trial in trials:
+                priming, measured = trial["priming_ms"], trial["measured_ms"]
+                if (len(priming) != 8 or len(measured) != 16 or trial["imgsz"] != model["imgsz"]
+                        or not all(0 < ms < math.inf for ms in [trial.get("load_ms", 0), *priming, *measured])):
+                    raise ValueError(f"invalid inference samples for {model['model']}")
+            if trials[0]["output_counts"] != trials[1]["output_counts"]:
+                raise ValueError(f"inconsistent output counts for {model['model']}")
         if model["task"] in {"detect", "segment"}:
             native, ultra = (model["trials"][k][0]["output_counts"] for k in ("native", "ultralytics"))
             for image, m, u in zip(infer["inputs"], native, ultra, strict=True):
@@ -125,6 +146,8 @@ def validate(train, infer):
 def publish(directory):
     train = json.loads((directory / "training.json").read_text(encoding="utf-8"))
     infer = json.loads((directory / "inference.json").read_text(encoding="utf-8"))
+    if "weights_sha256" not in train:
+        train["weights_sha256"] = training_weight_hashes(directory / "weights", (r["scenario"]["model"] for r in train["scenarios"]))
     infer["object_count_differences"] = validate(train, infer)
     from plot_performance_comparison import comparison_charts
 
@@ -143,6 +166,7 @@ def publish(directory):
 
     gpu = infer["host"].get("gpu") or "GPU"
     revision = train["source"]["revision"]
+    measured_build = revision[:7] + ("+dirty" if train["source"]["dirty"] or infer["source"]["dirty"] else "")
     ultra = infer["source"]["ultralytics"]
     origin = infer["source"].get("ultralytics_origin") or {}
     ultra_commit = origin.get("vcs_info", {}).get("commit_id")
@@ -178,14 +202,14 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 
-[Raw measurements (JSON)](performance-comparison.json) · [Montgomery `{revision[:7]}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
+[Raw measurements (JSON)](performance-comparison.json) · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
 `uv run --locked --project tools tools/benchmark_performance.py`
 """
     tags = subprocess.check_output(["git", "tag", "--points-at", revision], cwd=ROOT, text=True).splitlines()
     train["host"]["gpu"] = infer["host"].get("gpu")
     train["inputs"] = {"ultralytics_release_assets_sha256": INPUTS, "burnpacks_sha256": {
-        r["model"] + ".bpk": r["weights_sha256"]["native"] for r in models if r["task"] in {"classify", "detect", "segment"}
+        model + ".bpk": weights["native"] for model, weights in train.pop("weights_sha256").items()
     }}
     train["source"]["native_binary"] = train["source"]["native_binary"].replace("\\", "/").rsplit("/", 1)[-1]
     train["source"]["runtime_tree"] = infer["source"]["runtime_tree"]

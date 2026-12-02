@@ -107,6 +107,10 @@ def training_charts(training, output):
     memory_rows = []
     for entry in training:
         row = dict(entry["scenario"])
+        if row["group"] == "batch":
+            row["model"] += f' · batch {row["batch"]}'
+        elif row["group"] == "convergence":
+            row["model"] += f' · {row["epochs"]} epochs'
         for key in FRAMEWORKS:
             times = [trial["wall_seconds"] for trial in entry["trials"][key]]
             resources = entry["summary"][key].get("resources", {})

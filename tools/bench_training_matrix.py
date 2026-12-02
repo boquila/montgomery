@@ -1,11 +1,10 @@
 """Run the reproducible Montgomery/Burn vs Ultralytics/PyTorch training matrix.
 
-Run from the repository root with the locked CUDA benchmark environment:
+With prepared weights and datasets, run from the repository root:
 
-    uv run --project tools tools/bench_training_matrix.py
+    uv run --locked --project tools tools/bench_training_matrix.py
 
-Generated checkpoints and logs stay under target/. The compact JSON result is consumed by
-tools/plot_training_comparison.py and is suitable for copying into docs/assets/.
+The training-only results and logs go under target/.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -49,10 +49,20 @@ class ObservedCommandError(RuntimeError):
         self.record = record
 
 
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def training_weight_hashes(directory: Path, models: Iterable[str]) -> dict[str, dict[str, str]]:
+    return {
+        model: {"native": sha256(directory / f"{model}.bpk"), "ultralytics": sha256(directory / f"{model}.pt")}
+        for model in sorted(set(models))
+    }
+
+
 def repository_metadata() -> dict[str, Any]:
-    metadata: dict[str, Any] = {}
-    with (ROOT / "Cargo.lock").open("rb") as lockfile:
-        metadata["checkout_cargo_lock_sha256"] = hashlib.file_digest(lockfile, "sha256").hexdigest()
+    metadata: dict[str, Any] = {"checkout_cargo_lock_sha256": sha256(ROOT / "Cargo.lock")}
     try:
         metadata["revision"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -75,8 +85,7 @@ def repository_metadata() -> dict[str, Any]:
         metadata["native_version"] = subprocess.check_output(
             [str(NATIVE), "--version"], cwd=ROOT, text=True
         ).strip()
-        with NATIVE.open("rb") as binary:
-            metadata["native_binary_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+        metadata["native_binary_sha256"] = sha256(NATIVE)
     return metadata
 
 
@@ -387,7 +396,7 @@ def run_once(
         "internal_seconds": internal_seconds,
         "command": normalized_command,
         "framework_metadata": framework_metadata,
-        "run_dir": str(run_dir.relative_to(ROOT)),
+        "run_dir": str(run_dir.relative_to(ROOT) if run_dir.is_relative_to(ROOT) else run_dir),
         "loss_curve": curve,
         "loss_components": components,
         "final_loss": curve[-1],
@@ -601,6 +610,12 @@ def validate_resume_compatibility(
     requested_binary = requested.get("source", {}).get("native_binary_sha256")
     if not previous_binary or previous_binary != requested_binary:
         raise ValueError("cannot resume without a matching Montgomery executable SHA-256")
+    previous_weights = existing.get("weights_sha256", {})
+    for model, weights in requested.get("weights_sha256", {}).items():
+        if model in previous_weights and weights != previous_weights[model]:
+            raise ValueError(f"cannot resume with different weights for {model}")
+        if model not in previous_weights and any(s["scenario"]["model"] == model for s in existing["scenarios"]):
+            raise ValueError(f"cannot verify the weights already measured for {model}")
 
 
 def main() -> None:
@@ -738,6 +753,7 @@ def main() -> None:
             "python": sys.version,
         },
         "source": repository_metadata(),
+        "weights_sha256": training_weight_hashes(WEIGHTS, (s.model for s in scenarios)),
         "scenarios": [],
         "failures": [],
     }
@@ -745,6 +761,7 @@ def main() -> None:
         result = json.loads(output.read_text(encoding="utf-8"))
         validate_resume_compatibility(result, new_result)
         result.setdefault("failures", [])
+        result.setdefault("weights_sha256", {}).update(new_result["weights_sha256"])
     else:
         result = new_result
     completed_ids = {entry["scenario"]["id"] for entry in result["scenarios"]}
