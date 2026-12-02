@@ -113,14 +113,8 @@ impl Trainer {
         )
         .map_err(|error| EngineError(error.into()))?;
         let mut state = TrainingState::new(config.seed);
-        if matches!(
-            crate::training::dispatch::recipe_for(config.model.architecture).loss,
-            crate::training::dispatch::LossFamily::Yolo26DualDirect
-                | crate::training::dispatch::LossFamily::Yolo26DualSegment
-        ) {
-            state.dual_loss = Some(crate::training::state::DualLossSchedule::yolo26(
-                config.epochs,
-            ));
+        if crate::training::dispatch::recipe_for(config.model.architecture).end_to_end {
+            state.dual_loss = Some(crate::training::state::DualLossSchedule::new(config.epochs));
         }
         let run = RunDirectory::create(&config, name).map_err(EngineError::io)?;
         Ok(Self {
@@ -561,6 +555,26 @@ mod tests {
         assert!(!diagnostic_chunk_full(&events));
         events.push(events[0].clone());
         assert!(diagnostic_chunk_full(&events));
+    }
+
+    #[test]
+    fn fresh_yolov10_training_uses_dual_loss_schedule() {
+        use crate::{
+            ModelId,
+            training::{ModelSpec, TrainingConfig, state::DualLossSchedule},
+        };
+        let spec = ModelSpec::new(ModelId::Yolov10N, vec!["object".into()], None).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("montgomery-dual-{}-{nonce}", std::process::id()));
+        let mut config = TrainingConfig::yolox(spec, "data.yaml".into(), root.clone());
+        config.epochs = 3;
+        let trainer = Trainer::create(config, "yolov10", 2).unwrap();
+        assert_eq!(trainer.state.dual_loss, Some(DualLossSchedule::new(3)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

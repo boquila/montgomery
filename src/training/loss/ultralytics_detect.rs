@@ -110,7 +110,8 @@ fn read_assignments<const N: usize>(
 ) -> Result<[(TensorData, TensorData); N], &'static str> {
     let mut transaction = Transaction::default();
     for head in heads {
-        transaction = transaction.register(head.decoded.clone().detach());
+        transaction =
+            transaction.register(head.decoded.clone().detach() * head.stride_tensor.clone());
         if head.classes == 0 {
             return Err("prediction class count must be positive");
         }
@@ -230,7 +231,7 @@ fn prepare_detection_loss(
             anchor_tensor.clone() + right_bottom,
         ],
         2,
-    ) * stride_tensor.clone();
+    );
     Ok(PreparedDetectionLoss {
         raw_boxes,
         raw_scores,
@@ -341,6 +342,7 @@ fn finish_prepared_detection_loss(
         raw_scores,
         decoded,
         anchors,
+        stride_tensor,
         device,
         batch,
         classes,
@@ -448,7 +450,10 @@ fn finish_prepared_detection_loss(
         score_sum,
         &device,
     );
-    let ciou = ciou_tensor(decoded.clone(), target_boxes.clone());
+    let ciou = ciou_tensor(
+        decoded.clone(),
+        target_boxes.clone() / stride_tensor.clone(),
+    );
     let box_loss = ((ciou.neg() + 1.0) * target_weights.clone()).sum() / score_sum;
     let regression_loss = if config.reg_max > 1 {
         if foreground == 0 {
@@ -467,7 +472,8 @@ fn finish_prepared_detection_loss(
             &device,
         );
         // Absolute side-distance errors equal absolute decoded edge errors in pixel units.
-        ((decoded - target_boxes).abs() * normalization * target_weights).sum() / (score_sum * 4.0)
+        ((decoded * stride_tensor - target_boxes).abs() * normalization * target_weights).sum()
+            / (score_sum * 4.0)
     };
     let total = box_loss.clone() * config.box_gain as f64
         + class_loss.clone() * config.class_gain as f64
@@ -557,19 +563,26 @@ fn ciou_tensor(predicted: Tensor<3>, target: Tensor<3>) -> Tensor<3> {
     let pred_rb = predicted.clone().slice([0..batch, 0..anchors, 2..4]);
     let target_lt = target.clone().slice([0..batch, 0..anchors, 0..2]);
     let target_rb = target.clone().slice([0..batch, 0..anchors, 2..4]);
-    let intersection_size = (pred_rb.clone().min_pair(target_rb.clone())
-        - pred_lt.clone().max_pair(target_lt.clone()))
-    .clamp_min(0.0);
+    // At coincident edges PyTorch splits the gradient equally between the two boxes.
+    // abs has zero derivative at zero, giving both intersection and enclosure that split.
+    let pred_span = pred_rb.clone() - pred_lt.clone();
+    let target_span = target_rb.clone() - target_lt.clone();
+    let spans = pred_span.clone() + target_span.clone();
+    let gaps =
+        (pred_rb.clone() - target_rb.clone()).abs() + (pred_lt.clone() - target_lt.clone()).abs();
+    let intersection_size = ((spans.clone() - gaps.clone()) * 0.5).clamp_min(0.0);
     let intersection = intersection_size
         .clone()
         .slice([0..batch, 0..anchors, 0..1])
         * intersection_size.slice([0..batch, 0..anchors, 1..2]);
-    let pred_size = (pred_rb.clone() - pred_lt.clone()).clamp_min(0.0);
-    let target_size = (target_rb.clone() - target_lt.clone()).clamp_min(0.0);
-    let pred_area = pred_size.clone().slice([0..batch, 0..anchors, 0..1])
-        * pred_size.clone().slice([0..batch, 0..anchors, 1..2]);
-    let target_area = target_size.clone().slice([0..batch, 0..anchors, 0..1])
-        * target_size.clone().slice([0..batch, 0..anchors, 1..2]);
+    let pred_size = pred_span.clamp_min(0.0);
+    let target_size = target_span.clamp_min(0.0);
+    let pred_width = pred_size.clone().slice([0..batch, 0..anchors, 0..1]);
+    let pred_height = pred_size.slice([0..batch, 0..anchors, 1..2]) + 1e-7;
+    let target_width = target_size.clone().slice([0..batch, 0..anchors, 0..1]);
+    let target_height = target_size.slice([0..batch, 0..anchors, 1..2]) + 1e-7;
+    let pred_area = pred_width.clone() * pred_height.clone();
+    let target_area = target_width.clone() * target_height.clone();
     let overlap = intersection.clone() / (pred_area + target_area - intersection + 1e-7);
     let pred_center = (pred_lt.clone() + pred_rb.clone()) * 0.5;
     let target_center = (target_lt.clone() + target_rb.clone()) * 0.5;
@@ -581,37 +594,18 @@ fn ciou_tensor(predicted: Tensor<3>, target: Tensor<3>) -> Tensor<3> {
         + center_delta
             .slice([0..batch, 0..anchors, 1..2])
             .powi_scalar(2);
-    let enclosing = target_rb.max_pair(pred_rb) - target_lt.min_pair(pred_lt);
+    let enclosing = (spans + gaps) * 0.5;
     let diagonal = enclosing
         .clone()
         .slice([0..batch, 0..anchors, 0..1])
         .powi_scalar(2)
         + enclosing.slice([0..batch, 0..anchors, 1..2]).powi_scalar(2)
         + 1e-7;
-    let pred_angle = ciou_aspect_angle(
-        pred_size.clone().slice([0..batch, 0..anchors, 0..1]),
-        pred_size.slice([0..batch, 0..anchors, 1..2]),
-    );
-    let target_angle = ciou_aspect_angle(
-        target_size.clone().slice([0..batch, 0..anchors, 0..1]),
-        target_size.slice([0..batch, 0..anchors, 1..2]),
-    );
+    let pred_angle = pred_width.atan2(pred_height);
+    let target_angle = target_width.atan2(target_height);
     let v = (target_angle - pred_angle).powi_scalar(2) * (4.0 / std::f64::consts::PI.powi(2));
     let alpha = v.clone() / ((overlap.clone().neg() + 1.0) + v.clone() + 1e-7);
     overlap - center_distance / diagonal - alpha.detach() * v
-}
-
-// A zero-sized box has no aspect direction. Define its angle and angular gradient
-// as zero. Replace both inputs before atan2: masking the output or weighting the
-// loss by zero still leaves atan2(0, 0)'s undefined derivative in the graph.
-fn ciou_aspect_angle(width: Tensor<3>, height: Tensor<3>) -> Tensor<3> {
-    let origin = width
-        .clone()
-        .equal_elem(0.0)
-        .bool_and(height.clone().equal_elem(0.0));
-    width
-        .mask_fill(origin.clone(), 0.0)
-        .atan2(height.mask_fill(origin, 1.0))
 }
 
 #[cfg(test)]
@@ -872,17 +866,39 @@ mod tests {
     }
 
     #[test]
-    fn ciou_gradient_matches_ultralytics_for_different_aspect_ratios() {
+    fn ciou_gradients_match_ultralytics_including_coincident_edges() {
         let device = Device::flex().autodiff();
-        let predicted = Tensor::<3>::from_floats([[[1., 2., 8., 8.]]], &device).require_grad();
-        let target = Tensor::from_floats([[[0., 3., 5., 12.]]], &device);
-        let overlap = ciou_tensor(predicted.clone(), target).sum();
-        let value = super::super::common::scalar_value(overlap.clone());
-        assert!((value - 0.23253828).abs() < 1e-6);
-        let gradient = predicted.grad(&overlap.backward()).unwrap().into_data();
-        let expected = [-0.0809873, 0.03720006, -0.03420891, 0.06318862];
-        for (&actual, expected) in gradient.as_slice::<f32>().unwrap().iter().zip(expected) {
-            assert!((actual - expected).abs() < 2e-6, "{actual} vs {expected}");
+        let cases = [
+            (
+                [1., 2., 8., 8.],
+                0.23253828,
+                [-0.0809873, 0.03720006, -0.03420891, 0.06318862],
+            ),
+            ([0., 3., 5., 12.], 1.0, [0.; 4]),
+            (
+                [0., 3., 7., 8.],
+                0.40592363,
+                [-0.03146048, 0.00012273, -0.04796883, 0.09409948],
+            ),
+        ];
+        for (bbox, expected_value, expected_gradient) in cases {
+            let predicted = Tensor::<3>::from_floats([[bbox]], &device).require_grad();
+            let target = Tensor::from_floats([[[0., 3., 5., 12.]]], &device);
+            let overlap = ciou_tensor(predicted.clone(), target).sum();
+            let value = super::super::common::scalar_value(overlap.clone());
+            assert!((value - expected_value).abs() < 1e-6);
+            let gradient = predicted.grad(&overlap.backward()).unwrap().into_data();
+            for (&actual, expected) in gradient
+                .as_slice::<f32>()
+                .unwrap()
+                .iter()
+                .zip(expected_gradient)
+            {
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "{bbox:?}: {actual} vs {expected}"
+                );
+            }
         }
     }
 
@@ -1023,54 +1039,6 @@ mod tests {
             (super::super::common::scalar_value(loss.total) - 0.5 * std::f32::consts::LN_2).abs()
                 < 1e-6
         );
-    }
-
-    #[test]
-    fn ciou_aspect_angle_preserves_non_origin_values_and_gradients() {
-        let device = Device::flex().autodiff();
-        for (width, height) in [
-            (0.0, 0.0),
-            (0.0, 1.0),
-            (1.0, 0.0),
-            (1.0, 1.0),
-            (2.0, 3.0),
-            (1e-4, 1e-4),
-        ] {
-            let w = Tensor::<3>::full([1, 1, 1], width, &device).require_grad();
-            let h = Tensor::<3>::full([1, 1, 1], height, &device).require_grad();
-            let angle = ciou_aspect_angle(w.clone(), h.clone()).sum();
-            let value = angle.clone().into_scalar::<f32>();
-            let grads = angle.backward();
-            let dw = w.grad(&grads).unwrap().into_scalar::<f32>();
-            let dh = h.grad(&grads).unwrap().into_scalar::<f32>();
-            assert!(
-                value.is_finite() && dw.is_finite() && dh.is_finite(),
-                "width={width}, height={height}, angle={value}, dw={dw}, dh={dh}"
-            );
-            if width == 0.0 && height == 0.0 {
-                assert_eq!((value, dw, dh), (0.0, 0.0, 0.0));
-            } else {
-                let w = Tensor::<3>::full([1, 1, 1], width, &device).require_grad();
-                let h = Tensor::<3>::full([1, 1, 1], height, &device).require_grad();
-                let original = w.clone().atan2(h.clone()).sum();
-                assert_eq!(
-                    value,
-                    original.clone().into_scalar::<f32>(),
-                    "width={width}, height={height}"
-                );
-                let grads = original.backward();
-                assert_eq!(
-                    dw,
-                    w.grad(&grads).unwrap().into_scalar::<f32>(),
-                    "width={width}, height={height}, width gradient"
-                );
-                assert_eq!(
-                    dh,
-                    h.grad(&grads).unwrap().into_scalar::<f32>(),
-                    "width={width}, height={height}, height gradient"
-                );
-            }
-        }
     }
 
     #[test]

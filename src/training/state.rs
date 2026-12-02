@@ -10,7 +10,7 @@ pub struct DualLossSchedule {
 }
 
 impl DualLossSchedule {
-    pub fn yolo26(total_epochs: usize) -> Self {
+    pub fn new(total_epochs: usize) -> Self {
         Self {
             one_to_many: 0.8,
             one_to_one: 0.2,
@@ -20,10 +20,12 @@ impl DualLossSchedule {
     }
 
     pub fn complete_epoch(&mut self) {
-        self.updates = (self.updates + 1).min(self.total_epochs);
-        let progress = self.updates as f32 / self.total_epochs as f32;
-        self.one_to_many = 0.8 + (0.1 - 0.8) * progress;
-        self.one_to_one = 1.0 - self.one_to_many;
+        self.updates = self.updates.saturating_add(1).min(self.total_epochs);
+        let intervals = self.total_epochs.saturating_sub(1).max(1);
+        let progress = self.updates.min(intervals) as f64 / intervals as f64;
+        let one_to_many = (1.0 - progress) * 0.7 + 0.1;
+        self.one_to_many = one_to_many as f32;
+        self.one_to_one = (1.0 - one_to_many) as f32;
     }
 }
 
@@ -109,13 +111,24 @@ mod tests {
     }
 
     #[test]
-    fn yolo26_weights_decay_and_round_trip() {
-        let mut schedule = DualLossSchedule::yolo26(10);
+    fn dual_weights_reach_the_endpoint_in_the_last_training_epoch() {
+        let mut schedule = DualLossSchedule::new(3);
+        for expected in [(0.8, 0.2), (0.45, 0.55), (0.1, 0.9)] {
+            assert_eq!((schedule.one_to_many, schedule.one_to_one), expected);
+            let restored: DualLossSchedule =
+                serde_json::from_slice(&serde_json::to_vec(&schedule).unwrap()).unwrap();
+            assert_eq!(restored, schedule);
+            schedule.complete_epoch();
+        }
+        assert_eq!((schedule.one_to_many, schedule.one_to_one), (0.1, 0.9));
+    }
+
+    #[test]
+    fn single_epoch_uses_initial_dual_weights() {
+        let mut schedule = DualLossSchedule::new(1);
+        assert_eq!((schedule.one_to_many, schedule.one_to_one), (0.8, 0.2));
         schedule.complete_epoch();
-        let restored: DualLossSchedule =
-            serde_json::from_slice(&serde_json::to_vec(&schedule).unwrap()).unwrap();
-        assert_eq!(schedule, restored);
-        assert!((schedule.one_to_many - 0.73).abs() < 1e-6);
+        assert_eq!((schedule.one_to_many, schedule.one_to_one), (0.1, 0.9));
     }
 
     #[test]

@@ -303,7 +303,7 @@ fn combine_dual(
 }
 
 macro_rules! dual_detect_task {
-    ($config:ident, $forward:literal; $($model:ty),+ $(,)?) => {$ (
+    ($config:ident; $($model:ty),+ $(,)?) => {$ (
         impl TrainableTask for $model {
             type Batch = DetectionBatch;
 
@@ -329,7 +329,7 @@ macro_rules! dual_detect_task {
                     (
                         output.one_to_one.boxes,
                         output.one_to_one.scores,
-                        ultralytics_detect::DetectionLossConfig::$config([height, width], $forward).one_to_one(),
+                        ultralytics_detect::DetectionLossConfig::$config([height, width], 7).one_to_one(),
                     ),
                     &levels,
                     &targets,
@@ -344,10 +344,8 @@ macro_rules! dual_detect_task {
     )+ };
 }
 
-// YOLOv10 uses equal-weight dual DFL loss with one-to-one top-k 1.
-dual_detect_task!(dfl, 1; Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X);
-// YOLO26 is DFL-free and follows the persisted epoch-decaying E2E weighting schedule.
-dual_detect_task!(direct, 7; Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X);
+dual_detect_task!(dfl; Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X);
+dual_detect_task!(direct; Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X);
 
 macro_rules! yolo11_segment_task {
     ($($model:ty),+ $(,)?) => {$ (
