@@ -89,6 +89,19 @@ class BenchmarkTrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different benchmark settings"):
             matrix.validate_resume_compatibility(existing, requested)
 
+    def test_resume_requires_the_same_native_executable(self) -> None:
+        requested = {
+            "schema": "v5",
+            "methodology": {},
+            "source": {"native_binary_sha256": "first"},
+        }
+        matrix.validate_resume_compatibility(requested, requested)
+        for source in ({}, {"native_binary_sha256": "second"}):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "SHA-256"):
+                matrix.validate_resume_compatibility({**requested, "source": source}, requested)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            matrix.validate_resume_compatibility(requested, {**requested, "source": {}})
+
 
 if __name__ == "__main__":
     unittest.main()

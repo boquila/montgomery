@@ -48,6 +48,8 @@ class ObservedCommandError(RuntimeError):
 
 def repository_metadata() -> dict[str, Any]:
     metadata: dict[str, Any] = {}
+    with (ROOT / "Cargo.lock").open("rb") as lockfile:
+        metadata["checkout_cargo_lock_sha256"] = hashlib.file_digest(lockfile, "sha256").hexdigest()
     try:
         metadata["revision"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -57,16 +59,19 @@ def repository_metadata() -> dict[str, Any]:
                 ["git", "status", "--short"], cwd=ROOT, text=True
             ).strip()
         )
+        metadata["checkout_describe"] = subprocess.check_output(
+            ["git", "describe", "--tags", "--always", "--dirty"], cwd=ROOT, text=True
+        ).strip()
     except (OSError, subprocess.CalledProcessError):
         metadata["revision"] = None
         metadata["dirty"] = None
     if NATIVE.is_file():
         metadata["native_binary"] = str(NATIVE)
-        digest = hashlib.sha256()
+        metadata["native_version"] = subprocess.check_output(
+            [str(NATIVE), "--version"], cwd=ROOT, text=True
+        ).strip()
         with NATIVE.open("rb") as binary:
-            for chunk in iter(lambda: binary.read(1024 * 1024), b""):
-                digest.update(chunk)
-        metadata["native_binary_sha256"] = digest.hexdigest()
+            metadata["native_binary_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
     return metadata
 
 
@@ -321,10 +326,10 @@ def run_once(
             if metadata_path.exists()
             else {}
         )
-        if framework == "native" and framework_metadata.get("arithmetic") != "strict-fp32":
+        if framework == "native" and framework_metadata.get("tensor_storage") != "f32":
             raise RuntimeError(
-                "native benchmark binary is not a strict-FP32 training build "
-                f"(reported {framework_metadata.get('arithmetic')!r})"
+                "native benchmark requires FP32 training tensors "
+                f"(reported {framework_metadata.get('tensor_storage')!r})"
             )
         curve = read_curve(metrics, framework, scenario.task)
     except Exception as error:
@@ -558,6 +563,10 @@ def validate_resume_compatibility(
         raise ValueError("cannot resume a result with a different schema")
     if existing.get("methodology") != requested["methodology"]:
         raise ValueError("cannot resume a result with different benchmark settings")
+    previous_binary = existing.get("source", {}).get("native_binary_sha256")
+    requested_binary = requested.get("source", {}).get("native_binary_sha256")
+    if not previous_binary or previous_binary != requested_binary:
+        raise ValueError("cannot resume without a matching Montgomery executable SHA-256")
 
 
 def main() -> None:
@@ -635,12 +644,15 @@ def main() -> None:
             "workers": 4,
             "native_prefetch": 2,
             "seed": 0,
-            "precision": "strict FP32",
+            "precision": "FP32 training tensors, backend-default arithmetic, Ultralytics AMP disabled",
             "optimizer": "AdamW",
             "validation_in_timed_region": False,
             "post_training_validation": "first trial of each ten-epoch convergence scenario",
             "checkpoint_each_epoch": True,
-            "checkpoint_semantics": "full optimizer/model state remains resumable for both",
+            "checkpoint_semantics": (
+                "Montgomery saves the full-precision model, EMA and optimizer. "
+                "Ultralytics saves the EMA in FP16 and AdamW moments in mixed precision."
+            ),
             "classification_imgsz": 224,
             "vision_baseline_imgsz": 640,
             "vision_resolution_sweep": [640, 1280],

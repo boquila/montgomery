@@ -54,7 +54,7 @@ def main() -> None:
     charts = output / "charts"
     if not args.skip_build and args.native_binary is None:
         subprocess.run(
-            ["cargo", "build", "--release", "--features", "training"],
+            ["cargo", "build", "--locked", "--release", "--features", "training"],
             cwd=ROOT,
             check=True,
         )
