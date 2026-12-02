@@ -43,11 +43,17 @@ impl Conv {
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
         // Checkpoint convolutions are bias-free. The predictor installs a bias
         // when it folds this layer's inference batch normalization into the weights.
-        let x = if self.conv.bias.is_some() {
-            self.convolve(input)
-        } else {
-            self.bn.forward(self.conv.forward(input))
-        };
+        if self.conv.bias.is_some() {
+            let x = self.convolve(input);
+            // The prepared FP32 inference graph can express SiLU directly, avoiding
+            // the extra log and exp used by Burn's general sigmoid implementation.
+            return if self.act {
+                x.clone() / ((-x).exp() + 1.0)
+            } else {
+                x
+            };
+        }
+        let x = self.bn.forward(self.conv.forward(input));
         if self.act { silu(x) } else { x }
     }
 

@@ -2,6 +2,17 @@ use burn::tensor::{Device, Tensor, TensorData};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, imageops};
 
+#[cfg(any(feature = "gpu", test))]
+fn dense_gpu_buffers_fit(source: [u32; 2], canvas: [u32; 2], max_page_bytes: u64) -> bool {
+    // The full-resolution RGB upload is converted to FP32 before resizing. Divide the
+    // buffer limit first so even maximum u32 image dimensions cannot overflow the byte count.
+    let max_pixels = max_page_bytes.min(usize::MAX as u64) / size_of::<[f32; 3]>() as u64;
+    [source, canvas].into_iter().all(|[w, h]| {
+        let pixels = u64::from(w) * u64::from(h);
+        pixels > 0 && pixels <= max_pixels
+    })
+}
+
 fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbImage {
     let mut image = RgbImage::new(width, height);
     resize_opencv_linear_into(source, width, height, |x, y, rgb| {
@@ -199,11 +210,14 @@ impl LetterboxedImage {
         let (prepared, [width, height], [canvas_w, canvas_h]) =
             Self::ultralytics_geometry(source, size, stride);
         #[cfg(feature = "gpu")]
-        if width > 0
-            && height > 0
-            && *device != Device::flex()
+        if let burn::backend::DispatchDevice::Cube(cube) = device.as_dispatch()
             && device.settings().float_dtype == burn::tensor::FloatDType::F32
             && device.supports_dtype(burn::tensor::DType::U8)
+            && dense_gpu_buffers_fit(
+                [source.width(), source.height()],
+                [canvas_w, canvas_h],
+                cube.client().properties().memory.max_page_size,
+            )
         {
             use burn::tensor::{
                 DType, Int,
@@ -397,6 +411,17 @@ mod tests {
             prepared.to_source_box([64.0, 32.0, 320.0, 256.0]),
             [10.0, 5.0, 50.0, 40.0]
         );
+    }
+
+    #[test]
+    fn dense_gpu_buffer_limit_includes_source_and_padded_canvas() {
+        assert!(dense_gpu_buffers_fit([4, 3], [3, 4], 144));
+        assert!(!dense_gpu_buffers_fit([4, 3], [2, 2], 143));
+        assert!(!dense_gpu_buffers_fit([2, 2], [4, 3], 143));
+        assert!(!dense_gpu_buffers_fit([0, 3], [2, 2], 144));
+        assert!(!dense_gpu_buffers_fit([2, 2], [3, 0], 144));
+        assert!(!dense_gpu_buffers_fit([6000, 4000], [768, 512], 256 << 20));
+        assert!(!dense_gpu_buffers_fit([u32::MAX; 2], [1, 1], u64::MAX));
     }
 
     #[test]
