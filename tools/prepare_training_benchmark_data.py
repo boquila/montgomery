@@ -27,9 +27,9 @@ def link_or_copy(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def prepare_classification() -> None:
-    source = SOURCE / "imagenet10-data"
-    destination = OUTPUT / "imagenet10"
+def prepare_classification(source_root: Path, output: Path) -> None:
+    source = source_root / "imagenet10-data"
+    destination = output / "imagenet10"
     for split, repetitions in (("train", 4), ("val", 1)):
         for class_dir in sorted((source / split).iterdir()):
             if not class_dir.is_dir():
@@ -38,7 +38,7 @@ def prepare_classification() -> None:
                 for repetition in range(repetitions):
                     name = f"{image.stem}-r{repetition:02d}{image.suffix.lower()}"
                     link_or_copy(image, destination / split / class_dir.name / name)
-    manifest = OUTPUT / "imagenet10.yaml"
+    manifest = output / "imagenet10.yaml"
     manifest.write_text(
         "path: imagenet10\n"
         "train: train\n"
@@ -48,9 +48,9 @@ def prepare_classification() -> None:
     )
 
 
-def prepare_yolo(task: str, source_name: str, output_name: str) -> None:
-    source = SOURCE / source_name
-    destination = OUTPUT / output_name
+def prepare_yolo(source_root: Path, output: Path, source_name: str, output_name: str) -> None:
+    source = source_root / source_name
+    destination = output / output_name
     for split, repetitions in (("train", 8), ("val", 1)):
         for image in sorted(path for path in (source / "images" / split).iterdir() if path.is_file()):
             label = source / "labels" / split / f"{image.stem}.txt"
@@ -59,9 +59,7 @@ def prepare_yolo(task: str, source_name: str, output_name: str) -> None:
                 link_or_copy(image, destination / "images" / split / f"{stem}{image.suffix.lower()}")
                 if label.exists():
                     link_or_copy(label, destination / "labels" / split / f"{stem}.txt")
-    source_manifest = SOURCE / (
-        "coco8-seg-local.yaml" if task == "segment" else "coco8-local.yaml"
-    )
+    source_manifest = source_root / f"{output_name}-local.yaml"
     manifest_lines = source_manifest.read_text(encoding="utf-8").splitlines()
     names_index = next(
         index for index, line in enumerate(manifest_lines) if line.startswith("names:")
@@ -74,7 +72,7 @@ def prepare_yolo(task: str, source_name: str, output_name: str) -> None:
             if line.strip():
                 names_lines.append(line)
     names_block = "\n".join(names_lines)
-    manifest = OUTPUT / f"{output_name}.yaml"
+    manifest = output / f"{output_name}.yaml"
     manifest.write_text(
         f"path: {destination.as_posix()}\n"
         "train: images/train\n"
@@ -85,14 +83,14 @@ def prepare_yolo(task: str, source_name: str, output_name: str) -> None:
     )
 
 
-def main() -> None:
-    prepare_classification()
-    prepare_yolo("detect", "detect-data/coco8", "coco8")
-    prepare_yolo("segment", "segment-data/coco8-seg", "coco8-seg")
+def main(source: Path = SOURCE, output: Path = OUTPUT) -> None:
+    prepare_classification(source, output)
+    prepare_yolo(source, output, "detect-data/coco8", "coco8")
+    prepare_yolo(source, output, "segment-data/coco8-seg", "coco8-seg")
     train_counts = {
-        "classify": len(list((OUTPUT / "imagenet10" / "train").glob("*/*"))),
-        "detect": len(list((OUTPUT / "coco8" / "images" / "train").glob("*"))),
-        "segment": len(list((OUTPUT / "coco8-seg" / "images" / "train").glob("*"))),
+        "classify": len(list((output / "imagenet10" / "train").glob("*/*"))),
+        "detect": len(list((output / "coco8" / "images" / "train").glob("*"))),
+        "segment": len(list((output / "coco8-seg" / "images" / "train").glob("*"))),
     }
     print(", ".join(f"{task}={count}" for task, count in train_counts.items()))
 

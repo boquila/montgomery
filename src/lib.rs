@@ -13,7 +13,7 @@
 
 extern crate alloc;
 
-// Burn 0.22's RecordState derive resolves support symbols through the consuming crate.
+// Burn's RecordState derive resolves these symbols through the consuming crate.
 #[cfg(feature = "training")]
 #[doc(hidden)]
 pub use burn::optim::{RecordState, StateSink, StateSource, join_path};
@@ -22,10 +22,17 @@ mod data;
 /// Dataset inspection and offline transformations, independent of model execution.
 #[cfg(feature = "pretrained")]
 pub mod dataset;
+#[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+mod dense_graph;
 #[cfg(feature = "onnx")]
 pub mod export;
+#[cfg(feature = "pretrained")]
+mod inference_burnpack;
+mod instance_mask;
 pub mod models;
 mod postprocess;
+#[cfg(feature = "gpu")]
+mod semantic_gpu;
 #[cfg(feature = "training")]
 pub mod training;
 
@@ -1005,6 +1012,9 @@ enum RuntimeModel {
 /// for GPU inference (Vulkan/DX12 on Windows and Linux, Metal on macOS) when built with the `gpu`
 /// feature.
 pub struct Predictor {
+    // Drop the recorded graphs while their model weights and device are still live.
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    dense_graphs: Option<dense_graph::Session>,
     model_id: ModelId,
     model: RuntimeModel,
     device: Device,
@@ -1222,6 +1232,19 @@ type ModelLoader = Box<dyn FnOnce(&Device) -> Result<RuntimeModel> + Send>;
 #[cfg(feature = "pretrained")]
 type StoreFactory = Box<dyn FnOnce() -> burn_store::BurnpackStore + Send>;
 
+#[cfg(feature = "pretrained")]
+fn file_store(path: PathBuf) -> StoreFactory {
+    Box::new(move || burn_store::BurnpackStore::from_file(path))
+}
+
+#[cfg(feature = "pretrained")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    Inference,
+    #[cfg(feature = "onnx")]
+    Export,
+}
+
 /// Native inference artifacts omit the one-to-many heads and the auxiliary mask-training tower.
 #[cfg(feature = "pretrained")]
 fn keep_inference_tensor(path: &str, _container: &str) -> bool {
@@ -1242,11 +1265,20 @@ fn load_burnpack_into<M: burn::module::Module>(
     model: &mut M,
     store: burn_store::BurnpackStore,
 ) -> Result<burn_store::ApplyResult> {
+    apply_burnpack(
+        model,
+        store.with_from_adapter(burn_store::HalfPrecisionAdapter::new()),
+    )
+}
+
+#[cfg(feature = "pretrained")]
+fn apply_burnpack<M: burn::module::Module>(
+    model: &mut M,
+    store: burn_store::BurnpackStore,
+) -> Result<burn_store::ApplyResult> {
     use burn_store::ModuleSnapshot as _;
 
-    let mut store = store
-        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
-        .allow_partial(cfg!(feature = "training"));
+    let mut store = store.allow_partial(cfg!(feature = "training"));
     let result = model.load_from(&mut store)?;
     if result
         .missing
@@ -1256,38 +1288,6 @@ fn load_burnpack_into<M: burn::module::Module>(
         return Err(format!("inference artifact is missing model tensors:\n{result}").into());
     }
     Ok(result)
-}
-
-/// Construct the requested model inside a large-stack worker and load its native Burnpack
-/// artifact from a file path.
-///
-/// Deep module construction overflows the small default main-thread stack on Windows in debug
-/// builds, so the graph is built in the worker thread.
-#[cfg(feature = "pretrained")]
-fn load_model_checkpoint(
-    model_id: ModelId,
-    checkpoint: PathBuf,
-    device: Device,
-    num_classes: usize,
-) -> Result<RuntimeModel> {
-    let factory: StoreFactory = Box::new(move || burn_store::BurnpackStore::from_file(&checkpoint));
-    run_model_loader(model_id, num_classes, factory, device)
-}
-
-/// Construct the requested model and load its native Burnpack artifact from in-memory bytes.
-///
-/// WebAssembly has no filesystem, and embedded hosts keep the artifact resident; both share
-/// this path with the file-backed loader.
-#[cfg(feature = "pretrained")]
-fn load_model_checkpoint_bytes(
-    model_id: ModelId,
-    artifact: burn::tensor::Bytes,
-    device: Device,
-    num_classes: usize,
-) -> Result<RuntimeModel> {
-    let factory: StoreFactory =
-        Box::new(move || burn_store::BurnpackStore::from_bytes(Some(artifact)));
-    run_model_loader(model_id, num_classes, factory, device)
 }
 
 /// Build the graph for `model_id` on `device` and load its weights through a deferred Burnpack
@@ -1301,7 +1301,10 @@ fn run_model_loader(
     num_classes: usize,
     factory: StoreFactory,
     device: Device,
+    mode: LoadMode,
 ) -> Result<RuntimeModel> {
+    use crate::models::PrepareForInference;
+
     macro_rules! load_variant {
         ($config:ty, $variant:path) => {
             move |device: &Device| -> Result<RuntimeModel> {
@@ -1309,6 +1312,22 @@ fn run_model_loader(
                     <$config>::default().init_with_classes(num_classes, device),
                     factory(),
                 )?;
+                Ok($variant(Box::new(model)))
+            }
+        };
+    }
+    macro_rules! prepared {
+        ($config:ty, $variant:path) => {
+            move |device: &Device| -> Result<RuntimeModel> {
+                let model = <$config>::default().init_with_classes(num_classes, device);
+                let model = if mode == LoadMode::Inference {
+                    inference_burnpack::load(model, factory(), device, |model| {
+                        model.prepare_for_inference(model_id.into())
+                    })?
+                } else {
+                    // The ONNX bridge loads these parameters into the original, unfused graph.
+                    load_burnpack(model, factory())?
+                };
                 Ok($variant(Box::new(model)))
             }
         };
@@ -1324,83 +1343,78 @@ fn run_model_loader(
             let model = load_burnpack(constructor(num_classes, device), factory())?;
             Ok(RuntimeModel::Yolox(Box::new(model)))
         }),
-        ModelId::Yolov3TinyU => Box::new(load_variant!(Yolov3TinyConfig, RuntimeModel::Yolov3Tiny)),
-        ModelId::Yolov10N => Box::new(load_variant!(Yolov10NConfig, RuntimeModel::Yolov10N)),
-        ModelId::Yolov10S => Box::new(load_variant!(Yolov10SConfig, RuntimeModel::Yolov10S)),
-        ModelId::Yolov10M => Box::new(load_variant!(Yolov10MConfig, RuntimeModel::Yolov10M)),
-        ModelId::Yolov10B => Box::new(load_variant!(Yolov10BConfig, RuntimeModel::Yolov10B)),
-        ModelId::Yolov10L => Box::new(load_variant!(Yolov10LConfig, RuntimeModel::Yolov10L)),
-        ModelId::Yolov10X => Box::new(load_variant!(Yolov10XConfig, RuntimeModel::Yolov10X)),
-        ModelId::Yolo11N => Box::new(load_variant!(Yolo11NConfig, RuntimeModel::Yolo11N)),
-        ModelId::Yolo11S => Box::new(load_variant!(Yolo11SConfig, RuntimeModel::Yolo11S)),
-        ModelId::Yolo11M => Box::new(load_variant!(Yolo11MConfig, RuntimeModel::Yolo11M)),
-        ModelId::Yolo11L => Box::new(load_variant!(Yolo11LConfig, RuntimeModel::Yolo11L)),
-        ModelId::Yolo11X => Box::new(load_variant!(Yolo11XConfig, RuntimeModel::Yolo11X)),
-        ModelId::Yolo11NSeg => Box::new(load_variant!(Yolo11SegNConfig, RuntimeModel::Yolo11SegN)),
-        ModelId::Yolo11SSeg => Box::new(load_variant!(Yolo11SegSConfig, RuntimeModel::Yolo11SegS)),
-        ModelId::Yolo11MSeg => Box::new(load_variant!(Yolo11SegMConfig, RuntimeModel::Yolo11SegM)),
-        ModelId::Yolo11LSeg => Box::new(load_variant!(Yolo11SegLConfig, RuntimeModel::Yolo11SegL)),
-        ModelId::Yolo11XSeg => Box::new(load_variant!(Yolo11SegXConfig, RuntimeModel::Yolo11SegX)),
+        ModelId::Yolov3TinyU => Box::new(prepared!(Yolov3TinyConfig, RuntimeModel::Yolov3Tiny)),
+        ModelId::Yolov10N => Box::new(prepared!(Yolov10NConfig, RuntimeModel::Yolov10N)),
+        ModelId::Yolov10S => Box::new(prepared!(Yolov10SConfig, RuntimeModel::Yolov10S)),
+        ModelId::Yolov10M => Box::new(prepared!(Yolov10MConfig, RuntimeModel::Yolov10M)),
+        ModelId::Yolov10B => Box::new(prepared!(Yolov10BConfig, RuntimeModel::Yolov10B)),
+        ModelId::Yolov10L => Box::new(prepared!(Yolov10LConfig, RuntimeModel::Yolov10L)),
+        ModelId::Yolov10X => Box::new(prepared!(Yolov10XConfig, RuntimeModel::Yolov10X)),
+        ModelId::Yolo11N => Box::new(prepared!(Yolo11NConfig, RuntimeModel::Yolo11N)),
+        ModelId::Yolo11S => Box::new(prepared!(Yolo11SConfig, RuntimeModel::Yolo11S)),
+        ModelId::Yolo11M => Box::new(prepared!(Yolo11MConfig, RuntimeModel::Yolo11M)),
+        ModelId::Yolo11L => Box::new(prepared!(Yolo11LConfig, RuntimeModel::Yolo11L)),
+        ModelId::Yolo11X => Box::new(prepared!(Yolo11XConfig, RuntimeModel::Yolo11X)),
+        ModelId::Yolo11NSeg => Box::new(prepared!(Yolo11SegNConfig, RuntimeModel::Yolo11SegN)),
+        ModelId::Yolo11SSeg => Box::new(prepared!(Yolo11SegSConfig, RuntimeModel::Yolo11SegS)),
+        ModelId::Yolo11MSeg => Box::new(prepared!(Yolo11SegMConfig, RuntimeModel::Yolo11SegM)),
+        ModelId::Yolo11LSeg => Box::new(prepared!(Yolo11SegLConfig, RuntimeModel::Yolo11SegL)),
+        ModelId::Yolo11XSeg => Box::new(prepared!(Yolo11SegXConfig, RuntimeModel::Yolo11SegX)),
         ModelId::Yolo11NCls => Box::new(load_variant!(Yolo11ClsNConfig, RuntimeModel::Yolo11ClsN)),
         ModelId::Yolo11SCls => Box::new(load_variant!(Yolo11ClsSConfig, RuntimeModel::Yolo11ClsS)),
         ModelId::Yolo11MCls => Box::new(load_variant!(Yolo11ClsMConfig, RuntimeModel::Yolo11ClsM)),
         ModelId::Yolo11LCls => Box::new(load_variant!(Yolo11ClsLConfig, RuntimeModel::Yolo11ClsL)),
         ModelId::Yolo11XCls => Box::new(load_variant!(Yolo11ClsXConfig, RuntimeModel::Yolo11ClsX)),
-        ModelId::Yolov8N => Box::new(load_variant!(Yolov8NConfig, RuntimeModel::Yolov8N)),
-        ModelId::Yolov8S => Box::new(load_variant!(Yolov8SConfig, RuntimeModel::Yolov8S)),
-        ModelId::Yolov8M => Box::new(load_variant!(Yolov8MConfig, RuntimeModel::Yolov8M)),
-        ModelId::Yolov8L => Box::new(load_variant!(Yolov8LConfig, RuntimeModel::Yolov8L)),
-        ModelId::Yolov8X => Box::new(load_variant!(Yolov8XConfig, RuntimeModel::Yolov8X)),
-        ModelId::Yolov8NSeg => Box::new(load_variant!(Yolov8SegNConfig, RuntimeModel::Yolov8SegN)),
-        ModelId::Yolov8SSeg => Box::new(load_variant!(Yolov8SegSConfig, RuntimeModel::Yolov8SegS)),
-        ModelId::Yolov8MSeg => Box::new(load_variant!(Yolov8SegMConfig, RuntimeModel::Yolov8SegM)),
-        ModelId::Yolov8LSeg => Box::new(load_variant!(Yolov8SegLConfig, RuntimeModel::Yolov8SegL)),
-        ModelId::Yolov8XSeg => Box::new(load_variant!(Yolov8SegXConfig, RuntimeModel::Yolov8SegX)),
+        ModelId::Yolov8N => Box::new(prepared!(Yolov8NConfig, RuntimeModel::Yolov8N)),
+        ModelId::Yolov8S => Box::new(prepared!(Yolov8SConfig, RuntimeModel::Yolov8S)),
+        ModelId::Yolov8M => Box::new(prepared!(Yolov8MConfig, RuntimeModel::Yolov8M)),
+        ModelId::Yolov8L => Box::new(prepared!(Yolov8LConfig, RuntimeModel::Yolov8L)),
+        ModelId::Yolov8X => Box::new(prepared!(Yolov8XConfig, RuntimeModel::Yolov8X)),
+        ModelId::Yolov8NSeg => Box::new(prepared!(Yolov8SegNConfig, RuntimeModel::Yolov8SegN)),
+        ModelId::Yolov8SSeg => Box::new(prepared!(Yolov8SegSConfig, RuntimeModel::Yolov8SegS)),
+        ModelId::Yolov8MSeg => Box::new(prepared!(Yolov8SegMConfig, RuntimeModel::Yolov8SegM)),
+        ModelId::Yolov8LSeg => Box::new(prepared!(Yolov8SegLConfig, RuntimeModel::Yolov8SegL)),
+        ModelId::Yolov8XSeg => Box::new(prepared!(Yolov8SegXConfig, RuntimeModel::Yolov8SegX)),
         ModelId::Yolov8NCls => Box::new(load_variant!(Yolov8ClsNConfig, RuntimeModel::Yolov8ClsN)),
         ModelId::Yolov8SCls => Box::new(load_variant!(Yolov8ClsSConfig, RuntimeModel::Yolov8ClsS)),
         ModelId::Yolov8MCls => Box::new(load_variant!(Yolov8ClsMConfig, RuntimeModel::Yolov8ClsM)),
         ModelId::Yolov8LCls => Box::new(load_variant!(Yolov8ClsLConfig, RuntimeModel::Yolov8ClsL)),
         ModelId::Yolov8XCls => Box::new(load_variant!(Yolov8ClsXConfig, RuntimeModel::Yolov8ClsX)),
-        ModelId::Yolo12N => Box::new(load_variant!(Yolo12NConfig, RuntimeModel::Yolo12N)),
-        ModelId::Yolo12S => Box::new(load_variant!(Yolo12SConfig, RuntimeModel::Yolo12S)),
-        ModelId::Yolo12M => Box::new(load_variant!(Yolo12MConfig, RuntimeModel::Yolo12M)),
-        ModelId::Yolo12L => Box::new(load_variant!(Yolo12LConfig, RuntimeModel::Yolo12L)),
-        ModelId::Yolo12X => Box::new(load_variant!(Yolo12XConfig, RuntimeModel::Yolo12X)),
-        ModelId::Yolo26N => Box::new(load_variant!(Yolo26NConfig, RuntimeModel::Yolo26N)),
-        ModelId::Yolo26S => Box::new(load_variant!(Yolo26SConfig, RuntimeModel::Yolo26S)),
-        ModelId::Yolo26M => Box::new(load_variant!(Yolo26MConfig, RuntimeModel::Yolo26M)),
-        ModelId::Yolo26L => Box::new(load_variant!(Yolo26LConfig, RuntimeModel::Yolo26L)),
-        ModelId::Yolo26X => Box::new(load_variant!(Yolo26XConfig, RuntimeModel::Yolo26X)),
-        ModelId::Yolo26NSeg => Box::new(load_variant!(Yolo26SegNConfig, RuntimeModel::Yolo26SegN)),
-        ModelId::Yolo26SSeg => Box::new(load_variant!(Yolo26SegSConfig, RuntimeModel::Yolo26SegS)),
-        ModelId::Yolo26MSeg => Box::new(load_variant!(Yolo26SegMConfig, RuntimeModel::Yolo26SegM)),
-        ModelId::Yolo26LSeg => Box::new(load_variant!(Yolo26SegLConfig, RuntimeModel::Yolo26SegL)),
-        ModelId::Yolo26XSeg => Box::new(load_variant!(Yolo26SegXConfig, RuntimeModel::Yolo26SegX)),
-        ModelId::Yolo26NSem => Box::new(load_variant!(Yolo26SemNConfig, RuntimeModel::Yolo26SemN)),
-        ModelId::Yolo26SSem => Box::new(load_variant!(Yolo26SemSConfig, RuntimeModel::Yolo26SemS)),
-        ModelId::Yolo26MSem => Box::new(load_variant!(Yolo26SemMConfig, RuntimeModel::Yolo26SemM)),
-        ModelId::Yolo26LSem => Box::new(load_variant!(Yolo26SemLConfig, RuntimeModel::Yolo26SemL)),
-        ModelId::Yolo26XSem => Box::new(load_variant!(Yolo26SemXConfig, RuntimeModel::Yolo26SemX)),
-        ModelId::Yolo26NDepth => Box::new(load_variant!(
-            Yolo26DepthNConfig,
-            RuntimeModel::Yolo26DepthN
-        )),
-        ModelId::Yolo26SDepth => Box::new(load_variant!(
-            Yolo26DepthSConfig,
-            RuntimeModel::Yolo26DepthS
-        )),
-        ModelId::Yolo26MDepth => Box::new(load_variant!(
-            Yolo26DepthMConfig,
-            RuntimeModel::Yolo26DepthM
-        )),
-        ModelId::Yolo26LDepth => Box::new(load_variant!(
-            Yolo26DepthLConfig,
-            RuntimeModel::Yolo26DepthL
-        )),
-        ModelId::Yolo26XDepth => Box::new(load_variant!(
-            Yolo26DepthXConfig,
-            RuntimeModel::Yolo26DepthX
-        )),
+        ModelId::Yolo12N => Box::new(prepared!(Yolo12NConfig, RuntimeModel::Yolo12N)),
+        ModelId::Yolo12S => Box::new(prepared!(Yolo12SConfig, RuntimeModel::Yolo12S)),
+        ModelId::Yolo12M => Box::new(prepared!(Yolo12MConfig, RuntimeModel::Yolo12M)),
+        ModelId::Yolo12L => Box::new(prepared!(Yolo12LConfig, RuntimeModel::Yolo12L)),
+        ModelId::Yolo12X => Box::new(prepared!(Yolo12XConfig, RuntimeModel::Yolo12X)),
+        ModelId::Yolo26N => Box::new(prepared!(Yolo26NConfig, RuntimeModel::Yolo26N)),
+        ModelId::Yolo26S => Box::new(prepared!(Yolo26SConfig, RuntimeModel::Yolo26S)),
+        ModelId::Yolo26M => Box::new(prepared!(Yolo26MConfig, RuntimeModel::Yolo26M)),
+        ModelId::Yolo26L => Box::new(prepared!(Yolo26LConfig, RuntimeModel::Yolo26L)),
+        ModelId::Yolo26X => Box::new(prepared!(Yolo26XConfig, RuntimeModel::Yolo26X)),
+        ModelId::Yolo26NSeg => Box::new(prepared!(Yolo26SegNConfig, RuntimeModel::Yolo26SegN)),
+        ModelId::Yolo26SSeg => Box::new(prepared!(Yolo26SegSConfig, RuntimeModel::Yolo26SegS)),
+        ModelId::Yolo26MSeg => Box::new(prepared!(Yolo26SegMConfig, RuntimeModel::Yolo26SegM)),
+        ModelId::Yolo26LSeg => Box::new(prepared!(Yolo26SegLConfig, RuntimeModel::Yolo26SegL)),
+        ModelId::Yolo26XSeg => Box::new(prepared!(Yolo26SegXConfig, RuntimeModel::Yolo26SegX)),
+        ModelId::Yolo26NSem => Box::new(prepared!(Yolo26SemNConfig, RuntimeModel::Yolo26SemN)),
+        ModelId::Yolo26SSem => Box::new(prepared!(Yolo26SemSConfig, RuntimeModel::Yolo26SemS)),
+        ModelId::Yolo26MSem => Box::new(prepared!(Yolo26SemMConfig, RuntimeModel::Yolo26SemM)),
+        ModelId::Yolo26LSem => Box::new(prepared!(Yolo26SemLConfig, RuntimeModel::Yolo26SemL)),
+        ModelId::Yolo26XSem => Box::new(prepared!(Yolo26SemXConfig, RuntimeModel::Yolo26SemX)),
+        ModelId::Yolo26NDepth => {
+            Box::new(prepared!(Yolo26DepthNConfig, RuntimeModel::Yolo26DepthN))
+        }
+        ModelId::Yolo26SDepth => {
+            Box::new(prepared!(Yolo26DepthSConfig, RuntimeModel::Yolo26DepthS))
+        }
+        ModelId::Yolo26MDepth => {
+            Box::new(prepared!(Yolo26DepthMConfig, RuntimeModel::Yolo26DepthM))
+        }
+        ModelId::Yolo26LDepth => {
+            Box::new(prepared!(Yolo26DepthLConfig, RuntimeModel::Yolo26DepthL))
+        }
+        ModelId::Yolo26XDepth => {
+            Box::new(prepared!(Yolo26DepthXConfig, RuntimeModel::Yolo26DepthX))
+        }
         ModelId::Yolo26NCls => Box::new(load_variant!(Yolo26ClsNConfig, RuntimeModel::Yolo26ClsN)),
         ModelId::Yolo26SCls => Box::new(load_variant!(Yolo26ClsSConfig, RuntimeModel::Yolo26ClsS)),
         ModelId::Yolo26MCls => Box::new(load_variant!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
@@ -1411,10 +1425,16 @@ fn run_model_loader(
     // and runs on the calling stack.
     #[cfg(not(target_arch = "wasm32"))]
     let model = {
+        let load = move || loader(&device);
+        #[cfg(feature = "gpu")]
+        let load = {
+            let stream = burn_fusion::custom::StreamId::current();
+            move || stream.executes(load)
+        };
         let worker = std::thread::Builder::new()
             .name("montgomery-model-loader".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || loader(&device))?;
+            .spawn(load)?;
         // `join` wraps the loader's own Result, hence the doubled `?`.
         worker
             .join()
@@ -1442,7 +1462,7 @@ fn yolox_constructor(model_id: ModelId) -> fn(usize, &Device) -> Yolox {
 
 /// Uniform end-to-end detection entry point shared by every YOLOv10/YOLO26 scale variant, so the
 /// runtime can dispatch to any of them without naming the concrete scale type.
-trait EndToEndDetector {
+pub(crate) trait EndToEndDetector {
     fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>);
 }
 
@@ -1501,7 +1521,7 @@ impl_end_to_end_classifier!(yolo11: [Yolo11ClsN, Yolo11ClsS, Yolo11ClsM, Yolo11C
 impl_end_to_end_classifier!(yolov8: [Yolov8ClsN, Yolov8ClsS, Yolov8ClsM, Yolov8ClsL, Yolov8ClsX]);
 
 /// Uniform classic-detection entry point shared by every NMS-based detector family.
-trait ClassicDetector {
+pub(crate) trait ClassicDetector {
     fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>);
 }
 
@@ -1555,6 +1575,7 @@ impl<M: ClassicDetector> ClassicDetector for Box<M> {
 ///
 /// Implementations normalize family-specific head layouts to center-size boxes and per-class
 /// detection scores before feeding the generic class-aware NMS helper.
+#[cfg(all(test, feature = "pretrained"))]
 fn run_classic_detections(
     model: &impl ClassicDetector,
     input: Tensor<4>,
@@ -1568,13 +1589,18 @@ fn run_classic_detections(
 /// Uniform classic instance-segmentation entry point shared by the YOLO11-seg and YOLOv8-seg
 /// scale variants, so the runtime can dispatch to any of them without naming the concrete scale
 /// type.
-pub(crate) trait ClassicSegmenter {
+pub(crate) trait ClassicSegmenter: ClassicDetector {
     fn segment(&self, input: Tensor<4>) -> crate::models::yolo11::SegmentOutput;
 }
 
 macro_rules! impl_classic_segmenter {
     ($family:ident: [$($model:ident),+ $(,)?]) => {
         $(
+            impl ClassicDetector for crate::models::$family::$model {
+                fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
+                    self.forward_boxes(input)
+                }
+            }
             impl ClassicSegmenter for crate::models::$family::$model {
                 fn segment(&self, input: Tensor<4>) -> crate::models::yolo11::SegmentOutput {
                     self.forward(input)
@@ -1595,13 +1621,18 @@ impl<M: ClassicSegmenter> ClassicSegmenter for Box<M> {
 
 /// Uniform end-to-end instance-segmentation entry point shared by the YOLO26-seg scale variants,
 /// so the runtime can dispatch to any of them without naming the concrete scale type.
-pub(crate) trait EndToEndSegmenter {
+pub(crate) trait EndToEndSegmenter: EndToEndDetector {
     fn segment(&self, input: Tensor<4>) -> crate::models::yolo26::segmentation::SegmentOutput;
 }
 
 macro_rules! impl_end_to_end_segmenter {
     ($family:ident: [$($model:ident),+ $(,)?]) => {
         $(
+            impl EndToEndDetector for crate::models::$family::$model {
+                fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
+                    self.forward_boxes(input)
+                }
+            }
             impl EndToEndSegmenter for crate::models::$family::$model {
                 fn segment(
                     &self,
@@ -1622,39 +1653,6 @@ impl<M: EndToEndSegmenter> EndToEndSegmenter for Box<M> {
     }
 }
 
-/// Uniform semantic-segmentation entry point shared by the YOLO26-sem scale variants, so the
-/// runtime can dispatch to any of them without naming the concrete scale type.
-pub(crate) trait SemanticSegmenter {
-    fn segment_semantic(&self, input: Tensor<4>)
-    -> crate::models::yolo26::semantic::SemanticOutput;
-}
-
-macro_rules! impl_semantic_segmenter {
-    ($family:ident: [$($model:ident),+ $(,)?]) => {
-        $(
-            impl SemanticSegmenter for crate::models::$family::$model {
-                fn segment_semantic(
-                    &self,
-                    input: Tensor<4>,
-                ) -> crate::models::yolo26::semantic::SemanticOutput {
-                    self.forward(input)
-                }
-            }
-        )+
-    };
-}
-
-impl_semantic_segmenter!(yolo26: [Yolo26SemN, Yolo26SemS, Yolo26SemM, Yolo26SemL, Yolo26SemX]);
-
-impl<M: SemanticSegmenter> SemanticSegmenter for Box<M> {
-    fn segment_semantic(
-        &self,
-        input: Tensor<4>,
-    ) -> crate::models::yolo26::semantic::SemanticOutput {
-        (**self).segment_semantic(input)
-    }
-}
-
 /// Host-synced semantic logits for one batch-1 image, in `[class, height, width]` order.
 pub(crate) struct SemanticLogitsCpu {
     pub num_classes: usize,
@@ -1663,220 +1661,131 @@ pub(crate) struct SemanticLogitsCpu {
     pub data: Vec<f32>,
 }
 
-/// Run a semantic model and synchronize its stride-8 logits to the host.
-pub(crate) fn run_semantic_segmentation(
-    model: &impl SemanticSegmenter,
-    input: Tensor<4>,
-) -> SemanticLogitsCpu {
-    let output = model.segment_semantic(input);
-    let [batch, num_classes, height, width] = output.logits.dims();
-    assert_eq!(batch, 1, "batch-1 inference only");
-    let data: Vec<f32> = output
-        .logits
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    SemanticLogitsCpu {
-        num_classes,
-        width,
-        height,
-        data,
+fn source_crop(prepared: &LetterboxedImage, [canvas_w, canvas_h]: [usize; 2]) -> [usize; 4] {
+    let (source_w, source_h) = prepared.source_dimensions();
+    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
+    let left = (pad_x as usize).min(canvas_w - 1);
+    let top = (pad_y as usize).min(canvas_h - 1);
+    let width = ((source_w as f32 * scale).round() as usize).clamp(1, canvas_w - left);
+    let height = ((source_h as f32 * scale).round() as usize).clamp(1, canvas_h - top);
+    [left, top, width, height]
+}
+
+#[derive(Clone, Copy)]
+struct LinearSample {
+    lo: usize,
+    hi: usize,
+    fraction: f32,
+}
+
+/// Half-pixel centers, clamped within the crop before adding its integer canvas offset.
+fn linear_samples(input: usize, offset: usize, extent: usize, output: usize) -> Vec<LinearSample> {
+    let scale = extent as f32 / output.max(1) as f32;
+    (0..output)
+        .map(|i| {
+            let x =
+                ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, (extent - 1) as f32) + offset as f32;
+            let lo = x as usize;
+            LinearSample {
+                lo,
+                hi: (lo + 1).min(input - 1),
+                fraction: x - lo as f32,
+            }
+        })
+        .collect()
+}
+
+fn bilinear_row(top: &[f32], bottom: &[f32], xs: &[LinearSample], fy: f32, row: &mut [f32]) {
+    for (out, x) in row.iter_mut().zip(xs) {
+        let a = top[x.lo] * (1.0 - x.fraction) + top[x.hi] * x.fraction;
+        let b = bottom[x.lo] * (1.0 - x.fraction) + bottom[x.hi] * x.fraction;
+        *out = a * (1.0 - fy) + b * fy;
     }
 }
 
-/// Bilinearly upsample one class plane with `align_corners = false` half-pixel centers.
-///
-/// Matches `F.interpolate(..., mode="bilinear", align_corners=False)`: sample coordinate
-/// `(dst + 0.5) * (src / dst) - 0.5`, clamped to the source grid.
-fn bilinear_upsample_plane(
-    plane: &[f32],
-    source_width: usize,
-    source_height: usize,
-    target_width: usize,
-    target_height: usize,
-) -> Vec<f32> {
-    debug_assert_eq!(plane.len(), source_width * source_height);
-    let scale_x = source_width as f32 / target_width.max(1) as f32;
-    let scale_y = source_height as f32 / target_height.max(1) as f32;
-    let max_x = source_width as f32 - 1.0;
-    let max_y = source_height as f32 - 1.0;
-
-    // Precompute the horizontal sampling tiles once; rows reuse the same pattern.
-    let mut x0_table = Vec::with_capacity(target_width);
-    let mut x1_table = Vec::with_capacity(target_width);
-    let mut lambda_x_table = Vec::with_capacity(target_width);
-    for x in 0..target_width {
-        let source_x = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
-        let x0 = source_x.floor() as usize;
-        let x1 = (x0 + 1).min(source_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        lambda_x_table.push(source_x - x0 as f32);
-    }
-
-    let mut output = vec![0.0_f32; target_width * target_height];
-    for y in 0..target_height {
-        let source_y = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
-        let y0 = source_y.floor() as usize;
-        let y1 = (y0 + 1).min(source_height - 1);
-        let lambda_y = source_y - y0 as f32;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row0 = y0 * source_width;
-        let row1 = y1 * source_width;
-        for (x, (&x0, (&x1, &lambda_x))) in x0_table
-            .iter()
-            .zip(x1_table.iter().zip(lambda_x_table.iter()))
-            .enumerate()
-        {
-            let inv_lambda_x = 1.0 - lambda_x;
-            let top = plane[row0 + x0] * inv_lambda_x + plane[row0 + x1] * lambda_x;
-            let bottom = plane[row1 + x0] * inv_lambda_x + plane[row1 + x1] * lambda_x;
-            output[y * target_width + x] = top * inv_lambda_y + bottom * lambda_y;
+/// Upsample class planes to the canvas, then crop and resize them to the source image.
+/// Two adjacent canvas rows suffice for the second bilinear interpolation.
+fn source_map_rows(
+    planes: &[f32],
+    [width, height]: [usize; 2],
+    [canvas_w, canvas_h]: [usize; 2],
+    prepared: &LetterboxedImage,
+    mut visit: impl FnMut(usize, usize, &[f32]),
+) {
+    let (source_w, source_h) = prepared.source_dimensions();
+    let [left, top, crop_w, crop_h] = source_crop(prepared, [canvas_w, canvas_h]);
+    let canvas_x = linear_samples(width, 0, width, canvas_w);
+    let canvas_y = linear_samples(height, 0, height, canvas_h);
+    let source_x = linear_samples(canvas_w, left, crop_w, source_w as usize);
+    let source_y = linear_samples(canvas_h, top, crop_h, source_h as usize);
+    let plane_len = width * height;
+    let classes = planes.len() / plane_len;
+    let mut cached_y = [None; 2];
+    let mut canvas_rows = [(); 2].map(|_| vec![0.0; classes * canvas_w]);
+    let mut result = vec![0.0; source_w as usize];
+    for (y, sy) in source_y.iter().enumerate() {
+        for cy in [sy.lo, sy.hi] {
+            // Adjacent rows use opposite slots. Repeated and clamped rows reuse their slot.
+            let slot = cy % 2;
+            if cached_y[slot] != Some(cy) {
+                let sample = canvas_y[cy];
+                for (plane, row) in planes
+                    .chunks_exact(plane_len)
+                    .zip(canvas_rows[slot].chunks_exact_mut(canvas_w))
+                {
+                    let top = &plane[sample.lo * width..][..width];
+                    let bottom = &plane[sample.hi * width..][..width];
+                    bilinear_row(top, bottom, &canvas_x, sample.fraction, row);
+                }
+                cached_y[slot] = Some(cy);
+            }
+        }
+        let top = canvas_rows[sy.lo % 2].chunks_exact(canvas_w);
+        let bottom = canvas_rows[sy.hi % 2].chunks_exact(canvas_w);
+        for (class, (a, b)) in top.zip(bottom).enumerate() {
+            bilinear_row(a, b, &source_x, sy.fraction, &mut result);
+            visit(y, class, &result);
         }
     }
-    output
 }
 
-/// Map stride-8 semantic logits to a source-image class map.
-///
-/// Mirrors Ultralytics' `SemanticSegmentationPredictor.postprocess` step for step: bilinearly
-/// upsample the logits to the letterboxed canvas (`align_corners = false`), crop the
-/// letterbox padding, bilinearly resize the crop to the source image (Ultralytics'
-/// `scale_masks`), and take the per-pixel argmax. The crop inverts this run's retained
-/// letterbox geometry, so it stays consistent with the canvas the model actually saw.
 fn source_semantic_mask(
     logits: &SemanticLogitsCpu,
     canvas_width: usize,
     canvas_height: usize,
     prepared: &LetterboxedImage,
 ) -> SemanticMask {
-    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-    let (source_width, source_height) = prepared.source_dimensions();
-    let (logits_width, logits_height) = (logits.width, logits.height);
-    let num_classes = logits.num_classes;
-    debug_assert!(logits_width > 0 && logits_height > 0 && num_classes > 0);
-
-    // The placed-image window inside the canvas, recomputed exactly like the letterbox
-    // constructor: rounded resized dims at the centered padding offset.
-    let resized_width = (source_width as f32 * scale).round() as usize;
-    let resized_height = (source_height as f32 * scale).round() as usize;
-    let left = (pad_x as usize).min(canvas_width);
-    let top = (pad_y as usize).min(canvas_height);
-    let right = (left + resized_width).min(canvas_width);
-    let bottom = (top + resized_height).min(canvas_height);
-    let crop_width = right.saturating_sub(left).max(1);
-    let crop_height = bottom.saturating_sub(top).max(1);
-
-    // Step 1: upsample every class plane to the canvas. One transient float field per
-    // class; freed before return.
-    let plane = logits_width * logits_height;
-    let canvas_plane = canvas_width * canvas_height;
-    let mut canvas = vec![0.0_f32; num_classes * canvas_plane];
-    for class in 0..num_classes {
-        let upsampled = bilinear_upsample_plane(
-            &logits.data[class * plane..(class + 1) * plane],
-            logits_width,
-            logits_height,
-            canvas_width,
-            canvas_height,
-        );
-        canvas[class * canvas_plane..(class + 1) * canvas_plane].copy_from_slice(&upsampled);
-    }
-
-    // Steps 2+3: resample the crop to source resolution and argmax, fused per pixel so no
-    // second full-tensor materialization is needed.
-    let slope_x = crop_width as f32 / source_width.max(1) as f32;
-    let slope_y = crop_height as f32 / source_height.max(1) as f32;
-    let max_crop_x = crop_width as f32 - 1.0;
-    let max_crop_y = crop_height as f32 - 1.0;
-    // Precompute the horizontal sampling tiles once; rows reuse the same pattern.
-    let mut x0_table = Vec::with_capacity(source_width as usize);
-    let mut x1_table = Vec::with_capacity(source_width as usize);
-    let mut lambda_x_table = Vec::with_capacity(source_width as usize);
-    for x in 0..source_width {
-        let crop_x = ((x as f32 + 0.5) * slope_x - 0.5).clamp(0.0, max_crop_x);
-        let canvas_x = crop_x + left as f32;
-        let x0 = canvas_x.floor() as usize;
-        let x1 = (x0 + 1).min(canvas_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        lambda_x_table.push(canvas_x - x0 as f32);
-    }
-
-    let mut data = vec![0_u32; source_width as usize * source_height as usize];
-    for y in 0..source_height {
-        // Source -> crop affine with half-pixel centers, then shifted into canvas frame.
-        let crop_y = ((y as f32 + 0.5) * slope_y - 0.5).clamp(0.0, max_crop_y);
-        let canvas_y = crop_y + top as f32;
-        let y0 = canvas_y.floor() as usize;
-        let y1 = (y0 + 1).min(canvas_height - 1);
-        let lambda_y = canvas_y - y0 as f32;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row0 = y0 * canvas_width;
-        let row1 = y1 * canvas_width;
-        for (x, (&x0, (&x1, &lambda_x))) in x0_table
-            .iter()
-            .zip(x1_table.iter().zip(lambda_x_table.iter()))
-            .enumerate()
-        {
-            let inv_lambda_x = 1.0 - lambda_x;
-            let mut best_class = 0_u32;
-            let mut best_logit = f32::NEG_INFINITY;
-            for class in 0..num_classes {
-                let base = class * canvas_plane;
-                let top_value =
-                    canvas[base + row0 + x0] * inv_lambda_x + canvas[base + row0 + x1] * lambda_x;
-                let bottom_value =
-                    canvas[base + row1 + x0] * inv_lambda_x + canvas[base + row1 + x1] * lambda_x;
-                let logit = top_value * inv_lambda_y + bottom_value * lambda_y;
-                if logit > best_logit {
-                    best_logit = logit;
-                    best_class = class as u32;
+    let (width, height) = prepared.source_dimensions();
+    let mut data = vec![0; width as usize * height as usize];
+    let mut best = vec![f32::NEG_INFINITY; width as usize];
+    source_map_rows(
+        &logits.data,
+        [logits.width, logits.height],
+        [canvas_width, canvas_height],
+        prepared,
+        |y, class, values| {
+            let labels = &mut data[y * width as usize..][..width as usize];
+            if logits.num_classes == 1 {
+                for (label, &logit) in labels.iter_mut().zip(values) {
+                    *label = u32::from(logit > 0.0);
                 }
-            }
-            // A single-class map thresholds at zero like Ultralytics' `gt(0)`; argmax over
-            // one class would always return zero.
-            data[y as usize * source_width as usize + x] = if num_classes == 1 {
-                u32::from(best_logit > 0.0)
             } else {
-                best_class
-            };
-        }
-    }
-    SemanticMask {
-        width: source_width,
-        height: source_height,
-        data,
-    }
-}
-
-/// Uniform depth-estimation entry point shared by the YOLO26-depth scale variants, so the
-/// runtime can dispatch to any of them without naming the concrete scale type.
-pub(crate) trait DepthEstimator {
-    fn estimate_depth(&self, input: Tensor<4>) -> crate::models::yolo26::depth::DepthOutput;
-}
-
-macro_rules! impl_depth_estimator {
-    ($family:ident: [$($model:ident),+ $(,)?]) => {
-        $(
-            impl DepthEstimator for crate::models::$family::$model {
-                fn estimate_depth(
-                    &self,
-                    input: Tensor<4>,
-                ) -> crate::models::yolo26::depth::DepthOutput {
-                    self.forward(input)
+                if class == 0 {
+                    best.fill(f32::NEG_INFINITY);
+                }
+                for ((label, max), &logit) in labels.iter_mut().zip(&mut best).zip(values) {
+                    if logit > *max {
+                        *label = class as u32;
+                        *max = logit;
+                    }
                 }
             }
-        )+
-    };
-}
-
-impl_depth_estimator!(yolo26: [Yolo26DepthN, Yolo26DepthS, Yolo26DepthM, Yolo26DepthL, Yolo26DepthX]);
-
-impl<M: DepthEstimator> DepthEstimator for Box<M> {
-    fn estimate_depth(&self, input: Tensor<4>) -> crate::models::yolo26::depth::DepthOutput {
-        (**self).estimate_depth(input)
+        },
+    );
+    SemanticMask {
+        width,
+        height,
+        data,
     }
 }
 
@@ -1885,25 +1794,6 @@ pub(crate) struct DepthMapCpu {
     pub width: usize,
     pub height: usize,
     pub data: Vec<f32>,
-}
-
-/// Run a depth model and synchronize its stride-4 depth map to the host.
-pub(crate) fn run_depth_estimation(model: &impl DepthEstimator, input: Tensor<4>) -> DepthMapCpu {
-    let output = model.estimate_depth(input);
-    let [batch, channels, height, width] = output.depth.dims();
-    assert_eq!(batch, 1, "batch-1 inference only");
-    assert_eq!(channels, 1, "single depth channel");
-    let data: Vec<f32> = output
-        .depth
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    DepthMapCpu {
-        width,
-        height,
-        data,
-    }
 }
 
 /// Map stride-4 depth to a source-image depth map in meters.
@@ -1918,70 +1808,18 @@ fn source_depth_map(
     canvas_height: usize,
     prepared: &LetterboxedImage,
 ) -> DepthMap {
-    // Step 1: upsample the single plane to the canvas.
-    let canvas = bilinear_upsample_plane(
+    let (width, height) = prepared.source_dimensions();
+    let mut data = vec![0.0; width as usize * height as usize];
+    source_map_rows(
         &depth.data,
-        depth.width,
-        depth.height,
-        canvas_width,
-        canvas_height,
+        [depth.width, depth.height],
+        [canvas_width, canvas_height],
+        prepared,
+        |y, _, row| data[y * width as usize..][..width as usize].copy_from_slice(row),
     );
-
-    // Step 2+3: resample the padded crop to source resolution, reusing the exact geometry
-    // the semantic path inverts (same letterbox, same placed-image window).
-    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-    let (source_width, source_height) = prepared.source_dimensions();
-    let resized_width = (source_width as f32 * scale).round() as usize;
-    let resized_height = (source_height as f32 * scale).round() as usize;
-    let left = (pad_x as usize).min(canvas_width);
-    let top = (pad_y as usize).min(canvas_height);
-    let right = (left + resized_width).min(canvas_width);
-    let bottom = (top + resized_height).min(canvas_height);
-    let crop_width = right.saturating_sub(left).max(1);
-    let crop_height = bottom.saturating_sub(top).max(1);
-
-    let slope_x = crop_width as f32 / source_width.max(1) as f32;
-    let slope_y = crop_height as f32 / source_height.max(1) as f32;
-    let max_crop_x = crop_width as f32 - 1.0;
-    let max_crop_y = crop_height as f32 - 1.0;
-    let mut x0_table = Vec::with_capacity(source_width as usize);
-    let mut x1_table = Vec::with_capacity(source_width as usize);
-    let mut lambda_x_table = Vec::with_capacity(source_width as usize);
-    for x in 0..source_width {
-        let crop_x = ((x as f32 + 0.5) * slope_x - 0.5).clamp(0.0, max_crop_x);
-        let canvas_x = crop_x + left as f32;
-        let x0 = canvas_x.floor() as usize;
-        let x1 = (x0 + 1).min(canvas_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        lambda_x_table.push(canvas_x - x0 as f32);
-    }
-
-    let mut data = vec![0.0_f32; source_width as usize * source_height as usize];
-    for y in 0..source_height {
-        let crop_y = ((y as f32 + 0.5) * slope_y - 0.5).clamp(0.0, max_crop_y);
-        let canvas_y = crop_y + top as f32;
-        let y0 = canvas_y.floor() as usize;
-        let y1 = (y0 + 1).min(canvas_height - 1);
-        let lambda_y = canvas_y - y0 as f32;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row0 = y0 * canvas_width;
-        let row1 = y1 * canvas_width;
-        for (x, (&x0, (&x1, &lambda_x))) in x0_table
-            .iter()
-            .zip(x1_table.iter().zip(lambda_x_table.iter()))
-            .enumerate()
-        {
-            let inv_lambda_x = 1.0 - lambda_x;
-            let top_value = canvas[row0 + x0] * inv_lambda_x + canvas[row0 + x1] * lambda_x;
-            let bottom_value = canvas[row1 + x0] * inv_lambda_x + canvas[row1 + x1] * lambda_x;
-            data[y as usize * source_width as usize + x] =
-                top_value * inv_lambda_y + bottom_value * lambda_y;
-        }
-    }
     DepthMap {
-        width: source_width,
-        height: source_height,
+        width,
+        height,
         data,
     }
 }
@@ -1993,102 +1831,43 @@ fn source_depth_map(
 /// (anchor, class) pairs among them, and finally the confidence filter is applied, with no
 /// non-maximum suppression. The surviving anchors' raw mask coefficients ride along in
 /// [`SegmentationOutputCpu`] for the shared mask assembly.
+#[cfg(feature = "training")]
 pub(crate) fn run_end_to_end_segmentations(
     model: &impl EndToEndSegmenter,
     input: Tensor<4>,
     max_detections: usize,
     confidence_threshold: f32,
 ) -> SegmentationOutputCpu {
-    let output = model.segment(input);
+    decode_end_to_end_segmentation(model.segment(input), max_detections, confidence_threshold)
+}
+
+pub(crate) fn decode_end_to_end_segmentation(
+    output: crate::models::yolo26::segmentation::SegmentOutput,
+    max_detections: usize,
+    confidence_threshold: f32,
+) -> SegmentationOutputCpu {
     let [_, proto_channels, proto_height, proto_width] = output.prototypes.dims();
     let [_, _, anchors] = output.coefficients.dims();
-    let [batch, anchors_scores, num_classes] = output.decoded.scores.dims();
+    let [batch, anchors_scores, _] = output.decoded.scores.dims();
     assert_eq!(anchors, anchors_scores, "head anchor mismatch");
     assert_eq!(batch, 1, "batch-1 inference only");
 
-    let boxes: Vec<f32> = output
-        .decoded
-        .boxes
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    let scores: Vec<f32> = output
-        .decoded
-        .scores
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    let coefficients: Vec<f32> = output
-        .coefficients
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    let prototypes: Vec<f32> = output
-        .prototypes
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-
-    // Two-stage top-k exactly like `end2end_topk_detections`, with anchor indices kept so the
-    // mask coefficients of every survivor can be gathered.
-    let keep = max_detections.min(anchors);
-    let mut best_scores = Vec::with_capacity(anchors);
-    for anchor in 0..anchors {
-        let row = &scores[anchor * num_classes..(anchor + 1) * num_classes];
-        let mut best = f32::NEG_INFINITY;
-        for &score in row {
-            if score > best {
-                best = score;
-            }
-        }
-        best_scores.push(best);
-    }
-    let mut anchor_order: Vec<usize> = (0..anchors)
-        .filter(|&anchor| best_scores[anchor] >= confidence_threshold)
-        .collect();
-    if anchor_order.len() > keep {
-        anchor_order
-            .select_nth_unstable_by(keep, |&a, &b| best_scores[b].total_cmp(&best_scores[a]));
-        anchor_order.truncate(keep);
-    }
-    anchor_order.sort_unstable_by(|&a, &b| best_scores[b].total_cmp(&best_scores[a]));
-
-    let mut candidates = Vec::with_capacity(anchor_order.len() * num_classes.min(8));
-    for (selected_index, &anchor) in anchor_order.iter().enumerate() {
-        let base = anchor * num_classes;
-        for class in 0..num_classes {
-            let score = scores[base + class];
-            if score >= confidence_threshold {
-                candidates.push((score, selected_index, class));
-            }
-        }
-    }
-    if candidates.len() > keep {
-        candidates.select_nth_unstable_by(keep, |a, b| b.0.total_cmp(&a.0));
-        candidates.truncate(keep);
-    }
-    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-
-    let mut survivors = Vec::with_capacity(candidates.len());
-    for (score, selected_index, class) in candidates {
-        let anchor = anchor_order[selected_index];
-        let bbox = &boxes[anchor * 4..anchor * 4 + 4];
-        survivors.push(SegmentationCandidate {
-            bbox: BoundingBox {
-                xmin: bbox[0],
-                ymin: bbox[1],
-                xmax: bbox[2],
-                ymax: bbox[3],
-                confidence: score,
-            },
-            class_id: class,
+    let ([boxes, coefficients, prototypes], selected) = segmentation_data(
+        output.decoded.boxes,
+        output.decoded.scores,
+        output.coefficients,
+        output.prototypes,
+        postprocess::scores::Selection::EndToEnd(max_detections),
+        confidence_threshold,
+    );
+    let survivors = selected
+        .into_iter()
+        .map(|(score, anchor, class_id)| SegmentationCandidate {
+            bbox: decoded_box(&boxes[anchor * 4..anchor * 4 + 4], score),
+            class_id,
             anchor,
-        });
-    }
+        })
+        .collect();
 
     SegmentationOutputCpu {
         candidates: survivors,
@@ -2099,6 +1878,23 @@ pub(crate) fn run_end_to_end_segmentations(
         coefficients,
         anchors,
     }
+}
+
+/// Read all four head outputs together so the backend can submit and synchronize them in bulk.
+fn segmentation_data(
+    boxes: Tensor<3>,
+    scores: Tensor<3>,
+    coefficients: Tensor<3>,
+    prototypes: Tensor<4>,
+    selection: postprocess::scores::Selection,
+    threshold: f32,
+) -> ([Vec<f32>; 3], Vec<postprocess::scores::ScoredAnchor>) {
+    let transaction = burn::tensor::Transaction::default()
+        .register(boxes)
+        .register(coefficients)
+        .register(prototypes);
+    let (data, mut batches) = postprocess::scores::read(transaction, scores, selection, threshold);
+    (data.map(postprocess::into_floats), batches.remove(0))
 }
 
 /// One surviving segmentation candidate (after NMS or end-to-end top-k): a box plus the anchor
@@ -2129,129 +1925,47 @@ pub(crate) struct SegmentationOutputCpu {
 /// rows are filtered by the best class score, suppressed with class-aware NMS (per-class greedy
 /// suppression on center-size boxes converted to XYXY), and the mask coefficients of every
 /// surviving anchor are carried along for the mask assembly.
+#[cfg(feature = "training")]
 pub(crate) fn run_classic_segmentations(
     model: &impl ClassicSegmenter,
     input: Tensor<4>,
     iou_threshold: f32,
     confidence_threshold: f32,
 ) -> SegmentationOutputCpu {
-    let output = model.segment(input);
+    decode_classic_segmentation(model.segment(input), iou_threshold, confidence_threshold)
+}
+
+pub(crate) fn decode_classic_segmentation(
+    output: crate::models::yolo11::SegmentOutput,
+    iou_threshold: f32,
+    confidence_threshold: f32,
+) -> SegmentationOutputCpu {
     let [_, proto_channels, proto_height, proto_width] = output.prototypes.dims();
     let [_, _, anchors] = output.coefficients.dims();
     let [_, anchors_scores, num_classes] = output.scores.dims();
     assert_eq!(anchors, anchors_scores, "head anchor mismatch");
 
-    let boxes: Vec<f32> = output
-        .boxes
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    let scores: Vec<f32> = output
-        .scores
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    let coefficients: Vec<f32> = output
-        .coefficients
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-    let prototypes: Vec<f32> = output
-        .prototypes
-        .into_data()
-        .iter::<f32>()
-        .map(|value| value.elem::<f32>())
-        .collect();
-
-    // Best class per anchor, thresholded (the `nms` helper's filter semantics).
-    let mut by_class: Vec<Vec<(BoundingBox, usize)>> =
-        (0..num_classes).map(|_| Vec::new()).collect();
-    // Survivors are sparse after thresholding; avoid regrowth without over-allocating.
-    let per_class_cap = (anchors / num_classes.max(1)).clamp(4, 256);
-    for vec in by_class.iter_mut() {
-        vec.reserve(per_class_cap);
-    }
-    for anchor in 0..anchors {
-        let row = &scores[anchor * num_classes..(anchor + 1) * num_classes];
-        let (best_class, best_score) = row
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(class, score)| (class, *score))
-            .unwrap_or((0, f32::NEG_INFINITY));
-        if best_score < confidence_threshold {
-            continue;
-        }
-        let bbox = &boxes[anchor * 4..anchor * 4 + 4];
-        by_class[best_class].push((
-            BoundingBox {
-                xmin: bbox[0] - bbox[2] / 2.0,
-                ymin: bbox[1] - bbox[3] / 2.0,
-                xmax: bbox[0] + bbox[2] / 2.0,
-                ymax: bbox[1] + bbox[3] / 2.0,
-                confidence: best_score,
-            },
-            anchor,
-        ));
-    }
-
-    // Per-class greedy suppression with the shared IoU definition (a box survives when its IoU
-    // with every previously kept box of the same class is at most the threshold).
-    let mut candidates = Vec::new();
-    for (class_id, mut class_candidates) in by_class.into_iter().enumerate() {
-        if class_candidates.is_empty() {
-            continue;
-        }
-        class_candidates.sort_unstable_by(|a, b| b.0.confidence.total_cmp(&a.0.confidence));
-        let len = class_candidates.len();
-        let mut areas = Vec::with_capacity(len);
-        for (bbox, _) in class_candidates.iter() {
-            areas.push((bbox.xmax - bbox.xmin).max(0.) * (bbox.ymax - bbox.ymin).max(0.));
-        }
-        let mut kept: Vec<(BoundingBox, usize)> = Vec::with_capacity(len);
-        let mut kept_areas: Vec<f32> = Vec::with_capacity(len);
-        for (index, (bbox, anchor)) in class_candidates.into_iter().enumerate() {
-            let area = areas[index];
-            let mut drop = false;
-            for (kept_idx, (kept_box, _)) in kept.iter().enumerate() {
-                if kept_box.xmax <= bbox.xmin
-                    || kept_box.xmin >= bbox.xmax
-                    || kept_box.ymax <= bbox.ymin
-                    || kept_box.ymin >= bbox.ymax
-                {
-                    continue;
-                }
-                let i_xmin = kept_box.xmin.max(bbox.xmin);
-                let i_xmax = kept_box.xmax.min(bbox.xmax);
-                let i_ymin = kept_box.ymin.max(bbox.ymin);
-                let i_ymax = kept_box.ymax.min(bbox.ymax);
-                let i_area = (i_xmax - i_xmin).max(0.) * (i_ymax - i_ymin).max(0.);
-                if i_area == 0.0 {
-                    continue;
-                }
-                let union = kept_areas[kept_idx] + area - i_area;
-                if union > 0.0 && i_area / union > iou_threshold {
-                    drop = true;
-                    break;
-                }
-            }
-            if !drop {
-                kept.push((bbox, anchor));
-                kept_areas.push(area);
-            }
-        }
-        candidates.extend(
-            kept.into_iter()
-                .map(|(bbox, anchor)| SegmentationCandidate {
+    let ([boxes, coefficients, prototypes], selected) = segmentation_data(
+        output.boxes,
+        output.scores,
+        output.coefficients,
+        output.prototypes,
+        postprocess::scores::Selection::Classic,
+        confidence_threshold,
+    );
+    let candidates = classic_mask_groups(&boxes, selected, num_classes, iou_threshold)
+        .into_iter()
+        .enumerate()
+        .flat_map(|(class_id, group)| {
+            group
+                .into_iter()
+                .map(move |(bbox, anchor)| SegmentationCandidate {
                     bbox,
                     class_id,
                     anchor,
-                }),
-        );
-    }
+                })
+        })
+        .collect();
 
     SegmentationOutputCpu {
         candidates,
@@ -2264,130 +1978,56 @@ pub(crate) fn run_classic_segmentations(
     }
 }
 
-/// Regroup segmentation candidates into the per-class box layout shared by the detection paths.
-fn classic_candidates_to_boxes(output: SegmentationOutputCpu) -> Vec<Vec<Vec<BoundingBox>>> {
-    let mut per_class: Vec<Vec<BoundingBox>> =
-        (0..COCO_CLASSES.len()).map(|_| Vec::new()).collect();
-    for candidate in output.candidates {
-        per_class[candidate.class_id].push(candidate.bbox);
+fn classic_mask_groups(
+    boxes: &[f32],
+    selected: Vec<postprocess::scores::ScoredAnchor>,
+    classes: usize,
+    iou: f32,
+) -> Vec<Vec<(BoundingBox, usize)>> {
+    let mut groups: Vec<Vec<(BoundingBox, usize)>> = (0..classes).map(|_| Vec::new()).collect();
+    for (score, anchor, class) in selected {
+        let edges = &boxes[anchor * 4..anchor * 4 + 4];
+        groups[class].push((postprocess::center_box(edges, score), anchor));
     }
-    vec![per_class]
+    for group in &mut groups {
+        postprocess::suppress_class(group, iou, |candidate| &candidate.0);
+    }
+    groups
 }
 
-/// Assemble one instance mask in the letterboxed canvas frame.
-///
-/// Mirrors Ultralytics' `process_mask(..., upsample=True)` exactly: the mask is the raw linear
-/// combination `coefficients @ prototypes` (no sigmoid), bilinearly upsampled to the letterboxed
-/// canvas at `align_corners = False` semantics, binarized at `> 0`, and cropped to the box.
-pub(crate) fn canvas_instance_mask(
-    output: &SegmentationOutputCpu,
-    anchor: usize,
-    canvas_width: usize,
-    canvas_height: usize,
-    box_canvas: [f32; 4],
-) -> Vec<bool> {
-    let channels = output.proto_channels;
-    let proto_width = output.proto_width;
-    let proto_height = output.proto_height;
-    let plane = proto_width * proto_height;
-
-    // Mask logits at prototype resolution.
-    let mut logits = vec![0_f64; plane];
-    for channel in 0..channels {
-        let coefficient = output.coefficients[channel * output.anchors + anchor] as f64;
-        let proto = &output.prototypes[channel * plane..(channel + 1) * plane];
-        for (index, value) in proto.iter().enumerate() {
-            logits[index] += coefficient * *value as f64;
-        }
-    }
-
-    // Bilinear upsample to the canvas, threshold at > 0, and crop to the box, per canvas pixel.
-    // Integerize the `crop_mask` window once (`x >= box[0] && x < box[2]` <=> `x in
-    // [ceil(box[0]), ceil(box[2]))`) so pixels outside the box are never visited instead of
-    // being branched away per pixel.
-    let scale_x = proto_width as f64 / canvas_width.max(1) as f64;
-    let scale_y = proto_height as f64 / canvas_height.max(1) as f64;
-    let mut mask = vec![false; canvas_width * canvas_height];
-    let x_start = (box_canvas[0].ceil().clamp(0.0, canvas_width as f32) as usize).min(canvas_width);
-    let x_end = (box_canvas[2].ceil().clamp(0.0, canvas_width as f32) as usize).min(canvas_width);
-    let y_start =
-        (box_canvas[1].ceil().clamp(0.0, canvas_height as f32) as usize).min(canvas_height);
-    let y_end = (box_canvas[3].ceil().clamp(0.0, canvas_height as f32) as usize).min(canvas_height);
-    if x_start >= x_end || y_start >= y_end {
-        return mask;
-    }
-    // Precompute the horizontal sampling tables once per mask; the same `source_x / x0 / x1 /
-    // lambda_x` was recomputed for every row before.
-    let width = x_end - x_start;
-    let mut x0_table = Vec::with_capacity(width);
-    let mut x1_table = Vec::with_capacity(width);
-    let mut lambda_x_table = Vec::with_capacity(width);
-    for x in x_start..x_end {
-        let source_x = ((x as f64 + 0.5) * scale_x - 0.5).max(0.0);
-        let x0 = source_x.floor();
-        let x1 = (x0 + 1.0).min((proto_width - 1) as f64);
-        x0_table.push(x0 as usize);
-        x1_table.push(x1 as usize);
-        lambda_x_table.push(source_x - x0);
-    }
-    for y in y_start..y_end {
-        let source_y = ((y as f64 + 0.5) * scale_y - 0.5).max(0.0);
-        let y0 = source_y.floor();
-        let y1 = (y0 + 1.0).min((proto_height - 1) as f64);
-        let y0 = y0 as usize;
-        let y1 = y1 as usize;
-        let lambda_y = source_y - y0 as f64;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row = y * canvas_width;
-        let row0 = y0 * proto_width;
-        let row1 = y1 * proto_width;
-        for (i, x) in (x_start..x_end).enumerate() {
-            let x0 = x0_table[i];
-            let x1 = x1_table[i];
-            let lambda_x = lambda_x_table[i];
-            let inv_lambda_x = 1.0 - lambda_x;
-            let top = logits[row0 + x0] * inv_lambda_x + logits[row0 + x1] * lambda_x;
-            let bottom = logits[row1 + x0] * inv_lambda_x + logits[row1 + x1] * lambda_x;
-            mask[row + x] = top * inv_lambda_y + bottom * lambda_y > 0.0;
-        }
-    }
-    mask
+pub(crate) fn classic_mask_boxes(
+    boxes: Tensor<3>,
+    scores: Tensor<3>,
+    iou: f32,
+    confidence: f32,
+) -> Vec<Vec<Vec<BoundingBox>>> {
+    let [_, anchors, classes] = scores.dims();
+    let ([boxes], selected) = postprocess::scores::read(
+        burn::tensor::Transaction::default().register(boxes),
+        scores,
+        postprocess::scores::Selection::Classic,
+        confidence,
+    );
+    let boxes = postprocess::into_floats(boxes);
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(i, selected)| {
+            classic_mask_groups(
+                &boxes[i * anchors * 4..(i + 1) * anchors * 4],
+                selected,
+                classes,
+                iou,
+            )
+            .into_iter()
+            .map(|group| group.into_iter().map(|(bbox, _)| bbox).collect())
+            .collect()
+        })
+        .collect()
 }
 
-/// Sample a canvas-frame boolean mask onto the full source-image grid.
-///
-/// Every source pixel `(x, y)` samples the canvas mask at the nearest canvas pixel to
-/// `(x * scale + pad_x, y * scale + pad_y)`, the exact inverse of the letterbox geometry that
-/// [`LetterboxedImage::to_source_box`] applies to box edges. Samples outside the canvas (possible
-/// only through rounding at the borders) clamp to the nearest edge pixel.
-fn source_instance_mask(
-    canvas_mask: &[bool],
-    canvas_width: usize,
-    canvas_height: usize,
-    prepared: &LetterboxedImage,
-) -> InstanceMask {
-    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-    let (source_width, source_height) = prepared.source_dimensions();
-    let mut data = vec![false; source_width as usize * source_height as usize];
-    let mut column_samples = Vec::with_capacity(source_width as usize);
-    for x in 0..source_width {
-        let canvas_x = (x as f32 * scale + pad_x + 0.5).floor();
-        column_samples.push(canvas_x.clamp(0.0, canvas_width as f32 - 1.0) as usize);
-    }
-    for y in 0..source_height {
-        let canvas_y = (y as f32 * scale + pad_y + 0.5).floor();
-        let canvas_y = canvas_y.clamp(0.0, canvas_height as f32 - 1.0) as usize;
-        for x in 0..source_width {
-            data[y as usize * source_width as usize + x as usize] =
-                canvas_mask[canvas_y * canvas_width + column_samples[x as usize]];
-        }
-    }
-    InstanceMask {
-        width: source_width,
-        height: source_height,
-        data,
-    }
-}
+#[cfg(feature = "training")]
+use instance_mask::canvas_instance_mask;
 
 impl<M: EndToEndDetector> EndToEndDetector for Box<M> {
     fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
@@ -2395,15 +2035,85 @@ impl<M: EndToEndDetector> EndToEndDetector for Box<M> {
     }
 }
 
-/// Decode normalized end-to-end one2one predictions for any scale variant.
-fn run_end_to_end(
-    model: &impl EndToEndDetector,
-    input: Tensor<4>,
-    max_detections: usize,
-    confidence_threshold: f32,
-) -> Vec<Vec<Vec<BoundingBox>>> {
-    let (boxes, scores) = model.detect(input);
-    end2end_topk_detections(boxes, scores, max_detections, confidence_threshold)
+enum SpatialModel<'a> {
+    Classic(&'a dyn ClassicDetector),
+    EndToEnd(&'a dyn EndToEndDetector, usize),
+    ClassicMasks(&'a dyn ClassicSegmenter),
+    EndToEndMasks(&'a dyn EndToEndSegmenter),
+}
+
+impl SpatialModel<'_> {
+    fn boxes(&self, input: Tensor<4>, options: &PredictOptions) -> Vec<Vec<Vec<BoundingBox>>> {
+        match self {
+            Self::Classic(model) => {
+                let (boxes, scores) = model.detect(input);
+                nms(boxes, scores, options.iou, options.confidence)
+            }
+            Self::ClassicMasks(model) => {
+                let (boxes, scores) = model.detect(input);
+                classic_mask_boxes(boxes, scores, options.iou, options.confidence)
+            }
+            Self::EndToEnd(model, limit) => {
+                let (boxes, scores) = model.detect(input);
+                end2end_topk_detections(boxes, scores, *limit, options.confidence)
+            }
+            Self::EndToEndMasks(model) => {
+                let (boxes, scores) = model.detect(input);
+                end2end_topk_detections(boxes, scores, YOLO26_MAX_DETECTIONS, options.confidence)
+            }
+        }
+    }
+}
+
+impl RuntimeModel {
+    fn spatial(&self) -> Option<SpatialModel<'_>> {
+        Some(match self {
+            Self::Yolox(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov3Tiny(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov8N(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov8S(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov8M(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov8L(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov8X(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo11N(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo11S(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo11M(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo11L(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo11X(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo12N(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo12S(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo12M(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo12L(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolo12X(model) => SpatialModel::Classic(model.as_ref()),
+            Self::Yolov10N(model) => SpatialModel::EndToEnd(model.as_ref(), YOLOV10_MAX_DETECTIONS),
+            Self::Yolov10S(model) => SpatialModel::EndToEnd(model.as_ref(), YOLOV10_MAX_DETECTIONS),
+            Self::Yolov10M(model) => SpatialModel::EndToEnd(model.as_ref(), YOLOV10_MAX_DETECTIONS),
+            Self::Yolov10B(model) => SpatialModel::EndToEnd(model.as_ref(), YOLOV10_MAX_DETECTIONS),
+            Self::Yolov10L(model) => SpatialModel::EndToEnd(model.as_ref(), YOLOV10_MAX_DETECTIONS),
+            Self::Yolov10X(model) => SpatialModel::EndToEnd(model.as_ref(), YOLOV10_MAX_DETECTIONS),
+            Self::Yolo26N(model) => SpatialModel::EndToEnd(model.as_ref(), YOLO26_MAX_DETECTIONS),
+            Self::Yolo26S(model) => SpatialModel::EndToEnd(model.as_ref(), YOLO26_MAX_DETECTIONS),
+            Self::Yolo26M(model) => SpatialModel::EndToEnd(model.as_ref(), YOLO26_MAX_DETECTIONS),
+            Self::Yolo26L(model) => SpatialModel::EndToEnd(model.as_ref(), YOLO26_MAX_DETECTIONS),
+            Self::Yolo26X(model) => SpatialModel::EndToEnd(model.as_ref(), YOLO26_MAX_DETECTIONS),
+            Self::Yolov8SegN(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolov8SegS(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolov8SegM(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolov8SegL(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolov8SegX(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolo11SegN(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolo11SegS(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolo11SegM(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolo11SegL(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolo11SegX(model) => SpatialModel::ClassicMasks(model.as_ref()),
+            Self::Yolo26SegN(model) => SpatialModel::EndToEndMasks(model.as_ref()),
+            Self::Yolo26SegS(model) => SpatialModel::EndToEndMasks(model.as_ref()),
+            Self::Yolo26SegM(model) => SpatialModel::EndToEndMasks(model.as_ref()),
+            Self::Yolo26SegL(model) => SpatialModel::EndToEndMasks(model.as_ref()),
+            Self::Yolo26SegX(model) => SpatialModel::EndToEndMasks(model.as_ref()),
+            _ => return None,
+        })
+    }
 }
 
 impl Predictor {
@@ -2428,6 +2138,50 @@ impl Predictor {
         Self::with_options_on_device(checkpoint, device, PredictOptions::default())
     }
 
+    /// Load on the default GPU. Recurrent YOLO26n semantic and depth inputs can reuse a
+    /// captured graph on a private native Vulkan device acquired on the selected adapter.
+    #[cfg(all(feature = "gpu", feature = "pretrained"))]
+    pub fn new_on_gpu(checkpoint: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_gpu_options(checkpoint, PredictOptions::default())
+    }
+
+    /// Load on the default GPU with explicit prediction thresholds.
+    #[cfg(all(feature = "gpu", feature = "pretrained"))]
+    pub fn with_gpu_options(
+        checkpoint: impl Into<PathBuf>,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::with_options_on_device(checkpoint, default_wgpu_device().0, options)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let checkpoint = checkpoint.into();
+            let options = options.validate()?;
+            let metadata = Self::model_metadata(&checkpoint)?;
+            let model = metadata.model_id.expect("verified artifact architecture");
+            // Recording uses several forwards. Bound its temporary allocations to the
+            // model's native resolution when an artifact requests a larger canvas.
+            if metadata
+                .input_size
+                .is_some_and(|size| size > model.default_input_size())
+            {
+                return Self::load_from_metadata(
+                    checkpoint,
+                    default_wgpu_device().0,
+                    options,
+                    metadata,
+                );
+            }
+            let (mut predictor, graphs) = dense_graph::Session::load(model, |device| {
+                Self::load_from_metadata(checkpoint, device, options, metadata)
+            })?;
+            predictor.dense_graphs = graphs;
+            Ok(predictor)
+        }
+    }
+
     /// Load an artifact on an explicit device with explicit prediction thresholds.
     #[cfg(feature = "pretrained")]
     pub fn with_options_on_device(
@@ -2437,8 +2191,14 @@ impl Predictor {
     ) -> Result<Self> {
         let options = options.validate()?;
         let checkpoint = checkpoint.into();
-        require_burnpack_path(&checkpoint)?;
-        let metadata = artifact_metadata(&checkpoint)?;
+        let metadata = Self::model_metadata(&checkpoint)?;
+        Self::load_from_metadata(checkpoint, device, options, metadata)
+    }
+
+    #[cfg(feature = "pretrained")]
+    fn model_metadata(checkpoint: &Path) -> Result<ArtifactMetadata> {
+        require_burnpack_path(checkpoint)?;
+        let metadata = artifact_metadata(checkpoint)?;
         if metadata.model_id.is_none() {
             return Err(
                 "Burnpack artifact is missing montgomery.model metadata; repack it or use \
@@ -2446,7 +2206,7 @@ impl Predictor {
                     .into(),
             );
         }
-        Self::load_from_metadata(checkpoint, device, options, metadata)
+        Ok(metadata)
     }
 
     /// Load a native Burnpack artifact held in memory, inferring its architecture from
@@ -2485,11 +2245,13 @@ impl Predictor {
                     .into(),
             );
         }
-        Self::load_from_metadata_bytes(
-            burn::tensor::Bytes::from_bytes_vec(artifact.to_vec()),
+        let bytes = burn::tensor::Bytes::from_bytes_vec(artifact.to_vec());
+        Self::from_store(
+            Box::new(move || burn_store::BurnpackStore::from_bytes(Some(bytes))),
             device,
             options,
             metadata,
+            LoadMode::Inference,
         )
     }
 
@@ -2500,34 +2262,22 @@ impl Predictor {
         options: PredictOptions,
         metadata: ArtifactMetadata,
     ) -> Result<Self> {
-        let options = options.validate()?;
-        let model_id = metadata
-            .model_id
-            .ok_or("internal error: artifact architecture was not resolved")?;
-        let class_names = metadata
-            .class_names
-            .unwrap_or_else(|| catalog_class_names(model_id));
-        let input_size = metadata
-            .input_size
-            .unwrap_or_else(|| catalog_input_size(model_id));
-        let model = load_model_checkpoint(model_id, checkpoint, device.clone(), class_names.len())?;
-        Ok(Self {
-            model_id,
-            model,
+        Self::from_store(
+            file_store(checkpoint),
             device,
             options,
-            class_names,
-            input_size,
-        })
+            metadata,
+            LoadMode::Inference,
+        )
     }
 
-    /// Build the graph described by artifact metadata and load its weights from in-memory bytes.
     #[cfg(feature = "pretrained")]
-    fn load_from_metadata_bytes(
-        artifact: burn::tensor::Bytes,
+    fn from_store(
+        store: StoreFactory,
         device: Device,
         options: PredictOptions,
         metadata: ArtifactMetadata,
+        mode: LoadMode,
     ) -> Result<Self> {
         let options = options.validate()?;
         let model_id = metadata
@@ -2539,9 +2289,10 @@ impl Predictor {
         let input_size = metadata
             .input_size
             .unwrap_or_else(|| catalog_input_size(model_id));
-        let model =
-            load_model_checkpoint_bytes(model_id, artifact, device.clone(), class_names.len())?;
+        let model = run_model_loader(model_id, class_names.len(), store, device.clone(), mode)?;
         Ok(Self {
+            #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+            dense_graphs: None,
             model_id,
             model,
             device,
@@ -2569,8 +2320,24 @@ impl Predictor {
         device: Device,
         options: PredictOptions,
     ) -> Result<Self> {
+        Self::from_checkpoint_with_mode(
+            model_id,
+            checkpoint.into(),
+            device,
+            options,
+            LoadMode::Inference,
+        )
+    }
+
+    #[cfg(feature = "pretrained")]
+    fn from_checkpoint_with_mode(
+        model_id: ModelId,
+        checkpoint: PathBuf,
+        device: Device,
+        options: PredictOptions,
+        mode: LoadMode,
+    ) -> Result<Self> {
         let options = options.validate()?;
-        let checkpoint = checkpoint.into();
         require_burnpack_path(&checkpoint)?;
         let mut metadata = artifact_metadata(&checkpoint)?;
         if metadata
@@ -2584,7 +2351,7 @@ impl Predictor {
             .into());
         }
         metadata.model_id = Some(model_id);
-        Self::load_from_metadata(checkpoint, device, options, metadata)
+        Self::from_store(file_store(checkpoint), device, options, metadata, mode)
     }
 
     /// Load a native artifact exported from a training checkpoint, using its embedded ordered
@@ -2717,240 +2484,11 @@ impl Predictor {
 
     /// Run object detection on an already-decoded image.
     pub fn predict(&self, image: &DynamicImage) -> Vec<Detection> {
-        let mut prepared = match self.model_id.detection_preprocess() {
-            DetectionPreprocess::Yolox => LetterboxedImage::yolox(image, self.input_size),
-            DetectionPreprocess::Ultralytics => {
-                LetterboxedImage::ultralytics(image, self.input_size, 32)
-            }
+        let Some(model) = self.model.spatial() else {
+            return Vec::new();
         };
-        let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>();
-        let input = match self.model_id.detection_preprocess() {
-            DetectionPreprocess::Yolox => input,
-            DetectionPreprocess::Ultralytics => input / 255.0,
-        };
-        let boxes_by_class = match &self.model {
-            RuntimeModel::Yolox(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov3Tiny(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov10N(model) => run_end_to_end(
-                model,
-                input,
-                YOLOV10_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolov10S(model) => run_end_to_end(
-                model,
-                input,
-                YOLOV10_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolov10M(model) => run_end_to_end(
-                model,
-                input,
-                YOLOV10_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolov10B(model) => run_end_to_end(
-                model,
-                input,
-                YOLOV10_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolov10L(model) => run_end_to_end(
-                model,
-                input,
-                YOLOV10_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolov10X(model) => run_end_to_end(
-                model,
-                input,
-                YOLOV10_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolo11N(model) => {
-                // YOLO11 is an NMS-based Ultralytics detect family: its classic DFL
-                // head output (center-size boxes plus per-class sigmoid scores) is decoded by the
-                // head and suppressed by the generic class-aware NMS helper, mirroring
-                // Ultralytics' non_max_suppression at conf 0.25 / IoU 0.45.
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11S(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11M(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11L(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11X(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11SegM(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolo11SegL(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolo11SegX(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolov8N(model) => {
-                // YOLOv8 shares YOLO11's classic decode path: DFL head output decoded to
-                // center-size boxes plus per-class sigmoid scores, suppressed by the generic
-                // class-aware NMS helper.
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8S(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8M(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8L(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8X(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8SegN(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolov8SegS(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolov8SegM(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolov8SegL(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolov8SegX(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolo12N(model) => {
-                // YOLO12 rides the same classic decode as YOLO11 (its head is byte-identical).
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo12S(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo12M(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo12L(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo12X(model) => {
-                run_classic_detections(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11SegN(model) => {
-                // Segmentation models share the classic detection decode; predict() exposes the
-                // box branch only (masks require predict_segmentation).
-                classic_candidates_to_boxes(run_classic_segmentations(
-                    model,
-                    input,
-                    self.options.iou,
-                    self.options.confidence,
-                ))
-            }
-            RuntimeModel::Yolo11SegS(model) => classic_candidates_to_boxes(
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence),
-            ),
-            RuntimeModel::Yolo26N(model) => {
-                // YOLO26 is end-to-end like YOLOv10 and consumes the same RGB normalization. Its
-                // DFL-free one2one head is likewise decoded by top-score selection and a
-                // confidence filter with no non-maximum suppression.
-                run_end_to_end(model, input, YOLO26_MAX_DETECTIONS, self.options.confidence)
-            }
-            RuntimeModel::Yolo26S(model) => {
-                run_end_to_end(model, input, YOLO26_MAX_DETECTIONS, self.options.confidence)
-            }
-            RuntimeModel::Yolo26M(model) => {
-                run_end_to_end(model, input, YOLO26_MAX_DETECTIONS, self.options.confidence)
-            }
-            RuntimeModel::Yolo26L(model) => {
-                run_end_to_end(model, input, YOLO26_MAX_DETECTIONS, self.options.confidence)
-            }
-            RuntimeModel::Yolo26X(model) => {
-                run_end_to_end(model, input, YOLO26_MAX_DETECTIONS, self.options.confidence)
-            }
-            RuntimeModel::Yolo26SegN(model) => {
-                // YOLO26-seg shares the end-to-end decode (top-k, no NMS); predict() exposes the
-                // box branch only (masks require predict_segmentation).
-                classic_candidates_to_boxes(run_end_to_end_segmentations(
-                    model,
-                    input,
-                    YOLO26_MAX_DETECTIONS,
-                    self.options.confidence,
-                ))
-            }
-            RuntimeModel::Yolo26SegS(model) => {
-                classic_candidates_to_boxes(run_end_to_end_segmentations(
-                    model,
-                    input,
-                    YOLO26_MAX_DETECTIONS,
-                    self.options.confidence,
-                ))
-            }
-            RuntimeModel::Yolo26SegM(model) => {
-                classic_candidates_to_boxes(run_end_to_end_segmentations(
-                    model,
-                    input,
-                    YOLO26_MAX_DETECTIONS,
-                    self.options.confidence,
-                ))
-            }
-            RuntimeModel::Yolo26SegL(model) => {
-                classic_candidates_to_boxes(run_end_to_end_segmentations(
-                    model,
-                    input,
-                    YOLO26_MAX_DETECTIONS,
-                    self.options.confidence,
-                ))
-            }
-            RuntimeModel::Yolo26SegX(model) => {
-                classic_candidates_to_boxes(run_end_to_end_segmentations(
-                    model,
-                    input,
-                    YOLO26_MAX_DETECTIONS,
-                    self.options.confidence,
-                ))
-            }
-            // Classification models carry no spatial detections; the class probabilities are
-            // exposed through predict_classification. Semantic and depth models likewise carry
-            // no boxes; their dense maps are exposed through predict_semantic/predict_depth.
-            RuntimeModel::Yolo26DepthN(_)
-            | RuntimeModel::Yolo26DepthS(_)
-            | RuntimeModel::Yolo26DepthM(_)
-            | RuntimeModel::Yolo26DepthL(_)
-            | RuntimeModel::Yolo26DepthX(_)
-            | RuntimeModel::Yolo26SemN(_)
-            | RuntimeModel::Yolo26SemS(_)
-            | RuntimeModel::Yolo26SemM(_)
-            | RuntimeModel::Yolo26SemL(_)
-            | RuntimeModel::Yolo26SemX(_)
-            | RuntimeModel::Yolo26ClsN(_)
-            | RuntimeModel::Yolo26ClsS(_)
-            | RuntimeModel::Yolo26ClsM(_)
-            | RuntimeModel::Yolo26ClsL(_)
-            | RuntimeModel::Yolo26ClsX(_)
-            | RuntimeModel::Yolo11ClsN(_)
-            | RuntimeModel::Yolo11ClsS(_)
-            | RuntimeModel::Yolo11ClsM(_)
-            | RuntimeModel::Yolo11ClsL(_)
-            | RuntimeModel::Yolo11ClsX(_)
-            | RuntimeModel::Yolov8ClsN(_)
-            | RuntimeModel::Yolov8ClsS(_)
-            | RuntimeModel::Yolov8ClsM(_)
-            | RuntimeModel::Yolov8ClsL(_)
-            | RuntimeModel::Yolov8ClsX(_) => vec![Vec::new()],
-        };
-
+        let (prepared, input) = self.detection_input(image);
+        let boxes_by_class = model.boxes(input, &self.options);
         let mut detections = Vec::new();
 
         for (class_id, class_boxes) in boxes_by_class[0].iter().enumerate() {
@@ -2988,108 +2526,47 @@ impl Predictor {
     /// segmentation model (`yolo11n/s/m/l/x-seg`, `yolov8n/s/m/l/x-seg`, or
     /// `yolo26n/s/m/l/x-seg`); detect models should use [`Predictor::predict`].
     pub fn predict_segmentation(&self, image: &DynamicImage) -> Result<Vec<SegmentationDetection>> {
-        let mut prepared = self.prepare_segmentation(image)?;
-        let (canvas_width, canvas_height) = (
-            prepared.image().width() as usize,
-            prepared.image().height() as usize,
-        );
-        let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>() / 255.0;
-        let output = match &self.model {
-            RuntimeModel::Yolo11SegN(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11SegS(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11SegM(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11SegL(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo11SegX(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8SegN(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8SegS(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8SegM(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8SegL(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolov8SegX(model) => {
-                run_classic_segmentations(model, input, self.options.iou, self.options.confidence)
-            }
-            RuntimeModel::Yolo26SegN(model) => run_end_to_end_segmentations(
-                model,
-                input,
+        if self.task() != ModelTask::Segmentation {
+            return Err(format!(
+                "{} is not a segmentation model; instance masks are available for \
+                 yolo11n/s/m/l/x-seg, yolov8n/s/m/l/x-seg, and yolo26n/s/m/l/x-seg",
+                self.model_id
+            )
+            .into());
+        }
+        let (prepared, input) = self.detection_input(image);
+        let [_, _, canvas_height, canvas_width] = input.dims();
+        let output = match self.model.spatial() {
+            Some(SpatialModel::ClassicMasks(model)) => decode_classic_segmentation(
+                model.segment(input),
+                self.options.iou,
+                self.options.confidence,
+            ),
+            Some(SpatialModel::EndToEndMasks(model)) => decode_end_to_end_segmentation(
+                model.segment(input),
                 YOLO26_MAX_DETECTIONS,
                 self.options.confidence,
             ),
-            RuntimeModel::Yolo26SegS(model) => run_end_to_end_segmentations(
-                model,
-                input,
-                YOLO26_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolo26SegM(model) => run_end_to_end_segmentations(
-                model,
-                input,
-                YOLO26_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolo26SegL(model) => run_end_to_end_segmentations(
-                model,
-                input,
-                YOLO26_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            RuntimeModel::Yolo26SegX(model) => run_end_to_end_segmentations(
-                model,
-                input,
-                YOLO26_MAX_DETECTIONS,
-                self.options.confidence,
-            ),
-            _ => {
-                return Err(format!(
-                    "{} is not a segmentation model; instance masks are available for \
-                     yolo11n/s/m/l/x-seg, yolov8n/s/m/l/x-seg, and yolo26n/s/m/l/x-seg",
-                    self.model_id
-                )
-                .into());
-            }
+            _ => unreachable!("checked segmentation task"),
         };
-
-        let mut detections = Vec::new();
+        if output.candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut raster = instance_mask::Raster::new(&output, canvas_width, canvas_height);
+        let source_grid = instance_mask::SourceGrid::new(&prepared, canvas_width, canvas_height);
+        let mut detections = Vec::with_capacity(output.candidates.len());
         for candidate in &output.candidates {
-            let canvas_mask = canvas_instance_mask(
-                &output,
-                candidate.anchor,
-                canvas_width,
-                canvas_height,
-                [
-                    candidate.bbox.xmin,
-                    candidate.bbox.ymin,
-                    candidate.bbox.xmax,
-                    candidate.bbox.ymax,
-                ],
-            );
-            // Ultralytics drops post-NMS detections whose cropped mask is fully empty.
-            if !canvas_mask.iter().any(|covered| *covered) {
-                continue;
-            }
-            let mask = source_instance_mask(&canvas_mask, canvas_width, canvas_height, &prepared);
-            let [xmin, ymin, xmax, ymax] = prepared.to_source_box([
+            let bbox = [
                 candidate.bbox.xmin,
                 candidate.bbox.ymin,
                 candidate.bbox.xmax,
                 candidate.bbox.ymax,
-            ]);
+            ];
+            let Some(crop) = raster.render(&output, candidate.anchor, bbox) else {
+                continue;
+            };
+            let mask = source_grid.project(crop);
+            let [xmin, ymin, xmax, ymax] = prepared.to_source_box(bbox);
             detections.push(SegmentationDetection {
                 class_id: candidate.class_id,
                 class_name: self.class_names[candidate.class_id].clone(),
@@ -3116,6 +2593,46 @@ impl Predictor {
         Ok((image, detections))
     }
 
+    fn detection_input(&self, image: &DynamicImage) -> (LetterboxedImage, Tensor<4>) {
+        match self.model_id.detection_preprocess() {
+            DetectionPreprocess::Yolox => {
+                let mut prepared = LetterboxedImage::yolox(image, self.input_size);
+                let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>();
+                (prepared, input)
+            }
+            DetectionPreprocess::Ultralytics => {
+                LetterboxedImage::detection_tensor(image, self.input_size, &self.device)
+            }
+        }
+    }
+
+    fn dense_input(&self, image: &DynamicImage) -> Result<(LetterboxedImage, Tensor<4>)> {
+        if image.width() == 0 || image.height() == 0 {
+            return Err("dense prediction requires a nonempty image".into());
+        }
+        Ok(LetterboxedImage::ultralytics_tensor(
+            image,
+            self.input_size,
+            32,
+            &self.device,
+        ))
+    }
+
+    fn dense_prediction<T>(
+        &self,
+        image: &DynamicImage,
+        forward: impl Fn(Tensor<4>) -> Tensor<4>,
+        project: impl FnOnce(LetterboxedImage, [usize; 2], Tensor<4>) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+        if let Some(session) = &self.dense_graphs {
+            return session.predict(|| self.dense_input(image), forward, project);
+        }
+        let (prepared, input) = self.dense_input(image)?;
+        let [_, _, h, w] = input.dims();
+        project(prepared, [w, h], forward(input))
+    }
+
     /// Run semantic segmentation on an already-decoded image.
     ///
     /// Returns the dense source-image class map (one class id per pixel, argmaxed over the
@@ -3125,35 +2642,54 @@ impl Predictor {
     /// Ultralytics' semantic inference transform: stride-32 rectangular letterbox with RGB
     /// values scaled to `[0, 1]`.
     pub fn predict_semantic(&self, image: &DynamicImage) -> Result<SemanticMask> {
-        let mut prepared = self.prepare_semantic(image)?;
-        let (canvas_width, canvas_height) = (
-            prepared.image().width() as usize,
-            prepared.image().height() as usize,
-        );
-        let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>() / 255.0;
-        let logits = match &self.model {
-            RuntimeModel::Yolo26SemN(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemS(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemM(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemL(model) => run_semantic_segmentation(model, input),
-            RuntimeModel::Yolo26SemX(model) => run_semantic_segmentation(model, input),
-            _ => {
-                return Err(format!(
-                    "{} is not a semantic-segmentation model; dense class maps are available \
-                     for yolo26n/s/m/l/x-sem",
-                    self.model_id
-                )
-                .into());
-            }
-        };
-        if logits.num_classes != self.class_names.len() {
+        if self.task() != ModelTask::Semantic {
+            return Err(format!("{} is not a semantic-segmentation model", self.model_id).into());
+        }
+        self.dense_prediction(
+            image,
+            |input| match &self.model {
+                RuntimeModel::Yolo26SemN(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemS(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemM(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemL(model) => model.forward(input).logits,
+                RuntimeModel::Yolo26SemX(model) => model.forward(input).logits,
+                _ => unreachable!("checked model task"),
+            },
+            |prepared, canvas, logits| self.semantic_output(prepared, canvas, logits),
+        )
+    }
+
+    fn semantic_output(
+        &self,
+        prepared: LetterboxedImage,
+        [canvas_width, canvas_height]: [usize; 2],
+        logits: Tensor<4>,
+    ) -> Result<SemanticMask> {
+        let [batch, num_classes, height, width] = logits.dims();
+        debug_assert_eq!(batch, 1);
+        if num_classes != self.class_names.len() {
             return Err(format!(
-                "semantic logits have {} classes but the artifact class table has {}",
-                logits.num_classes,
+                "semantic logits have {num_classes} classes but the artifact class table has {}",
                 self.class_names.len()
             )
             .into());
         }
+        #[cfg(feature = "gpu")]
+        {
+            let canvas = [canvas_width, canvas_height];
+            let (w, h) = prepared.source_dimensions();
+            if let Some(mask) =
+                semantic_gpu::project(&logits, canvas, source_crop(&prepared, canvas), [w, h])?
+            {
+                return Ok(mask);
+            }
+        }
+        let logits = SemanticLogitsCpu {
+            num_classes,
+            height,
+            width,
+            data: logits.into_data().convert::<f32>().try_into_vec()?,
+        };
         Ok(source_semantic_mask(
             &logits,
             canvas_width,
@@ -3172,25 +2708,6 @@ impl Predictor {
         Ok((image, mask))
     }
 
-    /// Letterbox an image the way the loaded semantic model expects.
-    fn prepare_semantic(&self, image: &DynamicImage) -> Result<LetterboxedImage> {
-        match &self.model {
-            RuntimeModel::Yolo26SemN(_)
-            | RuntimeModel::Yolo26SemS(_)
-            | RuntimeModel::Yolo26SemM(_)
-            | RuntimeModel::Yolo26SemL(_)
-            | RuntimeModel::Yolo26SemX(_) => {
-                Ok(LetterboxedImage::ultralytics(image, self.input_size, 32))
-            }
-            _ => Err(format!(
-                "{} is not a semantic-segmentation model; dense class maps are available \
-                 for yolo26n/s/m/l/x-sem",
-                self.model_id
-            )
-            .into()),
-        }
-    }
-
     /// Run monocular depth estimation on an already-decoded image.
     ///
     /// Returns the dense source-image depth map in meters. Requires a YOLO26 `-depth` model;
@@ -3198,26 +2715,44 @@ impl Predictor {
     /// depth inference transform: stride-32 rectangular letterbox with RGB values scaled to
     /// `[0, 1]`.
     pub fn predict_depth(&self, image: &DynamicImage) -> Result<DepthMap> {
-        let mut prepared = self.prepare_depth(image)?;
-        let (canvas_width, canvas_height) = (
-            prepared.image().width() as usize,
-            prepared.image().height() as usize,
-        );
-        let input = image_to_tensor(prepared.take_image(), &self.device).unsqueeze::<4>() / 255.0;
-        let depth = match &self.model {
-            RuntimeModel::Yolo26DepthN(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthS(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthM(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthL(model) => run_depth_estimation(model, input),
-            RuntimeModel::Yolo26DepthX(model) => run_depth_estimation(model, input),
-            _ => {
-                return Err(format!(
-                    "{} is not a depth-estimation model; dense depth maps are available \
-                     for yolo26n/s/m/l/x-depth",
-                    self.model_id
-                )
-                .into());
+        if self.task() != ModelTask::Depth {
+            return Err(format!("{} is not a depth-estimation model", self.model_id).into());
+        }
+        self.dense_prediction(
+            image,
+            |input| match &self.model {
+                RuntimeModel::Yolo26DepthN(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthS(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthM(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthL(model) => model.forward(input).depth,
+                RuntimeModel::Yolo26DepthX(model) => model.forward(input).depth,
+                _ => unreachable!("checked model task"),
+            },
+            Self::depth_output,
+        )
+    }
+
+    fn depth_output(
+        prepared: LetterboxedImage,
+        [canvas_width, canvas_height]: [usize; 2],
+        depth: Tensor<4>,
+    ) -> Result<DepthMap> {
+        let [batch, channels, height, width] = depth.dims();
+        debug_assert_eq!([batch, channels], [1, 1]);
+        #[cfg(feature = "gpu")]
+        {
+            let canvas = [canvas_width, canvas_height];
+            let (w, h) = prepared.source_dimensions();
+            if let Some(map) =
+                semantic_gpu::project_depth(&depth, canvas, source_crop(&prepared, canvas), [w, h])?
+            {
+                return Ok(map);
             }
+        }
+        let depth = DepthMapCpu {
+            width,
+            height,
+            data: depth.into_data().convert::<f32>().try_into_vec()?,
         };
         Ok(source_depth_map(
             &depth,
@@ -3232,25 +2767,6 @@ impl Predictor {
         let image = image::open(path)?;
         let map = self.predict_depth(&image)?;
         Ok((image, map))
-    }
-
-    /// Letterbox an image the way the loaded depth model expects.
-    fn prepare_depth(&self, image: &DynamicImage) -> Result<LetterboxedImage> {
-        match &self.model {
-            RuntimeModel::Yolo26DepthN(_)
-            | RuntimeModel::Yolo26DepthS(_)
-            | RuntimeModel::Yolo26DepthM(_)
-            | RuntimeModel::Yolo26DepthL(_)
-            | RuntimeModel::Yolo26DepthX(_) => {
-                Ok(LetterboxedImage::ultralytics(image, self.input_size, 32))
-            }
-            _ => Err(format!(
-                "{} is not a depth-estimation model; dense depth maps are available \
-                 for yolo26n/s/m/l/x-depth",
-                self.model_id
-            )
-            .into()),
-        }
     }
 
     /// Run image classification on an already-decoded image.
@@ -3332,35 +2848,6 @@ impl Predictor {
             _ => Err(format!(
                 "{} is not a classification model; class probabilities are available for the \
                  yolo26n/s/m/l/x-cls, yolo11n/s/m/l/x-cls, and yolov8n/s/m/l/x-cls variants",
-                self.model_id
-            )
-            .into()),
-        }
-    }
-
-    /// Letterbox an image the way the loaded segmentation model expects.
-    fn prepare_segmentation(&self, image: &DynamicImage) -> Result<LetterboxedImage> {
-        match &self.model {
-            RuntimeModel::Yolo11SegN(_)
-            | RuntimeModel::Yolo11SegS(_)
-            | RuntimeModel::Yolo11SegM(_)
-            | RuntimeModel::Yolo11SegL(_)
-            | RuntimeModel::Yolo11SegX(_)
-            | RuntimeModel::Yolov8SegN(_)
-            | RuntimeModel::Yolov8SegS(_)
-            | RuntimeModel::Yolov8SegM(_)
-            | RuntimeModel::Yolov8SegL(_)
-            | RuntimeModel::Yolov8SegX(_)
-            | RuntimeModel::Yolo26SegN(_)
-            | RuntimeModel::Yolo26SegS(_)
-            | RuntimeModel::Yolo26SegM(_)
-            | RuntimeModel::Yolo26SegL(_)
-            | RuntimeModel::Yolo26SegX(_) => {
-                Ok(LetterboxedImage::ultralytics(image, self.input_size, 32))
-            }
-            _ => Err(format!(
-                "{} is not a segmentation model; instance masks are available for \
-                 yolo11n/s/m/l/x-seg, yolov8n/s/m/l/x-seg, and yolo26n/s/m/l/x-seg",
                 self.model_id
             )
             .into()),
@@ -3581,72 +3068,36 @@ pub(crate) fn end2end_topk_detections(
     max_detections: usize,
     confidence_threshold: f32,
 ) -> Vec<Vec<Vec<BoundingBox>>> {
-    let [batch, anchors, classes] = scores.dims();
-    let keep = max_detections.min(anchors);
-    let boxes: Vec<f32> = boxes.into_data().iter::<f32>().collect();
-    let scores: Vec<f32> = scores.into_data().iter::<f32>().collect();
-
-    let mut batches = Vec::with_capacity(batch);
-    for image in 0..batch {
-        let image_scores = &scores[image * anchors * classes..(image + 1) * anchors * classes];
-        let image_boxes = &boxes[image * anchors * 4..(image + 1) * anchors * 4];
-
-        let mut best_scores = Vec::with_capacity(anchors);
-        for anchor in 0..anchors {
-            let row = &image_scores[anchor * classes..(anchor + 1) * classes];
-            let mut best = f32::NEG_INFINITY;
-            for &score in row {
-                if score > best {
-                    best = score;
-                }
+    let [_, anchors, classes] = scores.dims();
+    let ([boxes], selected) = postprocess::scores::read(
+        burn::tensor::Transaction::default().register(boxes),
+        scores,
+        postprocess::scores::Selection::EndToEnd(max_detections),
+        confidence_threshold,
+    );
+    let boxes = postprocess::into_floats(boxes);
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(image, candidates)| {
+            let mut per_class = (0..classes).map(|_| Vec::new()).collect::<Vec<_>>();
+            for (score, anchor, class) in candidates {
+                let offset = (image * anchors + anchor) * 4;
+                per_class[class].push(decoded_box(&boxes[offset..offset + 4], score));
             }
-            best_scores.push(best);
-        }
-        // Anchors whose best score is below threshold cannot survive the confidence
-        // filter below, so drop them before the (anchor, class) expansion. When more
-        // than `keep` anchors remain above threshold this selects the same top-`keep`
-        // set as a full sort; otherwise the survivors are identical after filtering.
-        let mut anchor_order: Vec<usize> = (0..anchors)
-            .filter(|&anchor| best_scores[anchor] >= confidence_threshold)
-            .collect();
-        if anchor_order.len() > keep {
-            anchor_order
-                .select_nth_unstable_by(keep, |&a, &b| best_scores[b].total_cmp(&best_scores[a]));
-            anchor_order.truncate(keep);
-        }
-        anchor_order.sort_unstable_by(|&a, &b| best_scores[b].total_cmp(&best_scores[a]));
+            per_class
+        })
+        .collect()
+}
 
-        let mut candidates = Vec::with_capacity(anchor_order.len() * classes.min(8));
-        for (selected_index, &anchor) in anchor_order.iter().enumerate() {
-            let base = anchor * classes;
-            for class in 0..classes {
-                let score = image_scores[base + class];
-                if score >= confidence_threshold {
-                    candidates.push((score, selected_index, class));
-                }
-            }
-        }
-        if candidates.len() > keep {
-            candidates.select_nth_unstable_by(keep, |a, b| b.0.total_cmp(&a.0));
-            candidates.truncate(keep);
-        }
-        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-
-        let mut per_class = (0..classes).map(|_| Vec::new()).collect::<Vec<_>>();
-        for (score, selected_index, class) in candidates {
-            let anchor = anchor_order[selected_index];
-            let bbox = &image_boxes[anchor * 4..anchor * 4 + 4];
-            per_class[class].push(BoundingBox {
-                xmin: bbox[0],
-                ymin: bbox[1],
-                xmax: bbox[2],
-                ymax: bbox[3],
-                confidence: score,
-            });
-        }
-        batches.push(per_class);
+fn decoded_box(edges: &[f32], confidence: f32) -> BoundingBox {
+    BoundingBox {
+        xmin: edges[0],
+        ymin: edges[1],
+        xmax: edges[2],
+        ymax: edges[3],
+        confidence,
     }
-    batches
 }
 
 /// Resolve the default wgpu device and describe the adapter behind it.
@@ -3664,6 +3115,23 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
     static DEVICE: OnceLock<(Device, String)> = OnceLock::new();
     DEVICE
         .get_or_init(|| {
+            #[cfg(all(
+                feature = "pretrained",
+                not(target_os = "macos"),
+                not(target_family = "wasm")
+            ))]
+            let device = Device::wgpu_options()
+                .init_with_setup()
+                .map(|(device, setup)| {
+                    let _ = DEFAULT_GPU_SETUP.set(setup);
+                    device
+                })
+                .unwrap_or_else(|_| Device::wgpu(DeviceKind::DefaultDevice));
+            #[cfg(not(all(
+                feature = "pretrained",
+                not(target_os = "macos"),
+                not(target_family = "wasm")
+            )))]
             let device = Device::wgpu(DeviceKind::DefaultDevice);
             let description = device.identity().map_or_else(
                 || format!("{device:?}"),
@@ -3672,6 +3140,26 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
             (device, description)
         })
         .clone()
+}
+
+#[cfg(all(
+    feature = "gpu",
+    feature = "pretrained",
+    not(target_os = "macos"),
+    not(target_family = "wasm")
+))]
+static DEFAULT_GPU_SETUP: std::sync::OnceLock<burn::tensor::wgpu::WgpuSetup> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(
+    feature = "gpu",
+    feature = "pretrained",
+    not(target_os = "macos"),
+    not(target_family = "wasm")
+))]
+fn default_gpu_setup() -> Option<&'static burn::tensor::wgpu::WgpuSetup> {
+    default_wgpu_device();
+    DEFAULT_GPU_SETUP.get()
 }
 
 /// Draw labeled detection rectangles on a copy of the image.
@@ -4113,6 +3601,150 @@ mod tests {
     use super::*;
 
     #[test]
+    fn segmentation_box_branch_matches_the_full_head_for_custom_classes() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let device = Device::flex();
+                let classes = 83;
+                let pixels: Vec<f32> = (0..3 * 32 * 64).map(|i| (i % 251) as f32 / 255.0).collect();
+                let input = Tensor::from_data(
+                    burn::tensor::TensorData::new(pixels, [1, 3, 32, 64]),
+                    &device,
+                );
+                let check = |(boxes, scores): (Tensor<3>, Tensor<3>),
+                             expected_boxes: Tensor<3>,
+                             expected_scores: Tensor<3>| {
+                    assert_eq!(scores.dims()[2], classes);
+                    assert_eq!(boxes.into_data(), expected_boxes.into_data());
+                    assert_eq!(scores.into_data(), expected_scores.into_data());
+                };
+                {
+                    let model =
+                        crate::models::yolov8::Yolov8SegNConfig.init_with_classes(classes, &device);
+                    let full = model.segment(input.clone());
+                    check(model.detect(input.clone()), full.boxes, full.scores);
+                }
+                {
+                    let model =
+                        crate::models::yolo11::Yolo11SegNConfig.init_with_classes(classes, &device);
+                    let full = model.segment(input.clone());
+                    check(model.detect(input.clone()), full.boxes, full.scores);
+                }
+                let model =
+                    crate::models::yolo26::Yolo26SegNConfig.init_with_classes(classes, &device);
+                let full = model.segment(input.clone());
+                check(model.detect(input), full.decoded.boxes, full.decoded.scores);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn classic_mask_selection_preserves_anchor_and_total_order_class_ties() {
+        let device = Device::flex();
+        // Anchors 0 and 1 choose the last tied class, and overlap. Negative NaN ranks
+        // below numbers, positive NaN above them, and +0 above -0.
+        let rows = [[
+            [0.8, 0.1, 0.8],
+            [0.7, 0.1, 0.7],
+            [-f32::NAN, -0.0, 0.0],
+            [0.5, f32::NAN, 0.5],
+            [0.0, 0.9, 0.0],
+        ]];
+        let head = crate::models::yolo11::SegmentOutput {
+            boxes: Tensor::from_data(
+                [[
+                    [0.0, 0.0, 2.0, 2.0],
+                    [0.0, 0.0, 2.0, 2.0],
+                    [4.0, 4.0, 2.0, 2.0],
+                    [8.0, 8.0, 2.0, 2.0],
+                    [12.0, 12.0, 2.0, 2.0],
+                ]],
+                &device,
+            ),
+            scores: Tensor::from_data(rows, &device),
+            coefficients: Tensor::zeros([1, 1, 5], &device),
+            prototypes: Tensor::zeros([1, 1, 2, 2], &device),
+        };
+        let boxes = classic_mask_boxes(head.boxes.clone(), head.scores.clone(), 0.5, 0.0);
+        let out = decode_classic_segmentation(head, 0.5, 0.0);
+        assert_eq!(
+            boxes[0]
+                .iter()
+                .enumerate()
+                .flat_map(|(class, group)| group.iter().map(move |b| (
+                    class,
+                    b.xmin.to_bits(),
+                    b.confidence.to_bits()
+                )))
+                .collect::<Vec<_>>(),
+            out.candidates
+                .iter()
+                .map(|candidate| (
+                    candidate.class_id,
+                    candidate.bbox.xmin.to_bits(),
+                    candidate.bbox.confidence.to_bits()
+                ))
+                .collect::<Vec<_>>()
+        );
+        let selected = out
+            .candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.class_id,
+                    candidate.anchor,
+                    candidate.bbox.confidence.to_bits(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            [
+                (1, 3, f32::NAN.to_bits()),
+                (1, 4, 0.9_f32.to_bits()),
+                (2, 0, 0.8_f32.to_bits()),
+                (2, 2, 0.0_f32.to_bits())
+            ]
+        );
+    }
+
+    #[test]
+    fn end_to_end_selection_retains_multiple_classes_and_threshold_equality() {
+        let device = Device::flex();
+        let scores = Tensor::from_data(
+            [[
+                [0.9, 0.92, f32::NAN],
+                [0.92, 0.1, 0.1],
+                [0.8, 0.91, 0.1],
+                [0.93, 0.95, 0.0],
+            ]],
+            &device,
+        );
+        let boxes = Tensor::from_data(
+            [[
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 0.0, 2.0, 1.0],
+                [2.0, 0.0, 3.0, 1.0],
+                [3.0, 0.0, 4.0, 1.0],
+            ]],
+            &device,
+        );
+        let detections = end2end_topk_detections(boxes, scores, 4, 0.92);
+        assert_eq!(
+            detections[0][0].iter().map(|b| b.xmin).collect::<Vec<_>>(),
+            [3.0, 1.0]
+        );
+        assert_eq!(
+            detections[0][1].iter().map(|b| b.xmin).collect::<Vec<_>>(),
+            [3.0, 0.0]
+        );
+        assert!(detections[0][2].is_empty());
+    }
+
+    #[test]
     fn selects_nearest_benchmark_percentiles() {
         let samples = [1.0, 2.0, 3.0, 4.0, 5.0];
         assert_eq!(benchmark_percentile(&samples, 0.50), 3.0);
@@ -4184,6 +3816,45 @@ mod tests {
         let mask = source_semantic_mask(&logits, 64, 64, &prepared);
         assert_eq!((mask.width, mask.height), (100, 60));
         assert!(mask.data.iter().all(|pixel| *pixel == 1));
+    }
+
+    #[test]
+    fn dense_maps_match_two_bilinear_resizes_with_asymmetric_padding() {
+        let prepared = LetterboxedImage::ultralytics(&DynamicImage::new_rgb8(5, 3), 8, 8);
+        // A 3x2 plane is resized to 8x8, cropped to rows [1,6), then resized to 5x3.
+        let plane = vec![1., -2., 3., -3., 2., -1.];
+        let depth = DepthMapCpu {
+            width: 3,
+            height: 2,
+            data: plane.clone(),
+        };
+        let expected = [
+            0.783333, -0.233333, -1.145833, 0.966667, 2.745833, -0.5, -0.5, -0.3125, 0.7, 1.4625,
+            -2.104167, -0.833333, 0.729167, 0.366667, -0.141667,
+        ];
+        for (actual, expected) in source_depth_map(&depth, 8, 8, &prepared)
+            .data
+            .iter()
+            .zip(expected)
+        {
+            assert!((actual - expected).abs() < 2e-6);
+        }
+        let mut logits = SemanticLogitsCpu {
+            width: 3,
+            height: 2,
+            num_classes: 1,
+            data: plane,
+        };
+        assert_eq!(
+            source_semantic_mask(&logits, 8, 8, &prepared).data,
+            [1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0]
+        );
+        logits.data.extend([0.5, 1.5, -1., 2., -3., 3.]);
+        logits.num_classes = 2;
+        assert_eq!(
+            source_semantic_mask(&logits, 8, 8, &prepared).data,
+            [0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1]
+        );
     }
 
     #[test]

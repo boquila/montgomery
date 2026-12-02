@@ -1,11 +1,10 @@
 """Run the reproducible Montgomery/Burn vs Ultralytics/PyTorch training matrix.
 
-Run from the repository root with the locked CUDA benchmark environment:
+With prepared weights and datasets, run from the repository root:
 
-    uv run --project tools tools/bench_training_matrix.py
+    uv run --locked --project tools tools/bench_training_matrix.py
 
-Generated checkpoints and logs stay under target/. The compact JSON result is consumed by
-tools/plot_training_comparison.py and is suitable for copying into docs/assets/.
+The training-only results and logs go under target/.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -22,6 +22,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,8 @@ ULTRA_SCRIPT = ROOT / "tools" / "bench_ultralytics_train.py"
 ULTRA_VALIDATION_SCRIPT = ROOT / "tools" / "validate_ultralytics_training.py"
 DATA_SCRIPT = ROOT / "tools" / "prepare_training_benchmark_data.py"
 DEFAULT_OUTPUT = ROOT / "target" / "performance-comparison" / "results.json"
+WEIGHTS = ROOT / "target"
+DATA = DEFAULT_OUTPUT.parent / "data"
 
 
 class ObservedCommandError(RuntimeError):
@@ -46,8 +49,20 @@ class ObservedCommandError(RuntimeError):
         self.record = record
 
 
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def training_weight_hashes(directory: Path, models: Iterable[str]) -> dict[str, dict[str, str]]:
+    return {
+        model: {"native": sha256(directory / f"{model}.bpk"), "ultralytics": sha256(directory / f"{model}.pt")}
+        for model in sorted(set(models))
+    }
+
+
 def repository_metadata() -> dict[str, Any]:
-    metadata: dict[str, Any] = {}
+    metadata: dict[str, Any] = {"checkout_cargo_lock_sha256": sha256(ROOT / "Cargo.lock")}
     try:
         metadata["revision"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -57,16 +72,20 @@ def repository_metadata() -> dict[str, Any]:
                 ["git", "status", "--short"], cwd=ROOT, text=True
             ).strip()
         )
+        metadata["checkout_describe"] = subprocess.check_output(
+            ["git", "describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
     except (OSError, subprocess.CalledProcessError):
         metadata["revision"] = None
         metadata["dirty"] = None
     if NATIVE.is_file():
         metadata["native_binary"] = str(NATIVE)
-        digest = hashlib.sha256()
-        with NATIVE.open("rb") as binary:
-            for chunk in iter(lambda: binary.read(1024 * 1024), b""):
-                digest.update(chunk)
-        metadata["native_binary_sha256"] = digest.hexdigest()
+        metadata["native_version"] = subprocess.check_output(
+            [str(NATIVE), "--version"], cwd=ROOT, text=True
+        ).strip()
+        metadata["native_binary_sha256"] = sha256(NATIVE)
     return metadata
 
 
@@ -82,11 +101,11 @@ class Scenario:
 
     @property
     def native_weights(self) -> Path:
-        return ROOT / "target" / f"{self.model}.bpk"
+        return WEIGHTS / f"{self.model}.bpk"
 
     @property
     def ultralytics_weights(self) -> Path:
-        return ROOT / "target" / f"{self.model}.pt"
+        return WEIGHTS / f"{self.model}.pt"
 
     @property
     def native_data(self) -> Path:
@@ -95,12 +114,12 @@ class Scenario:
             "detect": "coco8.yaml",
             "segment": "coco8-seg.yaml",
         }
-        return ROOT / "target" / "performance-comparison" / "data" / names[self.task]
+        return DATA / names[self.task]
 
     @property
     def ultralytics_data(self) -> Path:
         if self.task == "classify":
-            return ROOT / "target" / "performance-comparison" / "data" / "imagenet10"
+            return DATA / "imagenet10"
         return self.native_data
 
 
@@ -193,17 +212,45 @@ def command_for(framework: str, scenario: Scenario, project: Path, name: str) ->
     ]
 
 
-def read_curve(path: Path, framework: str, task: str) -> list[float]:
-    if not path.exists():
-        return []
+def read_curve(
+    path: Path, framework: str, task: str, epochs: int
+) -> tuple[list[float], dict[str, list[float]]]:
     with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    if framework == "native":
-        return [float(row["train/loss"]) for row in rows]
-    if task == "classify":
-        return [float(row["train/loss"]) for row in rows]
-    keys = ["train/box_loss", "train/seg_loss", "train/cls_loss", "train/dfl_loss"]
-    return [sum(float(row[key]) for key in keys if key in row and row[key]) for row in rows]
+        reader = csv.DictReader(handle)
+        rows = list(reader)
+        fields = reader.fieldnames or []
+    if [int(row["epoch"]) for row in rows] != list(range(1, epochs + 1)):
+        raise ValueError(f"{path} must contain one row for each of the {epochs} training epochs")
+
+    required = {"train/loss"}
+    if framework == "ultralytics" and task != "classify":
+        required = {"train/box_loss", "train/cls_loss"}
+        regression = {"train/dfl_loss", "train/l1_loss"}.intersection(fields)
+        if not regression:
+            raise ValueError(f"{path} is missing the DFL or L1 regression loss")
+        required.update(regression)
+        if task == "segment":
+            required.update(("train/seg_loss", "train/sem_loss"))
+    if missing := required.difference(fields):
+        raise ValueError(f"{path} is missing loss columns: {sorted(missing)}")
+    curves = {}
+    for key in fields:
+        if key != "train/loss" and not (key.startswith("train/") and key.endswith("_loss")):
+            continue
+        # Native writes a common CSV header and leaves unused components empty.
+        if framework == "native" and key not in required and all(row[key] == "" for row in rows):
+            continue
+        values = [float(row[key]) for row in rows]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError(f"{path} contains a non-finite {key}")
+        curves[key] = values
+    if "train/loss" in required:
+        total = curves.pop("train/loss")
+    else:
+        total = [sum(epoch_values) for epoch_values in zip(*curves.values(), strict=True)]
+        if not all(math.isfinite(value) for value in total):
+            raise ValueError(f"{path} contains a non-finite sum of training losses")
+    return total, curves
 
 
 def find_native_run(stdout: str) -> Path:
@@ -321,12 +368,12 @@ def run_once(
             if metadata_path.exists()
             else {}
         )
-        if framework == "native" and framework_metadata.get("arithmetic") != "strict-fp32":
+        if framework == "native" and framework_metadata.get("tensor_storage") != "f32":
             raise RuntimeError(
-                "native benchmark binary is not a strict-FP32 training build "
-                f"(reported {framework_metadata.get('arithmetic')!r})"
+                "native benchmark requires FP32 training tensors "
+                f"(reported {framework_metadata.get('tensor_storage')!r})"
             )
-        curve = read_curve(metrics, framework, scenario.task)
+        curve, components = read_curve(metrics, framework, scenario.task, scenario.epochs)
     except Exception as error:
         raise ObservedCommandError(
             f"{scenario.id} {framework} output parsing failed: {error}",
@@ -349,9 +396,10 @@ def run_once(
         "internal_seconds": internal_seconds,
         "command": normalized_command,
         "framework_metadata": framework_metadata,
-        "run_dir": str(run_dir.relative_to(ROOT)),
+        "run_dir": str(run_dir.relative_to(ROOT) if run_dir.is_relative_to(ROOT) else run_dir),
         "loss_curve": curve,
-        "final_loss": curve[-1] if curve else None,
+        "loss_components": components,
+        "final_loss": curve[-1],
         "resources": resources,
     }
     if validate:
@@ -558,11 +606,23 @@ def validate_resume_compatibility(
         raise ValueError("cannot resume a result with a different schema")
     if existing.get("methodology") != requested["methodology"]:
         raise ValueError("cannot resume a result with different benchmark settings")
+    previous_binary = existing.get("source", {}).get("native_binary_sha256")
+    requested_binary = requested.get("source", {}).get("native_binary_sha256")
+    if not previous_binary or previous_binary != requested_binary:
+        raise ValueError("cannot resume without a matching Montgomery executable SHA-256")
+    previous_weights = existing.get("weights_sha256", {})
+    for model, weights in requested.get("weights_sha256", {}).items():
+        if model in previous_weights and weights != previous_weights[model]:
+            raise ValueError(f"cannot resume with different weights for {model}")
+        if model not in previous_weights and any(s["scenario"]["model"] == model for s in existing["scenarios"]):
+            raise ValueError(f"cannot verify the weights already measured for {model}")
 
 
 def main() -> None:
+    global NATIVE, WEIGHTS, DATA
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--inputs", type=Path, help="directory with prepared weights/ and data/")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
         "--segmentation-repeats",
@@ -598,7 +658,6 @@ def main() -> None:
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     if args.native_binary is not None:
-        global NATIVE
         NATIVE = args.native_binary.resolve()
     if not NATIVE.is_file():
         parser.error(f"native executable does not exist: {NATIVE}")
@@ -618,13 +677,17 @@ def main() -> None:
         scenarios = selected_scenarios(args.scenario, args.docs_matrix)
     except ValueError as error:
         parser.error(str(error))
-    subprocess.run([sys.executable, str(DATA_SCRIPT)], cwd=ROOT, check=True)
+    if args.inputs:
+        WEIGHTS = args.inputs.resolve() / "weights"
+        DATA = args.inputs.resolve() / "data"
+    else:
+        subprocess.run([sys.executable, str(DATA_SCRIPT)], cwd=ROOT, check=True)
     validate_assets(scenarios)
     output = args.output.resolve()
     output_root = output.parent
     output_root.mkdir(parents=True, exist_ok=True)
     new_result: dict[str, Any] = {
-        "schema": "montgomery-training-comparison-v5",
+        "schema": "montgomery-training-comparison-v6",
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "methodology": {
             "timer": "external process wall clock",
@@ -635,12 +698,20 @@ def main() -> None:
             "workers": 4,
             "native_prefetch": 2,
             "seed": 0,
-            "precision": "strict FP32",
+            "precision": "FP32 training tensors, backend-default arithmetic, Ultralytics AMP disabled",
             "optimizer": "AdamW",
+            "loss_curve": (
+                "Montgomery reports its training total. Ultralytics reports the sum of its "
+                "logged training components, including the semantic term for segmentation. "
+                "For YOLO26, Ultralytics logs only the one-to-one head."
+            ),
             "validation_in_timed_region": False,
             "post_training_validation": "first trial of each ten-epoch convergence scenario",
             "checkpoint_each_epoch": True,
-            "checkpoint_semantics": "full optimizer/model state remains resumable for both",
+            "checkpoint_semantics": (
+                "Montgomery saves the full-precision model, EMA and optimizer. "
+                "Ultralytics saves the EMA in FP16 and AdamW moments in mixed precision."
+            ),
             "classification_imgsz": 224,
             "vision_baseline_imgsz": 640,
             "vision_resolution_sweep": [640, 1280],
@@ -682,6 +753,7 @@ def main() -> None:
             "python": sys.version,
         },
         "source": repository_metadata(),
+        "weights_sha256": training_weight_hashes(WEIGHTS, (s.model for s in scenarios)),
         "scenarios": [],
         "failures": [],
     }
@@ -689,6 +761,7 @@ def main() -> None:
         result = json.loads(output.read_text(encoding="utf-8"))
         validate_resume_compatibility(result, new_result)
         result.setdefault("failures", [])
+        result.setdefault("weights_sha256", {}).update(new_result["weights_sha256"])
     else:
         result = new_result
     completed_ids = {entry["scenario"]["id"] for entry in result["scenarios"]}

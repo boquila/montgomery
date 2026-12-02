@@ -176,7 +176,7 @@ impl RunDirectory {
             "format": "montgomery-training-run-v1",
             "crate_version": env!("CARGO_PKG_VERSION"),
             "backend": "burn-wgpu",
-            "arithmetic": "strict-fp32",
+            "arithmetic": "backend-default",
             "tensor_storage": "f32",
             "adapter": adapter,
             "dataset_fingerprint": dataset.fingerprint,

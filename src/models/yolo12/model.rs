@@ -420,6 +420,8 @@ impl Yolo12XConfig {
     }
 }
 
+fold_children!(Yolo12N, Yolo12S, Yolo12M, Yolo12L, Yolo12X => [body, head]);
+
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;

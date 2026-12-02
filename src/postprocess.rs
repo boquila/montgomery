@@ -1,7 +1,9 @@
 //! Shared detection post-processing primitives.
 
+pub(crate) mod scores;
+
 use alloc::vec::Vec;
-use burn::tensor::{ElementConversion, Tensor};
+use burn::tensor::{Tensor, TensorData, Transaction};
 
 pub struct BoundingBox {
     pub xmin: f32,
@@ -35,71 +37,50 @@ pub fn nms(
     score_threshold: f32,
 ) -> Vec<Vec<Vec<BoundingBox>>> {
     let [batch_size, num_boxes, num_classes] = scores.dims();
+    let (best_scores, best_classes) = scores.max_dim_with_indices(2);
+    let [boxes, best_scores, best_classes]: [TensorData; 3] = Transaction::default()
+        .register(boxes)
+        .register(best_scores)
+        .register(best_classes)
+        .execute()
+        .try_into()
+        .expect("three detection outputs");
+    let boxes = into_floats(boxes);
+    let best_scores = into_floats(best_scores);
+    let best_classes = best_classes
+        .try_into_vec_as::<i64>()
+        .expect("integer classes");
 
-    // Bounding boxes grouped by batch and by (maximum) class index
-    let mut bboxes = boxes
-        .iter_dim(0)
-        .zip(scores.iter_dim(0))
-        // Per-batch
-        .map(|(candidate_boxes, candidate_scores)| {
-            // Keep max scoring boxes only ([num_boxes, 1], [num_boxes, 1])
-            let (cls_score, cls_idx) = candidate_scores.squeeze_dim::<2>(0).max_dim_with_indices(1);
-            let cls_score: Vec<_> = cls_score
-                .into_data()
-                .iter::<f32>()
-                .map(|v| v.elem::<f32>())
-                .collect();
-            let cls_idx: Vec<_> = cls_idx
-                .into_data()
-                .iter::<i64>()
-                .map(|v| v.elem::<i64>() as usize)
-                .collect();
-
-            // [num_boxes, 4]
-            let candidate_boxes: Vec<_> = candidate_boxes
-                .into_data()
-                .iter::<f32>()
-                .map(|v| v.elem::<f32>())
-                .collect();
-
-            // Per-class filtering based on score: single pass partitioned by argmax class.
-            // (Previously this scanned all boxes once per class plus a wasted ascending sort
-            // per class that `non_maximum_suppression` immediately re-sorted descending.)
+    (0..batch_size)
+        .map(|batch| {
             let mut per_class: Vec<Vec<BoundingBox>> =
                 (0..num_classes).map(|_| Vec::new()).collect();
-            // Reserve roughly even distribution to avoid regrowth; over-reserve slightly when
-            // num_boxes is small.
-            let per_class_cap = (num_boxes / num_classes.max(1)).max(4);
-            for vec in per_class.iter_mut() {
-                vec.reserve(per_class_cap);
-            }
-            for box_idx in 0..num_boxes {
-                let box_cls_score = cls_score[box_idx];
-                if box_cls_score < score_threshold {
+            for index in batch * num_boxes..(batch + 1) * num_boxes {
+                let score = best_scores[index];
+                let class = best_classes[index] as usize;
+                if score < score_threshold || class >= num_classes {
                     continue;
                 }
-                let box_cls_idx = cls_idx[box_idx];
-                if box_cls_idx >= num_classes {
-                    continue;
-                }
-                let bbox = &candidate_boxes[box_idx * 4..box_idx * 4 + 4];
-                per_class[box_cls_idx].push(BoundingBox {
-                    xmin: bbox[0] - bbox[2] / 2.,
-                    ymin: bbox[1] - bbox[3] / 2.,
-                    xmax: bbox[0] + bbox[2] / 2.,
-                    ymax: bbox[1] + bbox[3] / 2.,
-                    confidence: box_cls_score,
-                });
+                per_class[class].push(center_box(&boxes[4 * index..4 * index + 4], score));
             }
+            non_maximum_suppression(&mut per_class, iou_threshold);
             per_class
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
-    for batch_bboxes in bboxes.iter_mut().take(batch_size) {
-        non_maximum_suppression(batch_bboxes, iou_threshold);
+pub(crate) fn into_floats(tensor: TensorData) -> Vec<f32> {
+    tensor.try_into_vec_as().expect("f32 head output")
+}
+
+pub(crate) fn center_box(bbox: &[f32], confidence: f32) -> BoundingBox {
+    BoundingBox {
+        xmin: bbox[0] - bbox[2] / 2.0,
+        ymin: bbox[1] - bbox[3] / 2.0,
+        xmax: bbox[0] + bbox[2] / 2.0,
+        ymax: bbox[1] + bbox[3] / 2.0,
+        confidence,
     }
-
-    bboxes
 }
 
 /// Intersection over union of two bounding boxes.
@@ -120,54 +101,62 @@ pub fn iou(b1: &BoundingBox, b2: &BoundingBox) -> f32 {
 
 /// Perform non-maximum suppression over boxes of the same class.
 pub fn non_maximum_suppression(bboxes: &mut [Vec<BoundingBox>], threshold: f32) {
-    for bboxes_for_class in bboxes.iter_mut() {
-        if bboxes_for_class.len() < 2 {
-            continue;
-        }
-        bboxes_for_class.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
-        let len = bboxes_for_class.len();
-        let mut areas = Vec::with_capacity(len);
-        for bbox in bboxes_for_class.iter() {
-            areas.push((bbox.xmax - bbox.xmin).max(0.) * (bbox.ymax - bbox.ymin).max(0.));
-        }
-        let mut current_index = 0;
-        for index in 0..len {
-            let (xmin, ymin, xmax, ymax) = {
-                let current = &bboxes_for_class[index];
-                (current.xmin, current.ymin, current.xmax, current.ymax)
-            };
-            let mut drop = false;
-            for prev_index in 0..current_index {
-                let kept = &bboxes_for_class[prev_index];
-                // AABB early-reject before the full IoU.
-                if kept.xmax <= xmin || kept.xmin >= xmax || kept.ymax <= ymin || kept.ymin >= ymax
-                {
-                    continue;
-                }
-                let i_xmin = kept.xmin.max(xmin);
-                let i_xmax = kept.xmax.min(xmax);
-                let i_ymin = kept.ymin.max(ymin);
-                let i_ymax = kept.ymax.min(ymax);
-                let i_area = (i_xmax - i_xmin).max(0.) * (i_ymax - i_ymin).max(0.);
-                if i_area == 0.0 {
-                    continue;
-                }
-                let union = areas[prev_index] + areas[index] - i_area;
-                if union > 0.0 && i_area / union > threshold {
-                    drop = true;
-                    break;
-                }
-            }
-            if !drop {
-                if current_index != index {
-                    bboxes_for_class.swap(current_index, index);
-                    areas.swap(current_index, index);
-                }
-                current_index += 1;
-            }
-        }
-        bboxes_for_class.truncate(current_index);
+    for class in bboxes {
+        suppress_class(class, threshold, |bbox| bbox);
     }
+}
+
+pub(crate) fn suppress_class<T>(
+    bboxes_for_class: &mut Vec<T>,
+    threshold: f32,
+    bbox: impl Fn(&T) -> &BoundingBox,
+) {
+    if bboxes_for_class.len() < 2 {
+        return;
+    }
+    bboxes_for_class.sort_unstable_by(|a, b| bbox(b).confidence.total_cmp(&bbox(a).confidence));
+    let len = bboxes_for_class.len();
+    let mut areas = Vec::with_capacity(len);
+    for item in bboxes_for_class.iter() {
+        let bbox = bbox(item);
+        areas.push((bbox.xmax - bbox.xmin).max(0.) * (bbox.ymax - bbox.ymin).max(0.));
+    }
+    let mut current_index = 0;
+    for index in 0..len {
+        let (xmin, ymin, xmax, ymax) = {
+            let current = bbox(&bboxes_for_class[index]);
+            (current.xmin, current.ymin, current.xmax, current.ymax)
+        };
+        let mut drop = false;
+        for prev_index in 0..current_index {
+            let kept = bbox(&bboxes_for_class[prev_index]);
+            // AABB early-reject before the full IoU.
+            if kept.xmax <= xmin || kept.xmin >= xmax || kept.ymax <= ymin || kept.ymin >= ymax {
+                continue;
+            }
+            let i_xmin = kept.xmin.max(xmin);
+            let i_xmax = kept.xmax.min(xmax);
+            let i_ymin = kept.ymin.max(ymin);
+            let i_ymax = kept.ymax.min(ymax);
+            let i_area = (i_xmax - i_xmin).max(0.) * (i_ymax - i_ymin).max(0.);
+            if i_area == 0.0 {
+                continue;
+            }
+            let union = areas[prev_index] + areas[index] - i_area;
+            if union > 0.0 && i_area / union > threshold {
+                drop = true;
+                break;
+            }
+        }
+        if !drop {
+            if current_index != index {
+                bboxes_for_class.swap(current_index, index);
+                areas.swap(current_index, index);
+            }
+            current_index += 1;
+        }
+    }
+    bboxes_for_class.truncate(current_index);
 }
 
 #[cfg(test)]
@@ -191,5 +180,36 @@ mod tests {
 
         assert!((iou(&first, &second) - 1.0 / 3.0).abs() < 1e-6);
         assert_eq!(iou(&first, &bbox(10.0, 0.0, 20.0, 10.0)), 0.0);
+    }
+
+    #[test]
+    fn batched_nms_preserves_per_image_argmax_on_ties() {
+        let device = burn::tensor::Device::flex();
+        let scores = Tensor::from_data(
+            [
+                [[0.7, 0.7, 0.4], [0.1, 0.9, 0.1]],
+                [[0.3, 0.3, 0.3], [0.8, 0.1, 0.8]],
+            ],
+            &device,
+        );
+        let expected = scores
+            .clone()
+            .iter_dim(0)
+            .map(|row| {
+                let (_, classes) = row.squeeze_dim::<2>(0).max_dim_with_indices(1);
+                classes.into_data().try_into_vec_as::<i64>().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let boxes = Tensor::from_data([[[1.0, 1.0, 2.0, 2.0], [5.0, 5.0, 2.0, 2.0]]; 2], &device);
+        let actual = nms(boxes, scores, 0.5, 0.3);
+        for (classes, detections) in expected.iter().zip(actual) {
+            for (anchor, &class) in classes.iter().enumerate() {
+                assert!(
+                    detections[class as usize]
+                        .iter()
+                        .any(|b| b.xmin == 4.0 * anchor as f32)
+                );
+            }
+        }
     }
 }

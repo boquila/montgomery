@@ -536,6 +536,8 @@ impl Yolo26XConfig {
     }
 }
 
+fold_children!(Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X => [body, head]);
+
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;

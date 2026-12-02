@@ -100,6 +100,8 @@ impl Yolov3TinyConfig {
     }
 }
 
+fold_children!(Yolov3Tiny => [body, head]);
+
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;

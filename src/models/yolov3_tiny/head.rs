@@ -1,10 +1,11 @@
 use burn::{
     module::Module,
     nn::conv::{Conv2d, Conv2dConfig},
-    tensor::{Device, Tensor, TensorData, activation},
+    tensor::{Device, Tensor, activation},
 };
 
 use super::body::{Conv, ConvConfig, Yolov3TinyFeatures};
+use crate::models::decode::DecodeCache;
 
 const DEFAULT_NUM_CLASSES: usize = 80;
 const REG_MAX: usize = 16;
@@ -80,6 +81,8 @@ impl DetectionBranchConfig {
 /// Ultralytics anchor-free, objectness-free split detection head used by YOLOv3-Tiny-U.
 #[derive(Module, Debug)]
 pub struct DetectHead {
+    #[module(skip)]
+    decode: DecodeCache<2, REG_MAX>,
     p4: DetectionBranch,
     p5: DetectionBranch,
 }
@@ -101,30 +104,16 @@ impl DetectHead {
         let raw = self.forward_raw(features);
         let [batch, _, anchors_count] = raw.boxes.dims();
 
-        // DFL integral: softmax each 16-bin side distribution, then project onto [0, 15].
-        let distribution =
-            activation::softmax(raw.boxes.reshape([batch, 4, REG_MAX, anchors_count]), 2);
-        let projection = Tensor::<4>::from_data(
-            TensorData::new(
-                (0..REG_MAX).map(|value| value as f32).collect(),
-                [1, 1, REG_MAX, 1],
-            ),
-            &device,
-        );
-        let distances = (distribution * projection)
-            .sum_dim(2)
-            .squeeze_dim::<3>(2)
-            .swap_dims(1, 2);
-
-        let (anchors, strides) = make_anchors(
+        let grid = self.decode.grid(
             [
-                (p4_shape[2], p4_shape[3], 16.0),
-                (p5_shape[2], p5_shape[3], 32.0),
+                (p4_shape[2], p4_shape[3], 16),
+                (p5_shape[2], p5_shape[3], 32),
             ],
             &device,
         );
-        let anchors = anchors.unsqueeze::<3>();
-        let strides = strides.unsqueeze::<3>();
+        let distances = grid.dfl_distances(raw.boxes);
+        let anchors = grid.anchors;
+        let strides = grid.strides;
         let left_top = distances.clone().slice([0..batch, 0..anchors_count, 0..2]);
         let right_bottom = distances.slice([0..batch, 0..anchors_count, 2..4]);
         let boxes =
@@ -156,6 +145,7 @@ impl DetectHeadConfig {
 
     pub fn init(&self, device: &Device) -> DetectHead {
         DetectHead {
+            decode: DecodeCache::default(),
             p4: DetectionBranchConfig {
                 input_channels: 256,
                 num_classes: self.num_classes,
@@ -170,20 +160,17 @@ impl DetectHeadConfig {
     }
 }
 
-fn make_anchors(levels: [(usize, usize, f32); 2], device: &Device) -> (Tensor<2>, Tensor<2>) {
-    let total: usize = levels.iter().map(|(height, width, _)| height * width).sum();
-    let mut anchors = Vec::with_capacity(total * 2);
-    let mut strides = Vec::with_capacity(total);
-    for (height, width, stride) in levels {
-        for y in 0..height {
-            for x in 0..width {
-                anchors.extend([x as f32 + 0.5, y as f32 + 0.5]);
-                strides.push(stride);
-            }
+#[cfg(feature = "pretrained")]
+impl crate::models::PrepareForInference for DetectionBranch {
+    fn prepare_for_inference(&mut self, _: crate::models::KernelPolicy) {
+        for layer in [
+            &mut self.box_0,
+            &mut self.box_1,
+            &mut self.cls_0,
+            &mut self.cls_1,
+        ] {
+            layer.prepare_dense_conv(true);
         }
     }
-    (
-        Tensor::from_data(TensorData::new(anchors, [total, 2]), device),
-        Tensor::from_data(TensorData::new(strides, [total, 1]), device),
-    )
 }
+fold_children!(DetectHead => [p4, p5]);

@@ -838,13 +838,13 @@ fn predict(args: PredictArgs) -> montgomery::Result<()> {
         confidence: args.confidence,
         iou: args.iou,
     };
-    match args.device {
-        DeviceSelection::Cpu => run_predict(&args, options, Device::flex()),
+    let predictor = match args.device {
+        DeviceSelection::Cpu => Predictor::with_options(&args.model, options),
         #[cfg(feature = "gpu")]
         DeviceSelection::Gpu => {
-            let (device, adapter) = montgomery::default_wgpu_device();
+            let (_, adapter) = montgomery::default_wgpu_device();
             eprintln!("GPU adapter: {adapter}");
-            run_predict(&args, options, device)
+            Predictor::with_gpu_options(&args.model, options)
         }
         #[cfg(not(feature = "gpu"))]
         DeviceSelection::Gpu => Err(
@@ -852,7 +852,8 @@ fn predict(args: PredictArgs) -> montgomery::Result<()> {
              cargo build --release --features gpu"
                 .into(),
         ),
-    }
+    }?;
+    run_predict(&args, predictor)
 }
 
 fn bench(args: BenchArgs) -> montgomery::Result<()> {
@@ -865,17 +866,17 @@ fn bench(args: BenchArgs) -> montgomery::Result<()> {
             let device = Device::flex();
             run_bench(
                 &args,
-                device,
+                || Predictor::new_on_device(&args.model, device),
                 None,
                 device_started.elapsed().as_secs_f64() * 1e3,
             )
         }
         #[cfg(feature = "gpu")]
         DeviceSelection::Gpu => {
-            let (device, adapter) = montgomery::default_wgpu_device();
+            let (_, adapter) = montgomery::default_wgpu_device();
             run_bench(
                 &args,
-                device,
+                || Predictor::new_on_gpu(&args.model),
                 Some(adapter),
                 device_started.elapsed().as_secs_f64() * 1e3,
             )
@@ -891,12 +892,12 @@ fn bench(args: BenchArgs) -> montgomery::Result<()> {
 
 fn run_bench(
     args: &BenchArgs,
-    device: Device,
+    load: impl FnOnce() -> montgomery::Result<Predictor>,
     adapter: Option<String>,
     device_setup_ms: f64,
 ) -> montgomery::Result<()> {
     let load_started = Instant::now();
-    let predictor = Predictor::new_on_device(&args.model, device)?;
+    let predictor = load()?;
     let model_load_host_ms = load_started.elapsed().as_secs_f64() * 1e3;
     let inference = predictor.benchmark(BenchmarkOptions {
         warmup_runs: args.warmup,
@@ -955,18 +956,12 @@ fn print_bench_report(report: &BenchReport, json: bool) -> montgomery::Result<()
     Ok(())
 }
 
-fn run_predict(
-    args: &PredictArgs,
-    options: PredictOptions,
-    device: Device,
-) -> montgomery::Result<()> {
-    let model = args.model.clone();
+fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<()> {
     let output = args
         .output
         .clone()
         .unwrap_or_else(|| default_output(&args.source, args.masks));
 
-    let predictor: Predictor = Predictor::with_options_on_device(model, device, options)?;
     eprintln!(
         "Loaded {} ({}) with Burn.",
         args.model.display(),

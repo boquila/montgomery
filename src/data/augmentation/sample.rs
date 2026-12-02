@@ -101,6 +101,9 @@ impl ByteImage {
     pub fn data_mut(&mut self) -> &mut [u8] {
         &mut self.data
     }
+    pub(super) fn into_data(self) -> Vec<u8> {
+        self.data
+    }
     pub fn offset(&self, x: usize, y: usize, channel: usize) -> usize {
         (y * self.width + x) * self.channels + channel
     }
@@ -111,6 +114,32 @@ impl ByteImage {
     pub fn pixel_mut(&mut self, x: usize, y: usize) -> &mut [u8] {
         let start = self.offset(x, y, 0);
         &mut self.data[start..start + self.channels]
+    }
+
+    /// Copy the part of a rectangle that fits in both HWC images.
+    pub(super) fn copy_rect_from(
+        &mut self,
+        source: &Self,
+        [sx, sy]: [usize; 2],
+        [dx, dy]: [usize; 2],
+        [width, height]: [usize; 2],
+    ) {
+        let width = width
+            .min(source.width.saturating_sub(sx))
+            .min(self.width.saturating_sub(dx));
+        let height = height
+            .min(source.height.saturating_sub(sy))
+            .min(self.height.saturating_sub(dy));
+        if width == 0 || height == 0 {
+            return;
+        }
+        assert_eq!(self.channels, source.channels);
+        let bytes = width * self.channels;
+        for row in 0..height {
+            let from = source.offset(sx, sy + row, 0);
+            let to = self.offset(dx, dy + row, 0);
+            self.data[to..to + bytes].copy_from_slice(&source.data[from..from + bytes]);
+        }
     }
 }
 
@@ -150,11 +179,13 @@ impl AugSample {
         if imgsz == 0 {
             return Err(AugmentationError::new("loader image size must be positive"));
         }
-        let rgb = sample.image.to_rgb8();
+        let rgb = sample.image.into_rgb8();
         let original = [rgb.height() as usize, rgb.width() as usize];
-        let mut bgr = Vec::with_capacity(rgb.as_raw().len());
-        for pixel in rgb.as_raw().as_chunks::<3>().0 {
-            bgr.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        let mut bgr = rgb.into_raw();
+        // ImageBuffer permits trailing storage outside its pixel extent.
+        bgr.truncate(original[0] * original[1] * 3);
+        for pixel in bgr.as_chunks_mut::<3>().0 {
+            pixel.swap(0, 2);
         }
         let source_image = ByteImage::new(original[1], original[0], 3, ColorOrder::Bgr, bgr)?;
         let (width, height, ratio) = if stretch {
@@ -179,7 +210,11 @@ impl AugSample {
                 ],
             )
         };
-        let image = resize::resize(&source_image, width, height, Interpolation::Bilinear)?;
+        let image = if [height, width] == original {
+            source_image
+        } else {
+            resize::resize(&source_image, width, height, Interpolation::Bilinear)?
+        };
         let mut boxes = Vec::with_capacity(sample.targets.len());
         let mut classes = Vec::with_capacity(sample.targets.len());
         let has_segments = sample
@@ -312,3 +347,55 @@ impl fmt::Display for AugmentationError {
 }
 
 impl Error for AugmentationError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangle_copy_clips_both_images_and_preserves_every_channel() {
+        let source = ByteImage::new(4, 3, 2, ColorOrder::MultiChannel, (0..24).collect()).unwrap();
+        for (src, dst, size) in [
+            ([1, 0], [1, 1], [4, 4]),
+            ([3, 2], [0, 0], [2, 2]),
+            ([0, 3], [0, 0], [4, 1]),
+            ([0, 0], [4, 0], [1, 1]),
+        ] {
+            let mut actual = ByteImage::filled(3, 3, 2, ColorOrder::MultiChannel, 255);
+            let mut expected = actual.clone();
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    if src[0] + x < source.width
+                        && src[1] + y < source.height
+                        && dst[0] + x < expected.width
+                        && dst[1] + y < expected.height
+                    {
+                        expected
+                            .pixel_mut(dst[0] + x, dst[1] + y)
+                            .copy_from_slice(source.pixel(src[0] + x, src[1] + y));
+                    }
+                }
+            }
+            actual.copy_rect_from(&source, src, dst, size);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn loader_reuses_rgb_storage_at_the_requested_size() {
+        let pixels = vec![1, 2, 3, 4, 5, 6, 99];
+        let storage = pixels.as_ptr();
+        let rgb = image::RgbImage::from_raw(2, 1, pixels).unwrap();
+        let sample = VisionSample {
+            image: image::DynamicImage::ImageRgb8(rgb),
+            targets: vec![],
+            source_size: [2, 1],
+            image_id: "rgb".into(),
+        };
+        let sample = AugSample::from_vision(sample, 0, 2, false).unwrap();
+        assert_eq!(sample.image.data(), [3, 2, 1, 6, 5, 4]);
+        assert_eq!(sample.image.color(), ColorOrder::Bgr);
+        assert_eq!(sample.image.data().as_ptr(), storage);
+        assert_eq!(sample.geometry.ratio, [1.0; 2]);
+    }
+}

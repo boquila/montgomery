@@ -1,26 +1,32 @@
-use std::f32::consts::PI;
-
 use super::boxes::BoxXyxy;
 
-pub fn iou(a: BoxXyxy, b: BoxXyxy) -> f32 {
+fn intersection(a: BoxXyxy, b: BoxXyxy) -> f32 {
     let intersection_width = (a.xmax.min(b.xmax) - a.xmin.max(b.xmin)).max(0.0);
     let intersection_height = (a.ymax.min(b.ymax) - a.ymin.max(b.ymin)).max(0.0);
-    let intersection = intersection_width * intersection_height;
+    intersection_width * intersection_height
+}
+
+pub fn iou(a: BoxXyxy, b: BoxXyxy) -> f32 {
+    let intersection = intersection(a, b);
     intersection / (a.area() + b.area() - intersection + 1e-7)
 }
 
 /// Complete IoU in the form used by Ultralytics' detection loss.
 pub fn ciou(a: BoxXyxy, b: BoxXyxy) -> f32 {
-    let overlap = iou(a, b);
-    let [ax, ay] = a.center();
-    let [bx, by] = b.center();
-    let center_distance = (bx - ax).powi(2) + (by - ay).powi(2);
+    let intersection = intersection(a, b);
+    let (aw, ah) = (a.xmax - a.xmin, a.ymax - a.ymin + 1e-7);
+    let (bw, bh) = (b.xmax - b.xmin, b.ymax - b.ymin + 1e-7);
+    let overlap = intersection / (aw * ah + bw * bh - intersection + 1e-7);
+    let center_distance = ((b.xmin + b.xmax - a.xmin - a.xmax).powi(2)
+        + (b.ymin + b.ymax - a.ymin - a.ymax).powi(2))
+        * 0.25;
     let enclosing_width = a.xmax.max(b.xmax) - a.xmin.min(b.xmin);
     let enclosing_height = a.ymax.max(b.ymax) - a.ymin.min(b.ymin);
     let diagonal = enclosing_width.powi(2) + enclosing_height.powi(2) + 1e-7;
-    let v = 4.0 / PI.powi(2) * (b.width().atan2(b.height()) - a.width().atan2(a.height())).powi(2);
-    let alpha = v / (1.0 - overlap + v + 1e-7);
-    overlap - center_distance / diagonal - alpha * v
+    let v =
+        (4.0 / std::f64::consts::PI.powi(2)) as f32 * ((bw / bh).atan() - (aw / ah).atan()).powi(2);
+    let alpha = v / (v - overlap + (1.0 + 1e-7));
+    overlap - (center_distance / diagonal + alpha * v)
 }
 
 #[cfg(test)]

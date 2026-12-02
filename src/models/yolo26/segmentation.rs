@@ -62,29 +62,29 @@ pub struct Proto26 {
 impl Proto26 {
     /// Fuse the P4/P5 features onto P3 and project to the prototype maps at stride 4.
     pub fn forward(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> Tensor<4> {
-        self.forward_fused(p3, p4, p5).0
+        self.prototypes(self.fuse_features(p3, p4, p5))
     }
 
-    fn forward_fused(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+    fn fuse_features(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> Tensor<4> {
         let feat = p3 + super::blocks::upsample_nearest_2x(self.feat_refine_0.forward(p4));
-        let feat = feat
-            + super::blocks::upsample_nearest_2x(super::blocks::upsample_nearest_2x(
-                self.feat_refine_1.forward(p5),
-            ));
-        let x = self.cv1.forward(self.feat_fuse.forward(feat.clone()));
+        feat + super::blocks::upsample_nearest_2x(super::blocks::upsample_nearest_2x(
+            self.feat_refine_1.forward(p5),
+        ))
+    }
+
+    fn prototypes(&self, feat: Tensor<4>) -> Tensor<4> {
+        let x = self.cv1.forward(self.feat_fuse.forward(feat));
         let x = self.upsample.forward(x);
-        let prototypes = self.cv3.forward(self.cv2.forward(x));
-        #[cfg(feature = "training")]
+        self.cv3.forward(self.cv2.forward(x))
+    }
+
+    #[cfg(feature = "training")]
+    fn forward_train(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+        let feat = self.fuse_features(p3, p4, p5);
+        let prototypes = self.prototypes(feat.clone());
         let semantic = self
             .sem_out
             .forward(self.sem_1.forward(self.sem_0.forward(feat)));
-        #[cfg(not(feature = "training"))]
-        let semantic = prototypes.clone().slice([
-            0..prototypes.dims()[0],
-            0..1,
-            0..prototypes.dims()[2],
-            0..prototypes.dims()[3],
-        ]) * 0.0;
         (prototypes, semantic)
     }
 }
@@ -228,7 +228,7 @@ impl Yolo26SegHead {
             ],
             2,
         );
-        let (prototypes, semantic) = self.proto.forward_fused(p3, p4, p5);
+        let (prototypes, semantic) = self.proto.forward_train(p3, p4, p5);
         DualSegmentTrainOutput {
             detection,
             one_to_many_coefficients,
@@ -731,6 +731,13 @@ impl Yolo26SegXConfig {
         }
     }
 }
+
+segment_box_branch!(Yolo26SegN, Yolo26SegS, Yolo26SegM, Yolo26SegL, Yolo26SegX);
+
+fold_children!(Proto26 => [cv1, cv2, cv3, feat_refine_0, feat_refine_1, feat_fuse]);
+fold_children!(MaskBranch => [mask_0, mask_1]);
+fold_children!(Yolo26SegHead => [detect, proto, p3_mask, p4_mask, p5_mask]);
+fold_children!(Yolo26SegN, Yolo26SegS, Yolo26SegM, Yolo26SegL, Yolo26SegX => [body, head]);
 
 #[cfg(all(test, feature = "pretrained"))]
 mod parity_tests {

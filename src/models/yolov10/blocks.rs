@@ -1,8 +1,7 @@
 use burn::{
     module::Module,
     nn::{
-        BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
+        PaddingConfig2d,
         pool::{MaxPool2d, MaxPool2dConfig},
     },
     tensor::{
@@ -13,88 +12,8 @@ use burn::{
     },
 };
 
-/// Ultralytics `Conv` module: convolution, batch normalization, and optional SiLU activation.
-///
-/// Field names deliberately match the official checkpoint (`conv`, `bn`) so imported keys map
-/// onto the native graph without renaming.
-#[derive(Module, Debug)]
-pub struct Conv {
-    conv: Conv2d,
-    bn: BatchNorm,
-    act: bool,
-}
-
-impl Conv {
-    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let x = self.conv.forward(input);
-        let x = self.bn.forward(x);
-        if self.act { silu(x) } else { x }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ConvConfig {
-    in_channels: usize,
-    out_channels: usize,
-    kernel_size: usize,
-    stride: usize,
-    groups: usize,
-    act: bool,
-}
-
-impl ConvConfig {
-    pub(super) fn new(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: usize,
-        stride: usize,
-    ) -> Self {
-        Self {
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride,
-            groups: 1,
-            act: true,
-        }
-    }
-
-    pub(super) fn depthwise(mut self) -> Self {
-        self.groups = self.out_channels;
-        self
-    }
-
-    pub(super) fn without_act(mut self) -> Self {
-        self.act = false;
-        self
-    }
-
-    pub(super) fn init(&self, device: &Device) -> Conv {
-        let padding = (self.kernel_size - 1) / 2;
-        let conv = Conv2dConfig::new(
-            [self.in_channels, self.out_channels],
-            [self.kernel_size, self.kernel_size],
-        )
-        .with_stride([self.stride, self.stride])
-        .with_padding(PaddingConfig2d::Explicit(
-            padding, padding, padding, padding,
-        ))
-        .with_groups(self.groups)
-        .with_bias(false)
-        .init(device);
-        // Ultralytics' initialize_weights overrides PyTorch's BatchNorm defaults. Epsilon is part
-        // of the checkpoint's inference graph even though momentum only affects training.
-        let bn = BatchNormConfig::new(self.out_channels)
-            .with_epsilon(1e-3)
-            .with_momentum(0.03)
-            .init(device);
-        Conv {
-            conv,
-            bn,
-            act: self.act,
-        }
-    }
-}
+pub use crate::models::conv::Conv;
+pub(super) use crate::models::conv::ConvConfig;
 
 /// Ultralytics `RepVGGDW`: parallel depth-wise 7x7 and 3x3 convolutions summed and passed through
 /// SiLU. Field names match the official checkpoint.
@@ -102,11 +21,26 @@ impl ConvConfig {
 pub struct RepVggDw {
     conv: Conv,
     conv1: Conv,
+    #[module(skip)]
+    fused: bool,
 }
 
 impl RepVggDw {
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        silu(self.conv.forward(input.clone()) + self.conv1.forward(input))
+        if self.fused {
+            self.conv.forward(input)
+        } else {
+            silu(self.conv.forward(input.clone()) + self.conv1.forward(input))
+        }
+    }
+}
+
+#[cfg(feature = "pretrained")]
+impl crate::models::PrepareForInference for RepVggDw {
+    fn prepare_for_inference(&mut self, _: crate::models::KernelPolicy) {
+        if !self.fused {
+            self.fused = self.conv.fuse_repvgg_depthwise(&mut self.conv1);
+        }
     }
 }
 
@@ -121,6 +55,7 @@ impl RepVggDwConfig {
 
     pub(super) fn init(&self, device: &Device) -> RepVggDw {
         RepVggDw {
+            fused: false,
             conv: ConvConfig::new(self.channels, self.channels, 7, 1)
                 .depthwise()
                 .without_act()
@@ -678,9 +613,40 @@ pub(super) fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
     )
 }
 
+fold_children!(Bottleneck, ScDown, Sppf => [cv1, cv2]);
+fold_children!(Cib, CibDw => [cv1]);
+fold_children!(C2f, C2fCib, C2fCibDw => [cv1, cv2, m]);
+fold_children!(Attention => [qkv, proj, pe]);
+fold_children!(Psa => [cv1, cv2, attn, ffn]);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "pretrained")]
+    #[test]
+    fn prepared_repvgg_matches_both_branches_on_rectangular_input() {
+        use crate::models::PrepareForInference;
+        use burn::tensor::TensorData;
+
+        let device = Device::flex();
+        let mut block = RepVggDwConfig::new(4).init(&device);
+        let values = (0..280).map(|i| (i % 23) as f32 * 0.125 - 1.0).collect();
+        let input = Tensor::from_data(TensorData::new(values, [2, 4, 5, 7]), &device);
+        let expected = block.forward(input.clone()).into_data();
+        block.prepare_for_inference(crate::ModelId::Yolov10N.into());
+        block.prepare_for_inference(crate::ModelId::Yolov10N.into());
+        assert!(block.fused);
+        let actual = block.forward(input).into_data();
+        for (&a, &b) in actual
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .zip(expected.as_slice::<f32>().unwrap())
+        {
+            assert!((a - b).abs() < 3e-5, "fused={a}, separate={b}");
+        }
+    }
 
     #[test]
     fn produces_declared_shapes_for_yolov10n_blocks() {

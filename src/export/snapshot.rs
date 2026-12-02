@@ -159,16 +159,17 @@ pub(crate) fn write_snapshot(
         .map_err(|error| format!("snapshot audit failed: {error}"))?;
     let mut content_digest = Sha256::new();
     for (name, tensor) in tensors.iter() {
-        let dtype = format!("{:?}", tensor.dtype).to_lowercase();
+        let dtype = format!("{:?}", tensor.dtype()).to_lowercase();
         content_digest.update((name.len() as u64).to_le_bytes());
         content_digest.update(name.as_bytes());
         content_digest.update((dtype.len() as u64).to_le_bytes());
         content_digest.update(dtype.as_bytes());
-        content_digest.update((tensor.shape.len() as u64).to_le_bytes());
-        for dimension in tensor.shape.iter() {
+        content_digest.update((tensor.shape().len() as u64).to_le_bytes());
+        for dimension in tensor.shape() {
             content_digest.update((*dimension as u64).to_le_bytes());
         }
-        let data = burn_store::bridge::to_data(tensor)
+        let data = tensor
+            .to_data()
             .map_err(|error| format!("snapshot content audit failed for {name}: {error}"))?;
         content_digest.update((data.as_bytes().len() as u64).to_le_bytes());
         content_digest.update(data.as_bytes());
@@ -177,8 +178,8 @@ pub(crate) fn write_snapshot(
         .iter()
         .map(|(name, tensor)| TensorAuditEntry {
             name: name.clone(),
-            shape: tensor.shape.iter().copied().collect(),
-            dtype: format!("{:?}", tensor.dtype).to_lowercase(),
+            shape: tensor.shape().to_vec(),
+            dtype: format!("{:?}", tensor.dtype()).to_lowercase(),
         })
         .collect::<Vec<_>>();
     let scalar_count = entries
@@ -193,30 +194,31 @@ pub(crate) fn write_snapshot(
     })
 }
 
-#[cfg(all(test, feature = "training"))]
+#[cfg(test)]
 #[test]
-fn yolo26_seg_snapshot_contains_only_mapped_inference_tensors() {
+fn yolo26_seg_burnpack_exports_unfused_mapped_parameters() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let device = burn::tensor::Device::flex();
-            let model = crate::models::yolo26::Yolo26SegNConfig.init_with_classes(3, &device);
-            let predictor = Predictor {
-                model_id: crate::ModelId::Yolo26NSeg,
-                model: RuntimeModel::Yolo26SegN(Box::new(model)),
-                device,
-                options: crate::PredictOptions::default(),
-                class_names: vec!["a".into(), "b".into(), "c".into()],
-                input_size: 64,
-            };
-            let path = std::env::temp_dir().join(format!(
-                "montgomery-yolo26-seg-snapshot-{}.safetensors",
-                std::process::id()
-            ));
-            let audit =
-                write_snapshot(&predictor, &path, ExportSpec::for_model(predictor.model_id))
-                    .unwrap();
+            let model_id = crate::ModelId::Yolo26NSeg;
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/onnx-tests");
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join(format!("yolo26-seg-{}.safetensors", std::process::id()));
+            let checkpoint = path.with_extension("bpk");
+            crate::models::yolo26::Yolo26SegNConfig
+                .init(&device)
+                .save_burnpack_weights(&checkpoint)
+                .unwrap();
+            let predictor = super::load_export_model(model_id, checkpoint.clone()).unwrap();
+            let audit = write_snapshot(&predictor, &path, ExportSpec::for_model(model_id)).unwrap();
+            drop(predictor);
+            std::fs::remove_file(checkpoint).unwrap();
             std::fs::remove_file(path).unwrap();
+            // The unfused reference graph owns a bias-free stem conv followed by BatchNorm.
+            let has = |name| audit.tensors.iter().any(|tensor| tensor.name == name);
+            assert!(has("model.0.conv.weight") && has("model.0.bn.weight"));
+            assert!(!has("model.0.conv.bias"));
             assert!(
                 audit
                     .tensors

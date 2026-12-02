@@ -60,6 +60,7 @@ pub fn tensor_loss(logits: Tensor<2>, classes: Tensor<1, Int>) -> Result<LossOut
     let targets = targets.float();
     let total = -(activation::log_softmax(logits, 1) * targets).sum() / batch as f64;
     Ok(LossOutput {
+        backward_multiplier: Some(1),
         deferred: vec![DeferredScalar::total_and_component(
             "classification_loss",
             total.clone(),

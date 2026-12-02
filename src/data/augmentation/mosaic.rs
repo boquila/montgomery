@@ -18,26 +18,13 @@ pub fn apply(
     }
 }
 
-fn paste(canvas: &mut ByteImage, image: &ByteImage, dst: [i32; 4]) -> [i32; 4] {
-    let [mut x1, mut y1, mut x2, mut y2] = dst;
-    let sx1 = (-x1).max(0);
-    let sy1 = (-y1).max(0);
-    x1 = x1.max(0);
-    y1 = y1.max(0);
-    x2 = x2.min(canvas.width() as i32);
-    y2 = y2.min(canvas.height() as i32);
-    for y in y1..y2 {
-        for x in x1..x2 {
-            let sx = (sx1 + x - x1) as usize;
-            let sy = (sy1 + y - y1) as usize;
-            if sx < image.width() && sy < image.height() {
-                canvas
-                    .pixel_mut(x as usize, y as usize)
-                    .copy_from_slice(image.pixel(sx, sy));
-            }
-        }
-    }
-    [x1 - sx1, y1 - sy1, x2, y2]
+fn paste(canvas: &mut ByteImage, image: &ByteImage, origin: [i32; 2]) {
+    canvas.copy_rect_from(
+        image,
+        origin.map(|v| v.saturating_neg().max(0) as usize),
+        origin.map(|v| v.max(0) as usize),
+        [image.width(), image.height()],
+    );
 }
 
 fn merge(
@@ -103,13 +90,13 @@ fn four(
         let w = s.image.width() as i32;
         let h = s.image.height() as i32;
         let dst = match i {
-            0 => [center[0] - w, center[1] - h, center[0], center[1]],
-            1 => [center[0], center[1] - h, center[0] + w, center[1]],
-            2 => [center[0] - w, center[1], center[0], center[1] + h],
-            _ => [center[0], center[1], center[0] + w, center[1] + h],
+            0 => [center[0] - w, center[1] - h],
+            1 => [center[0], center[1] - h],
+            2 => [center[0] - w, center[1]],
+            _ => center,
         };
-        let effective = paste(&mut canvas, &s.image, dst);
-        placed.push((s, [effective[0], effective[1]]));
+        paste(&mut canvas, &s.image, dst);
+        placed.push((s, dst));
     }
     merge(primary, placed, canvas)
 }
@@ -147,60 +134,23 @@ fn nine(
         let dst = match index {
             0 => {
                 center_shape = [height, width];
-                [x, y, x + width, y + height]
+                [x, y]
             }
-            1 => [x, y - height, x + width, y],
-            2 => [
-                x + previous_width,
-                y - height,
-                x + previous_width + width,
-                y,
-            ],
-            3 => [x + center_width, y, x + center_width + width, y + height],
-            4 => [
-                x + center_width,
-                y + previous_height,
-                x + center_width + width,
-                y + previous_height + height,
-            ],
-            5 => [
-                x + center_width - width,
-                y + center_height,
-                x + center_width,
-                y + center_height + height,
-            ],
-            6 => [
-                x + center_width - previous_width - width,
-                y + center_height,
-                x + center_width - previous_width,
-                y + center_height + height,
-            ],
-            7 => [x - width, y + center_height - height, x, y + center_height],
-            _ => [
-                x - width,
-                y + center_height - previous_height - height,
-                x,
-                y + center_height - previous_height,
-            ],
+            1 => [x, y - height],
+            2 => [x + previous_width, y - height],
+            3 => [x + center_width, y],
+            4 => [x + center_width, y + previous_height],
+            5 => [x + center_width - width, y + center_height],
+            6 => [x + center_width - previous_width - width, y + center_height],
+            7 => [x - width, y + center_height - height],
+            _ => [x - width, y + center_height - previous_height - height],
         };
-        let effective = paste(&mut canvas, &s.image, dst);
-        placed.push((
-            s,
-            [
-                effective[0] - side as i32 / 2,
-                effective[1] - side as i32 / 2,
-            ],
-        ));
+        paste(&mut canvas, &s.image, dst);
+        placed.push((s, dst.map(|v| v - side as i32 / 2)));
         previous = [height, width];
     }
     let mut cropped = ByteImage::filled(side * 2, side * 2, canvas.channels(), canvas.color(), 114);
-    for y in 0..side * 2 {
-        for x in 0..side * 2 {
-            cropped
-                .pixel_mut(x, y)
-                .copy_from_slice(canvas.pixel(x + side / 2, y + side / 2));
-        }
-    }
+    cropped.copy_rect_from(&canvas, [side / 2; 2], [0, 0], [side * 2; 2]);
     merge(primary, placed, cropped)
 }
 

@@ -291,6 +291,7 @@ fn combine_dual(
     let finite =
         one_to_many.finite && one_to_one.finite && (has_deferred_total || total_value.is_finite());
     crate::training::loss::common::LossOutput {
+        backward_multiplier: one_to_many.backward_multiplier,
         total,
         total_value,
         deferred,
@@ -302,7 +303,7 @@ fn combine_dual(
 }
 
 macro_rules! dual_detect_task {
-    ($config:ident, $forward:literal; $($model:ty),+ $(,)?) => {$ (
+    ($config:ident; $($model:ty),+ $(,)?) => {$ (
         impl TrainableTask for $model {
             type Batch = DetectionBatch;
 
@@ -328,7 +329,7 @@ macro_rules! dual_detect_task {
                     (
                         output.one_to_one.boxes,
                         output.one_to_one.scores,
-                        ultralytics_detect::DetectionLossConfig::$config([height, width], $forward),
+                        ultralytics_detect::DetectionLossConfig::$config([height, width], 7).one_to_one(),
                     ),
                     &levels,
                     &targets,
@@ -343,10 +344,8 @@ macro_rules! dual_detect_task {
     )+ };
 }
 
-// YOLOv10 uses equal-weight dual DFL loss with one-to-one top-k 1.
-dual_detect_task!(dfl, 1; Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X);
-// YOLO26 is DFL-free and follows the persisted epoch-decaying E2E weighting schedule.
-dual_detect_task!(direct, 7; Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X);
+dual_detect_task!(dfl; Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X);
+dual_detect_task!(direct; Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X);
 
 macro_rules! yolo11_segment_task {
     ($($model:ty),+ $(,)?) => {$ (
@@ -420,7 +419,7 @@ macro_rules! yolo26_segment_task {
                     (
                         output.detection.one_to_one.boxes,
                         output.detection.one_to_one.scores,
-                        ultralytics_detect::DetectionLossConfig::direct([height, width], 7),
+                        ultralytics_detect::DetectionLossConfig::direct([height, width], 7).one_to_one(),
                     ),
                     &levels,
                     &targets,
@@ -438,9 +437,10 @@ macro_rules! yolo26_segment_task {
                     &one_matches,
                 ).map_err(str::to_string)?;
                 let (many_semantic, one_semantic) = segmentation::dual_semantic_bce_dice_loss(
-                    segmentation::bilinear_upsample_2x(output.one_to_many_semantic),
+                    output.one_to_many_semantic,
                     batch.semantic_class_map.clone(),
                     batch.semantic_coverage.clone(),
+                    [!many_matches.is_empty(), !one_matches.is_empty()],
                 ).map_err(str::to_string)?;
                 many.total = many.total
                     + (many_mask.clone() + many_semantic.clone())

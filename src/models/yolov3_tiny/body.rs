@@ -1,75 +1,15 @@
 use burn::{
     module::Module,
-    nn::{
-        BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
-        pool::{MaxPool2d, MaxPool2dConfig},
-    },
+    nn::pool::{MaxPool2d, MaxPool2dConfig},
     tensor::{
         Device, Tensor,
-        activation::silu,
         module::interpolate,
         ops::{InterpolateMode, InterpolateOptions, PadMode},
     },
 };
 
-/// Convolution, batch normalization, and SiLU activation used by Ultralytics YOLO models.
-#[derive(Module, Debug)]
-pub struct Conv {
-    conv: Conv2d,
-    bn: BatchNorm,
-}
-
-impl Conv {
-    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        silu(self.bn.forward(self.conv.forward(input)))
-    }
-}
-
-pub(super) struct ConvConfig {
-    in_channels: usize,
-    out_channels: usize,
-    kernel_size: usize,
-    stride: usize,
-}
-
-impl ConvConfig {
-    pub(super) fn new(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: usize,
-        stride: usize,
-    ) -> Self {
-        Self {
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride,
-        }
-    }
-
-    pub(super) fn init(&self, device: &Device) -> Conv {
-        let padding = (self.kernel_size - 1) / 2;
-        let conv = Conv2dConfig::new(
-            [self.in_channels, self.out_channels],
-            [self.kernel_size, self.kernel_size],
-        )
-        .with_stride([self.stride, self.stride])
-        .with_padding(PaddingConfig2d::Explicit(
-            padding, padding, padding, padding,
-        ))
-        .with_bias(false)
-        .init(device);
-        // Ultralytics' default model configuration overrides PyTorch's BatchNorm defaults.
-        // These values are part of the checkpoint's inference graph, even though momentum only
-        // affects training-time running statistics.
-        let bn = BatchNormConfig::new(self.out_channels)
-            .with_epsilon(1e-3)
-            .with_momentum(0.03)
-            .init(device);
-        Conv { conv, bn }
-    }
-}
+pub use crate::models::conv::Conv;
+pub(super) use crate::models::conv::ConvConfig;
 
 /// Feature maps for the two YOLOv3-Tiny detection scales.
 pub struct Yolov3TinyFeatures {
@@ -164,6 +104,27 @@ impl Yolov3TinyBodyConfig {
             model_15: ConvConfig::new(256, 512, 3, 1).init(device),
             model_16: ConvConfig::new(256, 128, 1, 1).init(device),
             model_19: ConvConfig::new(384, 256, 3, 1).init(device),
+        }
+    }
+}
+
+#[cfg(feature = "pretrained")]
+impl crate::models::PrepareForInference for Yolov3TinyBody {
+    fn prepare_for_inference(&mut self, _: crate::models::KernelPolicy) {
+        self.model_0.prepare_dense_conv(false);
+        for layer in [
+            &mut self.model_2,
+            &mut self.model_4,
+            &mut self.model_6,
+            &mut self.model_8,
+            &mut self.model_10,
+            &mut self.model_13,
+            &mut self.model_14,
+            &mut self.model_15,
+            &mut self.model_16,
+            &mut self.model_19,
+        ] {
+            layer.prepare_dense_conv(true);
         }
     }
 }

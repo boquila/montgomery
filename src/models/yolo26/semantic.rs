@@ -38,6 +38,15 @@ use super::blocks::{
 };
 
 #[cfg(feature = "pretrained")]
+use crate::models::PrepareForInference;
+
+#[cfg(feature = "pretrained")]
+fold_children!(Yolo26SemanticBodySmall, Yolo26SemanticBodyLarge => [
+    model_0, model_1, model_2, model_3, model_4, model_5, model_6,
+    model_7, model_8, model_9, model_10, model_13, model_16
+]);
+
+#[cfg(feature = "pretrained")]
 use super::weights;
 
 /// Number of Cityscapes classes the official YOLO26-sem checkpoints were trained on.
@@ -250,6 +259,12 @@ macro_rules! sem_model {
         }
 
         impl $model {
+            #[cfg(feature = "pretrained")]
+            pub(crate) fn prepare_for_inference(&mut self, policy: crate::models::KernelPolicy) {
+                self.body.prepare_for_inference(policy);
+                self.head.classifier_0.prepare_dense_conv(true);
+            }
+
             pub fn forward(&self, input: Tensor<4>) -> SemanticOutput {
                 self.head.forward(self.body.forward(input))
             }

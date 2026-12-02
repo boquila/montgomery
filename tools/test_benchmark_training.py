@@ -15,6 +15,46 @@ import bench_training_matrix as matrix  # noqa: E402
 
 
 class BenchmarkTrainingTests(unittest.TestCase):
+    def test_loss_curve_includes_all_reported_training_components(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.csv"
+            for regression in ("dfl_loss", "l1_loss"):
+                with self.subTest(regression=regression):
+                    path.write_text(
+                        f"epoch,train/box_loss,train/seg_loss,train/cls_loss,train/{regression},"
+                        "train/sem_loss,metrics/mAP50(B)\n1,2,3,4,0.25,0.5,0.1\n",
+                        encoding="utf-8",
+                    )
+                    total, parts = matrix.read_curve(path, "ultralytics", "segment", 1)
+                    self.assertEqual(total, [9.75])
+                    self.assertEqual(parts[f"train/{regression}"], [0.25])
+                    self.assertEqual(parts["train/sem_loss"], [0.5])
+            path.write_text(
+                "epoch,train/loss,train/cls_loss,train/mask_loss\n1,2.5,0.6,\n",
+                encoding="utf-8",
+            )
+            total, parts = matrix.read_curve(path, "native", "detect", 1)
+            self.assertEqual(total, [2.5])
+            self.assertEqual(parts, {"train/cls_loss": [0.6]})
+
+    def test_loss_curve_rejects_missing_incomplete_or_nonfinite_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.csv"
+            with self.assertRaises(FileNotFoundError):
+                matrix.read_curve(path, "native", "classify", 1)
+            for csv_data, epochs in [
+                ("epoch,train/loss\n1,nan\n", 1),
+                ("epoch,train/loss\n1,inf\n", 1),
+                ("epoch,train/loss\n1,\n", 1),
+                ("epoch,other\n1,0.5\n", 1),
+                ("epoch,train/loss\n1,0.5\n", 2),
+                ("epoch,train/loss\n1,0.5\n1,0.5\n", 2),
+            ]:
+                with self.subTest(csv_data=csv_data, epochs=epochs):
+                    path.write_text(csv_data, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        matrix.read_curve(path, "native", "classify", epochs)
+
     def test_observer_shutdown_is_outside_command_wall_time(self) -> None:
         class SlowStopMonitor:
             def __init__(self, _pid: int, _interval: float) -> None:
@@ -88,6 +128,30 @@ class BenchmarkTrainingTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "different benchmark settings"):
             matrix.validate_resume_compatibility(existing, requested)
+
+    def test_resume_requires_the_same_native_executable(self) -> None:
+        requested = {
+            "schema": "v5",
+            "methodology": {},
+            "source": {"native_binary_sha256": "first"},
+        }
+        matrix.validate_resume_compatibility(requested, requested)
+        for source in ({}, {"native_binary_sha256": "second"}):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "SHA-256"):
+                matrix.validate_resume_compatibility({**requested, "source": source}, requested)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            matrix.validate_resume_compatibility(requested, {**requested, "source": {}})
+
+    def test_resume_can_add_a_model_but_must_match_previous_weights(self) -> None:
+        weights = {"native": "burnpack", "ultralytics": "checkpoint"}
+        existing = {
+            "schema": "v6", "methodology": {}, "source": {"native_binary_sha256": "binary"},
+            "scenarios": [{"scenario": {"model": "yolo11n"}}], "weights_sha256": {"yolo11n": weights},
+        }
+        extended = {**existing, "weights_sha256": {"yolo11n": weights, "yolo26n": weights}}
+        matrix.validate_resume_compatibility(existing, extended)
+        with self.assertRaisesRegex(ValueError, "different weights"):
+            matrix.validate_resume_compatibility(existing, {**extended, "weights_sha256": {"yolo11n": {}}})
 
 
 if __name__ == "__main__":

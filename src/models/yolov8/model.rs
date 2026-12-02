@@ -840,6 +840,13 @@ impl Yolov8SegXConfig {
     }
 }
 
+segment_box_branch!(Yolov8SegN, Yolov8SegS, Yolov8SegM, Yolov8SegL, Yolov8SegX);
+
+fold_children!(Yolov8N, Yolov8S, Yolov8M, Yolov8L, Yolov8X, Yolov8SegN, Yolov8SegS, Yolov8SegM,
+    Yolov8SegL, Yolov8SegX => [
+    body, head
+]);
+
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;

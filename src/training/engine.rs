@@ -113,14 +113,8 @@ impl Trainer {
         )
         .map_err(|error| EngineError(error.into()))?;
         let mut state = TrainingState::new(config.seed);
-        if matches!(
-            crate::training::dispatch::recipe_for(config.model.architecture).loss,
-            crate::training::dispatch::LossFamily::Yolo26DualDirect
-                | crate::training::dispatch::LossFamily::Yolo26DualSegment
-        ) {
-            state.dual_loss = Some(crate::training::state::DualLossSchedule::yolo26(
-                config.epochs,
-            ));
+        if crate::training::dispatch::recipe_for(config.model.architecture).end_to_end {
+            state.dual_loss = Some(crate::training::state::DualLossSchedule::new(config.epochs));
         }
         let run = RunDirectory::create(&config, name).map_err(EngineError::io)?;
         Ok(Self {
@@ -221,7 +215,6 @@ impl Trainer {
                         .map_err(|error| EngineError(error.to_string()))?;
                     forward_time += forward_started.elapsed();
                 }
-                group_device = Some(device);
                 let total_value = output.total_value;
                 let has_deferred_total = output.has_deferred_total();
                 if !output.finite || (!has_deferred_total && !total_value.is_finite()) {
@@ -235,19 +228,16 @@ impl Trainer {
                     loss_sum += f64::from(total_value);
                 }
                 let output_deferred = std::mem::take(&mut output.deferred);
-                let backward_loss = if group_len == 1 {
-                    output.total
-                } else {
-                    output.total / group_len as f64
-                };
+                let backward_loss = output.backward_loss(group_len);
                 let backward_started = Instant::now();
                 let gradients = GradientsParams::from_grads(backward_loss.backward(), &model);
-                if let Some(device) = &group_device {
+                if profile {
                     device
                         .sync()
                         .map_err(|error| EngineError(error.to_string()))?;
                     backward_time += backward_started.elapsed();
                 }
+                group_device = Some(device);
                 if gradients.is_empty() {
                     return Err(EngineError("loss produced no model gradients".into()));
                 }
@@ -318,10 +308,7 @@ impl Trainer {
             self.state.accumulation_position = 0;
             let after_step_started = Instant::now();
             after_step(&model, self.state.optimizer_step).map_err(EngineError)?;
-            // Burn 0.22 can otherwise accumulate a very deep asynchronous optimizer/EMA queue
-            // for light segmentation batches. Closing each completed optimizer step bounds the
-            // queue; heavier batches naturally hide this, but 640 px segmentation regresses
-            // sharply without the boundary.
+            // Bound queued optimizer and EMA work to one completed step.
             group_device
                 .as_ref()
                 .expect("a training group has a device")
@@ -565,6 +552,26 @@ mod tests {
         assert!(!diagnostic_chunk_full(&events));
         events.push(events[0].clone());
         assert!(diagnostic_chunk_full(&events));
+    }
+
+    #[test]
+    fn fresh_yolov10_training_uses_dual_loss_schedule() {
+        use crate::{
+            ModelId,
+            training::{ModelSpec, TrainingConfig, state::DualLossSchedule},
+        };
+        let spec = ModelSpec::new(ModelId::Yolov10N, vec!["object".into()], None).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("montgomery-dual-{}-{nonce}", std::process::id()));
+        let mut config = TrainingConfig::yolox(spec, "data.yaml".into(), root.clone());
+        config.epochs = 3;
+        let trainer = Trainer::create(config, "yolov10", 2).unwrap();
+        assert_eq!(trainer.state.dual_loss, Some(DualLossSchedule::new(3)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

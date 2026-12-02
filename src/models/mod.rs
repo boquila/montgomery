@@ -92,6 +92,35 @@ macro_rules! classify_model {
     };
 }
 
+// A segmentation checkpoint also serves plain detection without executing its mask towers.
+macro_rules! segment_box_branch {
+    ($($model:ty),+ $(,)?) => {$(
+        impl $model {
+            pub(crate) fn forward_boxes(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
+                let out = self.head.detect.forward(self.body.forward(input));
+                (out.boxes, out.scores)
+            }
+        }
+    )+};
+}
+
+// Prepare only layers executed by prediction. Training-only heads keep their original parameters.
+macro_rules! fold_children {
+    ($($model:ty),+ => $fields:tt) => { $(fold_children!(@impl $model, $fields);)+ };
+    (@impl $model:ty, [$($child:ident),+]) => {
+        #[cfg(feature = "pretrained")]
+        impl $crate::models::PrepareForInference for $model {
+            fn prepare_for_inference(&mut self, policy: $crate::models::KernelPolicy) {
+                $($crate::models::PrepareForInference::prepare_for_inference(&mut self.$child, policy);)+
+            }
+        }
+    };
+}
+
+mod conv;
+mod decode;
+#[cfg(feature = "pretrained")]
+pub(crate) use conv::inference::{KernelPolicy, PrepareForInference};
 pub mod yolo11;
 pub mod yolo12;
 pub mod yolo26;

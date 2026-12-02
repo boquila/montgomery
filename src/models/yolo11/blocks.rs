@@ -1,100 +1,19 @@
 use burn::{
     module::Module,
     nn::{
-        BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
+        PaddingConfig2d,
         pool::{MaxPool2d, MaxPool2dConfig},
     },
     tensor::{
         Device, Tensor,
-        activation::{silu, softmax},
+        activation::softmax,
         module::interpolate,
         ops::{InterpolateMode, InterpolateOptions},
     },
 };
 
-/// Ultralytics `Conv` module: convolution, batch normalization, and optional SiLU activation.
-///
-/// Field names deliberately match the official checkpoint (`conv`, `bn`) so imported keys map
-/// onto the native graph without renaming.
-#[derive(Module, Debug)]
-pub struct Conv {
-    conv: Conv2d,
-    bn: BatchNorm,
-    act: bool,
-}
-
-impl Conv {
-    pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let x = self.conv.forward(input);
-        let x = self.bn.forward(x);
-        if self.act { silu(x) } else { x }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ConvConfig {
-    in_channels: usize,
-    out_channels: usize,
-    kernel_size: usize,
-    stride: usize,
-    groups: usize,
-    act: bool,
-}
-
-impl ConvConfig {
-    pub(super) fn new(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: usize,
-        stride: usize,
-    ) -> Self {
-        Self {
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride,
-            groups: 1,
-            act: true,
-        }
-    }
-
-    pub(super) fn depthwise(mut self) -> Self {
-        self.groups = self.out_channels;
-        self
-    }
-
-    pub(super) fn without_act(mut self) -> Self {
-        self.act = false;
-        self
-    }
-
-    pub(super) fn init(&self, device: &Device) -> Conv {
-        let padding = (self.kernel_size - 1) / 2;
-        let conv = Conv2dConfig::new(
-            [self.in_channels, self.out_channels],
-            [self.kernel_size, self.kernel_size],
-        )
-        .with_stride([self.stride, self.stride])
-        .with_padding(PaddingConfig2d::Explicit(
-            padding, padding, padding, padding,
-        ))
-        .with_groups(self.groups)
-        .with_bias(false)
-        .init(device);
-        // Ultralytics' initialize_weights overrides PyTorch's BatchNorm defaults. Epsilon is part
-        // of the checkpoint's inference graph even though momentum only affects training.
-        let bn = BatchNormConfig::new(self.out_channels)
-            .with_epsilon(1e-3)
-            .with_momentum(0.03)
-            .init(device);
-        Conv {
-            conv,
-            bn,
-            act: self.act,
-        }
-    }
-}
+pub use crate::models::conv::Conv;
+pub(super) use crate::models::conv::ConvConfig;
 
 /// Ultralytics `Bottleneck` with two 3x3 convolutions and an explicit hidden width.
 ///
@@ -560,6 +479,12 @@ pub(super) fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
         InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([height * 2, width * 2]),
     )
 }
+
+fold_children!(Bottleneck, Sppf => [cv1, cv2]);
+fold_children!(C3k => [cv1, cv2, cv3, m]);
+fold_children!(C3k2, C3k2C3k, C2Psa => [cv1, cv2, m]);
+fold_children!(Attention => [qkv, proj, pe]);
+fold_children!(PsaBlock => [attn, ffn]);
 
 #[cfg(test)]
 mod tests {

@@ -236,6 +236,10 @@ impl Yolo11SegHeadConfig {
     }
 }
 
+fold_children!(Proto => [cv1, cv2, cv3]);
+fold_children!(MaskBranch => [mask_0, mask_1]);
+fold_children!(Yolo11SegHead => [detect, proto, p3_mask, p4_mask, p5_mask]);
+
 #[cfg(test)]
 mod tests {
     use super::*;

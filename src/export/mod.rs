@@ -20,7 +20,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use crate::{ModelId, PredictOptions, Predictor, Result};
+use crate::{LoadMode, ModelId, PredictOptions, Predictor, Result};
 
 pub use manifest::PublishedArtifact as OnnxArtifact;
 pub use spec::{ExternalDataPolicy, OnnxPrecision, OnnxProfile};
@@ -192,9 +192,7 @@ fn export_staged(
         .name("montgomery-onnx-snapshot".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(move || -> Result<_> {
-            let predictor =
-                Predictor::from_checkpoint(model_id, checkpoint, PredictOptions::default())
-                    .map_err(|error| format!("checkpoint loading failed: {error}"))?;
+            let predictor = load_export_model(model_id, checkpoint)?;
             let audit = snapshot::write_snapshot(&predictor, &snapshot_for_worker, spec)?;
             let references = if write_burn_references {
                 snapshot::write_references(
@@ -378,6 +376,17 @@ fn export_staged(
         sha256,
         bytes,
     })
+}
+
+fn load_export_model(model_id: ModelId, checkpoint: PathBuf) -> Result<Predictor> {
+    Predictor::from_checkpoint_with_mode(
+        model_id,
+        checkpoint,
+        burn::tensor::Device::flex(),
+        PredictOptions::default(),
+        LoadMode::Export,
+    )
+    .map_err(|error| format!("checkpoint loading failed: {error}").into())
 }
 
 fn validate_options(

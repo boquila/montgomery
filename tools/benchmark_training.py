@@ -1,8 +1,12 @@
-"""One-command native-vs-Ultralytics training benchmark and chart generator.
+"""Run training-only benchmarks and write diagnostic charts under target/.
 
 Full reproducible run:
 
-    uv run --project tools tools/benchmark_training.py --docs-matrix --publish
+    uv run --project tools tools/benchmark_training.py --docs-matrix
+
+Publish the full training and inference comparison:
+
+    uv run --locked --project tools tools/benchmark_performance.py
 
 Fast iteration on one bottleneck:
 
@@ -13,7 +17,6 @@ Fast iteration on one bottleneck:
 from __future__ import annotations
 
 import argparse
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,7 +28,7 @@ PLOT = ROOT / "tools" / "plot_training_comparison.py"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "target" / "performance-comparison")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--segmentation-repeats", type=int, default=2)
@@ -46,7 +49,6 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--resource-sample-ms", type=float, default=100.0)
     parser.add_argument("--no-resource-monitor", action="store_true")
-    parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
 
     output = args.output.resolve()
@@ -54,7 +56,7 @@ def main() -> None:
     charts = output / "charts"
     if not args.skip_build and args.native_binary is None:
         subprocess.run(
-            ["cargo", "build", "--release", "--features", "training"],
+            ["cargo", "build", "--locked", "--release", "--features", "training"],
             cwd=ROOT,
             check=True,
         )
@@ -87,14 +89,6 @@ def main() -> None:
             command.append(flag)
     subprocess.run(command, cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(PLOT), str(results), str(charts)], cwd=ROOT, check=True)
-
-    if args.publish:
-        destination = ROOT / "docs" / "assets"
-        destination.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(results, destination / "training-benchmark-results.json")
-        for chart in charts.glob("*.png"):
-            shutil.copy2(chart, destination / chart.name)
-        print(f"published results and charts to {destination}")
 
 
 if __name__ == "__main__":

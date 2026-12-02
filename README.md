@@ -8,7 +8,7 @@ Native object detection, instance segmentation, semantic segmentation, depth est
 
 <h3>
 
-[Performance](https://github.com/boquila/montgomery/blob/main/docs/performance-comparison.MD) | [Model support](#supported-models)
+[Performance](docs/performance-comparison.MD) | [Model support](#supported-models)
 
 </h3>
 

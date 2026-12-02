@@ -124,9 +124,8 @@ jobs:
       - name: Install software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
 
-      # One small forward, backward, and optimizer step on a real WGPU adapter.
-      - name: WGPU training smoke test
-        run: cargo test --release --features training --lib wgpu_autodiff_capability -- --ignored
+      - name: WGPU training and inference parity
+        run: cargo test --release --features training --lib wgpu_ -- --ignored --test-threads 1
 
       - name: Train from an exported YOLO26n Burnpack
         run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact

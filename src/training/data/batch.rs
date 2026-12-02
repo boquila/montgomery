@@ -1,4 +1,4 @@
-use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData};
 
 use super::sample::ImageMeta;
 use crate::data::augmentation::AugRng;
@@ -225,21 +225,58 @@ impl FormattedDetectionBatch {
                 });
             }
         }
+        let images = if device.supports_dtype(DType::U8) {
+            let pixels = self.images_nchw_u8.len();
+            let indices = Tensor::<1, Int>::from_data(
+                TensorData::new(self.images_nchw_u8, [pixels]),
+                (device, DType::U8),
+            );
+            // GPU division can approximate 1/255. Look up the exact host-normalized
+            // values while keeping the image upload at one byte per channel.
+            let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
+            Tensor::<1>::from_data(normalized, device)
+                .select(0, indices)
+                .reshape(self.image_shape)
+        } else {
+            let values = self
+                .images_nchw_u8
+                .into_iter()
+                .map(|v| f32::from(v) / 255.0)
+                .collect();
+            Tensor::from_data(TensorData::new(values, self.image_shape), device)
+        };
         Ok(DetectionBatch {
-            images: Tensor::from_data(
-                TensorData::new(
-                    self.images_nchw_u8
-                        .into_iter()
-                        .map(|v| v as f32 / 255.0)
-                        .collect(),
-                    [batch, channels, height, width],
-                ),
-                device,
-            ),
+            images,
             targets,
             metadata,
         })
     }
+}
+
+/// Each nonzero overlap ID already identifies the one instance that owns the pixel.
+fn unpack_overlap<T: Copy + Into<usize>>(
+    ids: &[T],
+    classes: &[u32],
+    masks: &mut [f32],
+    semantic: &mut [i64],
+    coverage: &mut [bool],
+) -> Result<(), String> {
+    if classes.is_empty() {
+        return Ok(());
+    }
+    let pixels = semantic.len();
+    if ids.len() != pixels {
+        return Err("instance mask buffer has invalid length".into());
+    }
+    for (pixel, &id) in ids.iter().enumerate() {
+        let id = id.into();
+        if id > 0 && id <= classes.len() {
+            masks[(id - 1) * pixels + pixel] = 1.0;
+            semantic[pixel] = i64::from(classes[id - 1]);
+            coverage[pixel] = true;
+        }
+    }
+    Ok(())
 }
 
 /// Collate explicit instance masks and the YOLO26 smallest-area-wins semantic map.
@@ -258,77 +295,56 @@ pub fn segmentation_into_device(
         .max()
         .unwrap_or(0)
         .max(1);
+    let mask_shape = |masks: &MaskTargets| match masks {
+        MaskTargets::OverlapU8 { shape, .. }
+        | MaskTargets::OverlapU16 { shape, .. }
+        | MaskTargets::Separate { shape, .. } => *shape,
+    };
     let shape = samples
         .iter()
-        .find_map(|sample| {
-            sample.masks.as_ref().map(|masks| match masks {
-                MaskTargets::OverlapU8 { shape, .. }
-                | MaskTargets::OverlapU16 { shape, .. }
-                | MaskTargets::Separate { shape, .. } => *shape,
-            })
-        })
+        .find_map(|sample| sample.masks.as_ref().map(mask_shape))
         .ok_or_else(|| "segmentation batch contains no mask targets".to_string())?;
     let [mask_height, mask_width] = shape;
-    let mut masks = vec![0_f32; batch * max_objects * mask_height * mask_width];
-    let mut semantic = vec![0_i64; batch * mask_height * mask_width];
-    let mut coverage = vec![false; batch * mask_height * mask_width];
+    let pixels = mask_height * mask_width;
+    let mut masks = vec![0_f32; batch * max_objects * pixels];
+    let mut semantic = vec![0_i64; batch * pixels];
+    let mut coverage = vec![false; batch * pixels];
     for (image, sample) in samples.iter().enumerate() {
         let Some(mask_targets) = &sample.masks else {
             return Err("segmentation sample is missing masks".into());
         };
-        let separate: Vec<Vec<u8>> = match mask_targets {
-            MaskTargets::Separate {
-                data,
-                shape: current,
-            } => {
-                if *current != shape || data.len() != sample.classes.len() {
-                    return Err("separate mask shape/count mismatch".into());
-                }
-                data.clone()
+        if mask_shape(mask_targets) != shape {
+            return Err("segmentation mask shape mismatch".into());
+        }
+        let masks = &mut masks[image * max_objects * pixels..(image + 1) * max_objects * pixels];
+        let semantic = &mut semantic[image * pixels..(image + 1) * pixels];
+        let coverage = &mut coverage[image * pixels..(image + 1) * pixels];
+        let separate = match mask_targets {
+            MaskTargets::OverlapU8 { data, .. } => {
+                unpack_overlap(data, &sample.classes, masks, semantic, coverage)?;
+                continue;
             }
-            MaskTargets::OverlapU8 {
-                data,
-                shape: current,
-            } => {
-                if *current != shape {
-                    return Err("overlap mask shape mismatch".into());
-                }
-                (0..sample.classes.len())
-                    .map(|object| {
-                        data.iter()
-                            .map(|value| u8::from(*value as usize == object + 1))
-                            .collect()
-                    })
-                    .collect()
+            MaskTargets::OverlapU16 { data, .. } => {
+                unpack_overlap(data, &sample.classes, masks, semantic, coverage)?;
+                continue;
             }
-            MaskTargets::OverlapU16 {
-                data,
-                shape: current,
-            } => {
-                if *current != shape {
-                    return Err("overlap mask shape mismatch".into());
-                }
-                (0..sample.classes.len())
-                    .map(|object| {
-                        data.iter()
-                            .map(|value| u8::from(*value as usize == object + 1))
-                            .collect()
-                    })
-                    .collect()
-            }
+            MaskTargets::Separate { data, .. } => data,
         };
+        if separate.len() != sample.classes.len() {
+            return Err("separate mask shape/count mismatch".into());
+        }
         let mut by_area = (0..separate.len()).collect::<Vec<_>>();
-        by_area.sort_by_key(|index| {
+        by_area.sort_by_cached_key(|index| {
             separate[*index]
                 .iter()
                 .map(|v| usize::from(*v != 0))
                 .sum::<usize>()
         });
         for (object, mask) in separate.iter().enumerate() {
-            if mask.len() != mask_height * mask_width {
+            if mask.len() != pixels {
                 return Err("instance mask buffer has invalid length".into());
             }
-            let start = (image * max_objects + object) * mask_height * mask_width;
+            let start = object * pixels;
             for (destination, value) in masks[start..start + mask.len()].iter_mut().zip(mask) {
                 *destination = f32::from(*value != 0);
             }
@@ -337,9 +353,8 @@ pub fn segmentation_into_device(
         for object in by_area.into_iter().rev() {
             for (pixel, value) in separate[object].iter().enumerate() {
                 if *value != 0 {
-                    let flat = image * mask_height * mask_width + pixel;
-                    semantic[flat] = i64::from(sample.classes[object]);
-                    coverage[flat] = true;
+                    semantic[pixel] = i64::from(sample.classes[object]);
+                    coverage[pixel] = true;
                 }
             }
         }
@@ -391,6 +406,106 @@ mod formatted_tests {
     use super::*;
 
     #[test]
+    fn overlap_ids_match_explicit_masks_and_separate_masks_resolve_ties() {
+        use crate::data::augmentation::{GeometryMetadata, MaskTargets};
+
+        let shape = [2, 3];
+        let ids8 = vec![2_u8, 0, 3, 1, 2, 4];
+        let ids16 = vec![0_u16, 256, 1, 255, 257, 256];
+        let mut classes16 = vec![0; 256];
+        classes16[255] = 9;
+        let make_sample = |classes: Vec<u32>, masks| FormattedDetectionSample {
+            image_chw_u8: vec![0; 18],
+            image_shape: [3, 2, 3],
+            boxes_xywh_normalized: vec![[0.5, 0.5, 1.0, 1.0]; classes.len()],
+            classes,
+            masks: Some(masks),
+            geometry: GeometryMetadata {
+                original_shape: shape,
+                current_shape: shape,
+                ratio: [1.0; 2],
+                pad: [0.0; 2],
+                reversible: true,
+            },
+        };
+        let indexed = [
+            make_sample(
+                vec![0, 7, 7],
+                MaskTargets::OverlapU8 {
+                    data: ids8.clone(),
+                    shape,
+                },
+            ),
+            make_sample(
+                classes16,
+                MaskTargets::OverlapU16 {
+                    data: ids16.clone(),
+                    shape,
+                },
+            ),
+            make_sample(
+                vec![],
+                MaskTargets::OverlapU8 {
+                    data: vec![0; 6],
+                    shape,
+                },
+            ),
+            make_sample(
+                vec![4, 7, 9],
+                MaskTargets::Separate {
+                    data: vec![
+                        vec![1, 1, 0, 0, 0, 0],
+                        vec![1, 0, 1, 0, 0, 0],
+                        vec![1, 1, 1, 1, 0, 0],
+                    ],
+                    shape,
+                },
+            ),
+        ];
+        let ids = [ids8.into_iter().map(u16::from).collect(), ids16, vec![0; 6]];
+        let mut explicit = indexed.clone();
+        for (sample, ids) in explicit.iter_mut().zip(ids) {
+            sample.masks = Some(MaskTargets::Separate {
+                data: (1..=sample.classes.len())
+                    .map(|object| {
+                        ids.iter()
+                            .map(|&id| u8::from(usize::from(id) == object))
+                            .collect()
+                    })
+                    .collect(),
+                shape,
+            });
+        }
+        let metadata = vec![
+            ImageMeta {
+                image_id: String::new(),
+                source_size: [3, 2],
+                canvas_size: [3, 2],
+                scale: [1.0; 2],
+                pad: [0.0; 2],
+                crowd: vec![],
+            };
+            indexed.len()
+        ];
+        let device = Device::flex();
+        let actual = segmentation_into_device(&indexed, metadata.clone(), &device).unwrap();
+        let expected = segmentation_into_device(&explicit, metadata, &device).unwrap();
+        // The smaller masks win over class 9; where their areas tie, the first object wins.
+        let tie = actual.semantic_class_map.clone().slice([3..4, 0..2, 0..3]);
+        let tie_expected = Tensor::<3, Int>::from_data([[[4_i64, 4, 7], [9, 0, 0]]], &device);
+        assert_eq!(tie.into_data(), tie_expected.into_data());
+        assert_eq!(actual.masks.into_data(), expected.masks.into_data());
+        assert_eq!(
+            actual.semantic_class_map.into_data(),
+            expected.semantic_class_map.into_data()
+        );
+        assert_eq!(
+            actual.semantic_coverage.into_data(),
+            expected.semantic_coverage.into_data()
+        );
+    }
+
+    #[test]
     fn multi_scale_rounds_each_dimension_up_to_stride() {
         assert_eq!(multi_scale_shape([320, 640], 608, 32).unwrap(), [320, 608]);
     }
@@ -412,8 +527,18 @@ mod formatted_tests {
 
     #[test]
     fn device_batch_retains_exact_host_assignment_targets() {
+        assert_device_batch(Device::flex().autodiff());
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn wgpu_byte_batch_matches_host_normalization() {
+        assert_device_batch(crate::default_wgpu_device().0.autodiff());
+    }
+
+    fn assert_device_batch(device: Device) {
         let formatted = FormattedDetectionBatch {
-            images_nchw_u8: vec![0; 2 * 3 * 8 * 12],
+            images_nchw_u8: (0..=u8::MAX).cycle().take(2 * 3 * 8 * 12).collect(),
             image_shape: [2, 3, 8, 12],
             batch_indexes: vec![0, 1],
             classes: vec![3, 7],
@@ -429,10 +554,13 @@ mod formatted_tests {
                 crowd: Vec::new(),
             })
             .collect();
-        let batch = formatted
-            .into_device(metadata, &burn::tensor::Device::flex())
-            .unwrap();
+        let expected = formatted.images_f32();
+        let batch = formatted.into_device(metadata, &device).unwrap();
 
+        assert_eq!(
+            batch.images.into_data().as_slice::<f32>().unwrap(),
+            expected
+        );
         assert_eq!(batch.targets.len(), 2);
         assert_eq!(batch.targets[0][0].class_id, 3);
         assert_eq!(
