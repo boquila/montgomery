@@ -69,6 +69,11 @@ name = "montgomery"
 path = "src/main.rs"
 required-features = ["pretrained"]
 
+[[example]]
+name = "bench_dense_predict"
+path = "tools/bench_dense_predict.rs"
+required-features = ["pretrained", "gpu"]
+
 [profile.dev]
 # File and line numbers in panics without full debug info; cuts link time and target/ size.
 debug = "line-tables-only"

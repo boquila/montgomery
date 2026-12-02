@@ -1685,168 +1685,125 @@ pub(crate) fn run_semantic_segmentation(
     }
 }
 
-/// Bilinearly upsample one class plane with `align_corners = false` half-pixel centers.
-///
-/// Matches `F.interpolate(..., mode="bilinear", align_corners=False)`: sample coordinate
-/// `(dst + 0.5) * (src / dst) - 0.5`, clamped to the source grid.
-fn bilinear_upsample_plane(
-    plane: &[f32],
-    source_width: usize,
-    source_height: usize,
-    target_width: usize,
-    target_height: usize,
-) -> Vec<f32> {
-    debug_assert_eq!(plane.len(), source_width * source_height);
-    let scale_x = source_width as f32 / target_width.max(1) as f32;
-    let scale_y = source_height as f32 / target_height.max(1) as f32;
-    let max_x = source_width as f32 - 1.0;
-    let max_y = source_height as f32 - 1.0;
-
-    // Precompute the horizontal sampling tiles once; rows reuse the same pattern.
-    let mut x0_table = Vec::with_capacity(target_width);
-    let mut x1_table = Vec::with_capacity(target_width);
-    let mut lambda_x_table = Vec::with_capacity(target_width);
-    for x in 0..target_width {
-        let source_x = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
-        let x0 = source_x.floor() as usize;
-        let x1 = (x0 + 1).min(source_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        lambda_x_table.push(source_x - x0 as f32);
-    }
-
-    let mut output = vec![0.0_f32; target_width * target_height];
-    for y in 0..target_height {
-        let source_y = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
-        let y0 = source_y.floor() as usize;
-        let y1 = (y0 + 1).min(source_height - 1);
-        let lambda_y = source_y - y0 as f32;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row0 = y0 * source_width;
-        let row1 = y1 * source_width;
-        for (x, (&x0, (&x1, &lambda_x))) in x0_table
-            .iter()
-            .zip(x1_table.iter().zip(lambda_x_table.iter()))
-            .enumerate()
-        {
-            let inv_lambda_x = 1.0 - lambda_x;
-            let top = plane[row0 + x0] * inv_lambda_x + plane[row0 + x1] * lambda_x;
-            let bottom = plane[row1 + x0] * inv_lambda_x + plane[row1 + x1] * lambda_x;
-            output[y * target_width + x] = top * inv_lambda_y + bottom * lambda_y;
-        }
-    }
-    output
+#[derive(Clone, Copy)]
+struct LinearSample {
+    lo: usize,
+    hi: usize,
+    fraction: f32,
 }
 
-/// Map stride-8 semantic logits to a source-image class map.
-///
-/// Mirrors Ultralytics' `SemanticSegmentationPredictor.postprocess` step for step: bilinearly
-/// upsample the logits to the letterboxed canvas (`align_corners = false`), crop the
-/// letterbox padding, bilinearly resize the crop to the source image (Ultralytics'
-/// `scale_masks`), and take the per-pixel argmax. The crop inverts this run's retained
-/// letterbox geometry, so it stays consistent with the canvas the model actually saw.
+/// Half-pixel centers, clamped within the crop before adding its integer canvas offset.
+fn linear_samples(input: usize, offset: usize, extent: usize, output: usize) -> Vec<LinearSample> {
+    let scale = extent as f32 / output.max(1) as f32;
+    (0..output)
+        .map(|i| {
+            let x =
+                ((i as f32 + 0.5) * scale - 0.5).clamp(0.0, (extent - 1) as f32) + offset as f32;
+            let lo = x as usize;
+            LinearSample {
+                lo,
+                hi: (lo + 1).min(input - 1),
+                fraction: x - lo as f32,
+            }
+        })
+        .collect()
+}
+
+fn bilinear_row(top: &[f32], bottom: &[f32], xs: &[LinearSample], fy: f32, row: &mut [f32]) {
+    for (out, x) in row.iter_mut().zip(xs) {
+        let a = top[x.lo] * (1.0 - x.fraction) + top[x.hi] * x.fraction;
+        let b = bottom[x.lo] * (1.0 - x.fraction) + bottom[x.hi] * x.fraction;
+        *out = a * (1.0 - fy) + b * fy;
+    }
+}
+
+/// Upsample class planes to the canvas, then crop and resize them to the source image.
+/// Two adjacent canvas rows suffice for the second bilinear interpolation.
+fn source_map_rows(
+    planes: &[f32],
+    [width, height]: [usize; 2],
+    [canvas_w, canvas_h]: [usize; 2],
+    prepared: &LetterboxedImage,
+    mut visit: impl FnMut(usize, usize, &[f32]),
+) {
+    let (source_w, source_h) = prepared.source_dimensions();
+    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
+    let canvas_x = linear_samples(width, 0, width, canvas_w);
+    let canvas_y = linear_samples(height, 0, height, canvas_h);
+    let source_axis = |canvas: usize, source: u32, pad: f32| {
+        let offset = (pad as usize).min(canvas - 1);
+        let extent = ((source as f32 * scale).round() as usize).clamp(1, canvas - offset);
+        linear_samples(canvas, offset, extent, source as usize)
+    };
+    let source_x = source_axis(canvas_w, source_w, pad_x);
+    let source_y = source_axis(canvas_h, source_h, pad_y);
+    let plane_len = width * height;
+    let classes = planes.len() / plane_len;
+    let mut cached_y = [None; 2];
+    let mut canvas_rows = [(); 2].map(|_| vec![0.0; classes * canvas_w]);
+    let mut result = vec![0.0; source_w as usize];
+    for (y, sy) in source_y.iter().enumerate() {
+        for cy in [sy.lo, sy.hi] {
+            // Adjacent rows use opposite slots. Repeated and clamped rows reuse their slot.
+            let slot = cy % 2;
+            if cached_y[slot] != Some(cy) {
+                let sample = canvas_y[cy];
+                for (plane, row) in planes
+                    .chunks_exact(plane_len)
+                    .zip(canvas_rows[slot].chunks_exact_mut(canvas_w))
+                {
+                    let top = &plane[sample.lo * width..][..width];
+                    let bottom = &plane[sample.hi * width..][..width];
+                    bilinear_row(top, bottom, &canvas_x, sample.fraction, row);
+                }
+                cached_y[slot] = Some(cy);
+            }
+        }
+        let top = canvas_rows[sy.lo % 2].chunks_exact(canvas_w);
+        let bottom = canvas_rows[sy.hi % 2].chunks_exact(canvas_w);
+        for (class, (a, b)) in top.zip(bottom).enumerate() {
+            bilinear_row(a, b, &source_x, sy.fraction, &mut result);
+            visit(y, class, &result);
+        }
+    }
+}
+
 fn source_semantic_mask(
     logits: &SemanticLogitsCpu,
     canvas_width: usize,
     canvas_height: usize,
     prepared: &LetterboxedImage,
 ) -> SemanticMask {
-    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-    let (source_width, source_height) = prepared.source_dimensions();
-    let (logits_width, logits_height) = (logits.width, logits.height);
-    let num_classes = logits.num_classes;
-    debug_assert!(logits_width > 0 && logits_height > 0 && num_classes > 0);
-
-    // The placed-image window inside the canvas, recomputed exactly like the letterbox
-    // constructor: rounded resized dims at the centered padding offset.
-    let resized_width = (source_width as f32 * scale).round() as usize;
-    let resized_height = (source_height as f32 * scale).round() as usize;
-    let left = (pad_x as usize).min(canvas_width);
-    let top = (pad_y as usize).min(canvas_height);
-    let right = (left + resized_width).min(canvas_width);
-    let bottom = (top + resized_height).min(canvas_height);
-    let crop_width = right.saturating_sub(left).max(1);
-    let crop_height = bottom.saturating_sub(top).max(1);
-
-    // Step 1: upsample every class plane to the canvas. One transient float field per
-    // class; freed before return.
-    let plane = logits_width * logits_height;
-    let canvas_plane = canvas_width * canvas_height;
-    let mut canvas = vec![0.0_f32; num_classes * canvas_plane];
-    for class in 0..num_classes {
-        let upsampled = bilinear_upsample_plane(
-            &logits.data[class * plane..(class + 1) * plane],
-            logits_width,
-            logits_height,
-            canvas_width,
-            canvas_height,
-        );
-        canvas[class * canvas_plane..(class + 1) * canvas_plane].copy_from_slice(&upsampled);
-    }
-
-    // Steps 2+3: resample the crop to source resolution and argmax, fused per pixel so no
-    // second full-tensor materialization is needed.
-    let slope_x = crop_width as f32 / source_width.max(1) as f32;
-    let slope_y = crop_height as f32 / source_height.max(1) as f32;
-    let max_crop_x = crop_width as f32 - 1.0;
-    let max_crop_y = crop_height as f32 - 1.0;
-    // Precompute the horizontal sampling tiles once; rows reuse the same pattern.
-    let mut x0_table = Vec::with_capacity(source_width as usize);
-    let mut x1_table = Vec::with_capacity(source_width as usize);
-    let mut lambda_x_table = Vec::with_capacity(source_width as usize);
-    for x in 0..source_width {
-        let crop_x = ((x as f32 + 0.5) * slope_x - 0.5).clamp(0.0, max_crop_x);
-        let canvas_x = crop_x + left as f32;
-        let x0 = canvas_x.floor() as usize;
-        let x1 = (x0 + 1).min(canvas_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        lambda_x_table.push(canvas_x - x0 as f32);
-    }
-
-    let mut data = vec![0_u32; source_width as usize * source_height as usize];
-    for y in 0..source_height {
-        // Source -> crop affine with half-pixel centers, then shifted into canvas frame.
-        let crop_y = ((y as f32 + 0.5) * slope_y - 0.5).clamp(0.0, max_crop_y);
-        let canvas_y = crop_y + top as f32;
-        let y0 = canvas_y.floor() as usize;
-        let y1 = (y0 + 1).min(canvas_height - 1);
-        let lambda_y = canvas_y - y0 as f32;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row0 = y0 * canvas_width;
-        let row1 = y1 * canvas_width;
-        for (x, (&x0, (&x1, &lambda_x))) in x0_table
-            .iter()
-            .zip(x1_table.iter().zip(lambda_x_table.iter()))
-            .enumerate()
-        {
-            let inv_lambda_x = 1.0 - lambda_x;
-            let mut best_class = 0_u32;
-            let mut best_logit = f32::NEG_INFINITY;
-            for class in 0..num_classes {
-                let base = class * canvas_plane;
-                let top_value =
-                    canvas[base + row0 + x0] * inv_lambda_x + canvas[base + row0 + x1] * lambda_x;
-                let bottom_value =
-                    canvas[base + row1 + x0] * inv_lambda_x + canvas[base + row1 + x1] * lambda_x;
-                let logit = top_value * inv_lambda_y + bottom_value * lambda_y;
-                if logit > best_logit {
-                    best_logit = logit;
-                    best_class = class as u32;
+    let (width, height) = prepared.source_dimensions();
+    let mut data = vec![0; width as usize * height as usize];
+    let mut best = vec![f32::NEG_INFINITY; width as usize];
+    source_map_rows(
+        &logits.data,
+        [logits.width, logits.height],
+        [canvas_width, canvas_height],
+        prepared,
+        |y, class, values| {
+            let labels = &mut data[y * width as usize..][..width as usize];
+            if logits.num_classes == 1 {
+                for (label, &logit) in labels.iter_mut().zip(values) {
+                    *label = u32::from(logit > 0.0);
+                }
+            } else {
+                if class == 0 {
+                    best.fill(f32::NEG_INFINITY);
+                }
+                for ((label, max), &logit) in labels.iter_mut().zip(&mut best).zip(values) {
+                    if logit > *max {
+                        *label = class as u32;
+                        *max = logit;
+                    }
                 }
             }
-            // A single-class map thresholds at zero like Ultralytics' `gt(0)`; argmax over
-            // one class would always return zero.
-            data[y as usize * source_width as usize + x] = if num_classes == 1 {
-                u32::from(best_logit > 0.0)
-            } else {
-                best_class
-            };
-        }
-    }
+        },
+    );
     SemanticMask {
-        width: source_width,
-        height: source_height,
+        width,
+        height,
         data,
     }
 }
@@ -1918,70 +1875,18 @@ fn source_depth_map(
     canvas_height: usize,
     prepared: &LetterboxedImage,
 ) -> DepthMap {
-    // Step 1: upsample the single plane to the canvas.
-    let canvas = bilinear_upsample_plane(
+    let (width, height) = prepared.source_dimensions();
+    let mut data = vec![0.0; width as usize * height as usize];
+    source_map_rows(
         &depth.data,
-        depth.width,
-        depth.height,
-        canvas_width,
-        canvas_height,
+        [depth.width, depth.height],
+        [canvas_width, canvas_height],
+        prepared,
+        |y, _, row| data[y * width as usize..][..width as usize].copy_from_slice(row),
     );
-
-    // Step 2+3: resample the padded crop to source resolution, reusing the exact geometry
-    // the semantic path inverts (same letterbox, same placed-image window).
-    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-    let (source_width, source_height) = prepared.source_dimensions();
-    let resized_width = (source_width as f32 * scale).round() as usize;
-    let resized_height = (source_height as f32 * scale).round() as usize;
-    let left = (pad_x as usize).min(canvas_width);
-    let top = (pad_y as usize).min(canvas_height);
-    let right = (left + resized_width).min(canvas_width);
-    let bottom = (top + resized_height).min(canvas_height);
-    let crop_width = right.saturating_sub(left).max(1);
-    let crop_height = bottom.saturating_sub(top).max(1);
-
-    let slope_x = crop_width as f32 / source_width.max(1) as f32;
-    let slope_y = crop_height as f32 / source_height.max(1) as f32;
-    let max_crop_x = crop_width as f32 - 1.0;
-    let max_crop_y = crop_height as f32 - 1.0;
-    let mut x0_table = Vec::with_capacity(source_width as usize);
-    let mut x1_table = Vec::with_capacity(source_width as usize);
-    let mut lambda_x_table = Vec::with_capacity(source_width as usize);
-    for x in 0..source_width {
-        let crop_x = ((x as f32 + 0.5) * slope_x - 0.5).clamp(0.0, max_crop_x);
-        let canvas_x = crop_x + left as f32;
-        let x0 = canvas_x.floor() as usize;
-        let x1 = (x0 + 1).min(canvas_width - 1);
-        x0_table.push(x0);
-        x1_table.push(x1);
-        lambda_x_table.push(canvas_x - x0 as f32);
-    }
-
-    let mut data = vec![0.0_f32; source_width as usize * source_height as usize];
-    for y in 0..source_height {
-        let crop_y = ((y as f32 + 0.5) * slope_y - 0.5).clamp(0.0, max_crop_y);
-        let canvas_y = crop_y + top as f32;
-        let y0 = canvas_y.floor() as usize;
-        let y1 = (y0 + 1).min(canvas_height - 1);
-        let lambda_y = canvas_y - y0 as f32;
-        let inv_lambda_y = 1.0 - lambda_y;
-        let row0 = y0 * canvas_width;
-        let row1 = y1 * canvas_width;
-        for (x, (&x0, (&x1, &lambda_x))) in x0_table
-            .iter()
-            .zip(x1_table.iter().zip(lambda_x_table.iter()))
-            .enumerate()
-        {
-            let inv_lambda_x = 1.0 - lambda_x;
-            let top_value = canvas[row0 + x0] * inv_lambda_x + canvas[row0 + x1] * lambda_x;
-            let bottom_value = canvas[row1 + x0] * inv_lambda_x + canvas[row1 + x1] * lambda_x;
-            data[y as usize * source_width as usize + x] =
-                top_value * inv_lambda_y + bottom_value * lambda_y;
-        }
-    }
     DepthMap {
-        width: source_width,
-        height: source_height,
+        width,
+        height,
         data,
     }
 }
@@ -4184,6 +4089,45 @@ mod tests {
         let mask = source_semantic_mask(&logits, 64, 64, &prepared);
         assert_eq!((mask.width, mask.height), (100, 60));
         assert!(mask.data.iter().all(|pixel| *pixel == 1));
+    }
+
+    #[test]
+    fn dense_maps_match_two_bilinear_resizes_with_asymmetric_padding() {
+        let prepared = LetterboxedImage::ultralytics(&DynamicImage::new_rgb8(5, 3), 8, 8);
+        // A 3x2 plane is resized to 8x8, cropped to rows [1,6), then resized to 5x3.
+        let plane = vec![1., -2., 3., -3., 2., -1.];
+        let depth = DepthMapCpu {
+            width: 3,
+            height: 2,
+            data: plane.clone(),
+        };
+        let expected = [
+            0.783333, -0.233333, -1.145833, 0.966667, 2.745833, -0.5, -0.5, -0.3125, 0.7, 1.4625,
+            -2.104167, -0.833333, 0.729167, 0.366667, -0.141667,
+        ];
+        for (actual, expected) in source_depth_map(&depth, 8, 8, &prepared)
+            .data
+            .iter()
+            .zip(expected)
+        {
+            assert!((actual - expected).abs() < 2e-6);
+        }
+        let mut logits = SemanticLogitsCpu {
+            width: 3,
+            height: 2,
+            num_classes: 1,
+            data: plane,
+        };
+        assert_eq!(
+            source_semantic_mask(&logits, 8, 8, &prepared).data,
+            [1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0]
+        );
+        logits.data.extend([0.5, 1.5, -1., 2., -3., 3.]);
+        logits.num_classes = 2;
+        assert_eq!(
+            source_semantic_mask(&logits, 8, 8, &prepared).data,
+            [0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1]
+        );
     }
 
     #[test]
