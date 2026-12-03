@@ -48,7 +48,8 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
         return None;
     }
     let options = ConvOptions::new(conv.stride, [padding; 2], conv.dilation, conv.groups);
-    let output = if padding == 0 {
+    // Burn's native forward handles 1×1 projections and the three-channel stem efficiently.
+    let output = if padding == 0 || inputs_per_group == 3 {
         Wgpu::conv2d(x.clone(), w.clone(), None, options.clone())
     } else {
         let input = Tensor::from_primitive::<Wgpu>(x.clone());
