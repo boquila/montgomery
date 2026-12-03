@@ -4548,7 +4548,7 @@ checksum = "4a0b3262dc837d2513fe2ef31ff8461352ef932dcca31ba0c0abe33547cf6b9b"
 
 [[package]]
 name = "montgomery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "burn",
  "burn-flex",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "montgomery-web-demo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui_extras",
