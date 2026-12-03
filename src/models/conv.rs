@@ -5,7 +5,7 @@ use burn::{
         BatchNorm, BatchNormConfig, PaddingConfig2d,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{Device, Tensor, activation::silu},
+    tensor::{Device, Tensor},
 };
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_activation;
@@ -13,6 +13,17 @@ mod dense_activation;
 mod dense_conv;
 #[cfg(feature = "training")]
 mod training;
+
+pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff()
+        && input.dtype() == burn::tensor::DType::F32
+        && let Some(output) = training::silu(&input)
+    {
+        return output;
+    }
+    burn::tensor::activation::silu(input)
+}
 
 pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
     #[cfg(feature = "training")]

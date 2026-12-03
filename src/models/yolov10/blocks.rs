@@ -1,3 +1,4 @@
+use crate::models::conv::silu;
 use burn::{
     module::Module,
     nn::{
@@ -6,7 +7,7 @@ use burn::{
     },
     tensor::{
         Device, Tensor,
-        activation::{silu, softmax},
+        activation::softmax,
         module::interpolate,
         ops::{InterpolateMode, InterpolateOptions},
     },

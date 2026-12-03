@@ -11,7 +11,9 @@ use burn_autodiff::{
 };
 use burn_wgpu::Wgpu;
 
+mod activation;
 mod depthwise;
+pub(super) use activation::silu;
 
 type Primitive = <Wgpu as BackendTypes>::FloatTensorPrimitive;
 

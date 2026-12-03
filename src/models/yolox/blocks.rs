@@ -1,3 +1,4 @@
+use crate::models::conv::silu;
 use alloc::vec;
 use burn::{
     config::Config,
@@ -6,7 +7,7 @@ use burn::{
         BatchNorm, BatchNormConfig, PaddingConfig2d,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{Device, Tensor, activation::silu},
+    tensor::{Device, Tensor},
 };
 
 /// Compute the number of channels based on the provided factor.
