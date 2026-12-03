@@ -233,7 +233,7 @@ fn launch(
         DType::F32,
     );
     launch_ref(
-        &Strategy::Unit(UnitStrategy::Fixed(UnitTiling::BALANCED)),
+        &Strategy::Unit(UnitStrategy::Fixed(UnitTiling::NARROW)),
         client,
         ConvolutionInputs::Forward {
             input,
