@@ -5,6 +5,12 @@ use super::{
     sample::{AugmentationError, ByteImage},
 };
 
+fn round_pixel(value: f32) -> u8 {
+    // Widen before adding half so even the f32 just below a tie rounds down.
+    // The byte cast truncates and saturates.
+    (f64::from(value) + 0.5) as u8
+}
+
 pub fn resize(
     image: &ByteImage,
     width: usize,
@@ -84,7 +90,7 @@ pub(super) fn resize_region(
                         let a = f32::from(top[x0 + c]) * (1.0 - wx) + f32::from(top[x1 + c]) * wx;
                         let b =
                             f32::from(bottom[x0 + c]) * (1.0 - wx) + f32::from(bottom[x1 + c]) * wx;
-                        *byte = (a * (1.0 - wy) + b * wy).round().clamp(0.0, 255.0) as u8;
+                        *byte = round_pixel(a * (1.0 - wy) + b * wy);
                     }
                 }
             }
@@ -135,7 +141,7 @@ pub fn warp(
                     image.pixel(x0, y0)[c] as f32 * (1.0 - wx) + image.pixel(x1, y0)[c] as f32 * wx;
                 let b =
                     image.pixel(x0, y1)[c] as f32 * (1.0 - wx) + image.pixel(x1, y1)[c] as f32 * wx;
-                out.pixel_mut(x, y)[c] = (a * (1.0 - wy) + b * wy).round().clamp(0.0, 255.0) as u8;
+                out.pixel_mut(x, y)[c] = round_pixel(a * (1.0 - wy) + b * wy);
             }
         }
     }
@@ -185,6 +191,17 @@ pub fn mat_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
 mod tests {
     use super::super::ColorOrder;
     use super::*;
+
+    #[test]
+    fn pixel_rounding_matches_all_byte_boundaries() {
+        for byte in 0..=u8::MAX {
+            let tie = f32::from(byte) + 0.5;
+            for value in [tie.next_down(), tie, tie.next_up()] {
+                assert_eq!(round_pixel(value), value.round() as u8);
+            }
+        }
+    }
+
     #[test]
     fn identity_warp() {
         let i = ByteImage::new(2, 2, 1, ColorOrder::Gray, vec![1, 2, 3, 4]).unwrap();
