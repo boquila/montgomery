@@ -195,12 +195,7 @@ pub(super) fn index(path: &Path, verify: bool, workers: usize) -> Result<Index, 
     };
     let mut memberships = BTreeMap::<_, BTreeSet<&str>>::new();
     let mut records = Vec::new();
-    let class_ids = dataset
-        .class_names
-        .iter()
-        .enumerate()
-        .map(|(id, name)| (name.as_str(), id))
-        .collect::<BTreeMap<_, _>>();
+    let labels = dataset.classification_labels();
     for (split, paths, annotation) in [
         ("train", &dataset.train_images, &dataset.train_annotations),
         ("val", &dataset.val_images, &dataset.val_annotations),
@@ -270,36 +265,12 @@ pub(super) fn index(path: &Path, verify: bool, workers: usize) -> Result<Index, 
                     (record.objects.clone(), false, None)
                 }
                 DatasetFormat::ClassificationFolders => {
-                    let class_id = image
-                        .ancestors()
-                        .skip(1)
-                        .find_map(|p| dataset.class_folders.get(p).copied())
-                        .or_else(|| {
-                            // Individual-image and image-list splits have no declared
-                            // class root; their names table identifies ancestor folders.
-                            dataset
-                                .class_folders
-                                .is_empty()
-                                .then(|| {
-                                    image
-                                        .ancestors()
-                                        .skip(1)
-                                        .take_while(|p| *p != dataset.root)
-                                        .filter_map(|p| {
-                                            p.file_name()
-                                                .and_then(|name| name.to_str())
-                                                .and_then(|name| class_ids.get(name).copied())
-                                        })
-                                        .last()
-                                })
-                                .flatten()
-                        })
-                        .ok_or_else(|| {
-                            error(
-                                image.display(),
-                                "image has no class folder matching YAML names",
-                            )
-                        })?;
+                    let class_id = labels.class_id(image).ok_or_else(|| {
+                        error(
+                            image.display(),
+                            "image has no class folder matching YAML names",
+                        )
+                    })?;
                     (Vec::new(), false, Some(class_id))
                 }
             };

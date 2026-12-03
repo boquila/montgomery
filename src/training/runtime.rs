@@ -140,7 +140,7 @@ fn prepare_window<W: Send, T: Send>(
 
 struct ClassificationBatchSource<'a> {
     config: &'a TrainingConfig,
-    dataset: &'a crate::training::data::ResolvedDataset,
+    labels: crate::dataset::manifest::ClassificationLabels<'a>,
     images: &'a [PathBuf],
     device: &'a Device,
     pipeline: ClassificationPipeline,
@@ -161,7 +161,7 @@ impl<'a> ClassificationBatchSource<'a> {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
             config,
-            dataset,
+            labels: dataset.classification_labels(),
             images,
             device,
             pipeline: ClassificationPipeline::new(
@@ -198,7 +198,7 @@ impl<'a> ClassificationBatchSource<'a> {
             |_, position, index| {
                 prepare_classification_sample(
                     self.config,
-                    self.dataset,
+                    &self.labels,
                     self.images,
                     &self.pipeline,
                     self.epoch,
@@ -2163,7 +2163,7 @@ fn validation_fitness(summary: &ValidationSummary) -> f64 {
 
 fn prepare_classification_sample(
     config: &TrainingConfig,
-    dataset: &crate::training::data::ResolvedDataset,
+    labels: &crate::dataset::manifest::ClassificationLabels<'_>,
     images: &[PathBuf],
     pipeline: &ClassificationPipeline,
     epoch: u64,
@@ -2171,16 +2171,12 @@ fn prepare_classification_sample(
     index: usize,
 ) -> Result<(FormattedClassificationSample, ImageMeta), Box<dyn Error + Send + Sync>> {
     let path = &images[index];
-    let class_name = path
-        .parent()
-        .and_then(std::path::Path::file_name)
-        .and_then(|value| value.to_str())
-        .ok_or("classification image has no class parent directory")?;
-    let class_id = dataset
-        .class_names
-        .iter()
-        .position(|name| name == class_name)
-        .ok_or("classification directory is absent from class table")?;
+    let class_id = labels.class_id(path).ok_or_else(|| {
+        format!(
+            "image has no class folder matching YAML names: {}",
+            path.display()
+        )
+    })?;
     let rgb = image::open(path)?.into_rgb8();
     let source_size = [rgb.width(), rgb.height()];
     let image = ByteImage::new(

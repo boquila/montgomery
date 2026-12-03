@@ -738,6 +738,22 @@ fn classification_infers_configured_folders_and_ignores_nested_class_names() {
 }
 
 #[test]
+fn classification_combines_directory_and_list_splits() {
+    let f = Fixture::new();
+    f.file(
+        "source/data.yaml",
+        "train: train\nval: val.txt\nnames: [cat, dog]\nformat: classification-folders\n",
+    );
+    f.file("source/val.txt", "holdout/dog/cat/a.png\n");
+    f.image("source/train/cat/dog/b.png", [8, 4]);
+    f.image("source/holdout/dog/cat/a.png", [8, 4]);
+    let report = f.json(&["data", "--path", "source/data.yaml", "--json"]);
+    assert_eq!(report["invalid_images"], 0);
+    assert_eq!(report["classes"][0]["labels"], 1);
+    assert_eq!(report["classes"][1]["labels"], 1);
+}
+
+#[test]
 fn classification_export_rejects_case_collisions_and_detection_encoding_flags() {
     let f = Fixture::new();
     f.yolo();
