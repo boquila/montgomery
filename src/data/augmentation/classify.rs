@@ -76,7 +76,7 @@ impl ClassificationPipeline {
             image = resize(&image, side, side, Interpolation::Bilinear)?;
             let horizontal = rng.gate(0.5);
             if horizontal {
-                flip_image_horizontal(&mut image);
+                image.flip_horizontal();
             }
             trace.events.push(TraceEvent::new(
                 "classify/hflip",
@@ -86,7 +86,7 @@ impl ClassificationPipeline {
             ));
             let vertical = self.config.config.flipud > 0. && rng.gate(self.config.config.flipud);
             if vertical {
-                flip_image_vertical(&mut image);
+                image.flip_vertical();
             }
             trace.events.push(TraceEvent::new(
                 "classify/vflip",
@@ -230,27 +230,6 @@ fn crop(image: &ByteImage, r: [usize; 4]) -> Result<ByteImage, AugmentationError
     let mut out = ByteImage::filled(r[2] - r[0], r[3] - r[1], image.channels(), image.color(), 0);
     out.copy_rect_from(image, [r[0], r[1]], [0, 0], [out.width(), out.height()]);
     Ok(out)
-}
-fn flip_image_horizontal(image: &mut ByteImage) {
-    let w = image.width();
-    for y in 0..image.height() {
-        for x in 0..w / 2 {
-            for c in 0..image.channels() {
-                let a = image.offset(x, y, c);
-                let b = image.offset(w - 1 - x, y, c);
-                image.data_mut().swap(a, b);
-            }
-        }
-    }
-}
-fn flip_image_vertical(image: &mut ByteImage) {
-    let row = image.width() * image.channels();
-    for y in 0..image.height() / 2 {
-        let other = image.height() - 1 - y;
-        for x in 0..row {
-            image.data_mut().swap(y * row + x, other * row + x);
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

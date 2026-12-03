@@ -116,6 +116,35 @@ impl ByteImage {
         &mut self.data[start..start + self.channels]
     }
 
+    pub(super) fn flip_horizontal(&mut self) {
+        for row in self.data.chunks_exact_mut(self.width * self.channels) {
+            match self.channels {
+                1 => row.reverse(),
+                3 => row.as_chunks_mut::<3>().0.reverse(),
+                channels => {
+                    let (left, right) = row.split_at_mut(self.width / 2 * channels);
+                    for (a, b) in left
+                        .chunks_exact_mut(channels)
+                        .zip(right.rchunks_exact_mut(channels))
+                    {
+                        a.swap_with_slice(b);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn flip_vertical(&mut self) {
+        let stride = self.width * self.channels;
+        for y in 0..self.height / 2 {
+            let top = y * stride;
+            let bottom = (self.height - 1 - y) * stride;
+            for offset in 0..stride {
+                self.data.swap(top + offset, bottom + offset);
+            }
+        }
+    }
+
     /// Copy the part of a rectangle that fits in both HWC images.
     pub(super) fn copy_rect_from(
         &mut self,

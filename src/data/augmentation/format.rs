@@ -81,21 +81,8 @@ pub fn apply(
     sample.instances.convert(super::BoxFormat::Xywh);
     let boxes = sample.instances.boxes().iter().map(|b| b.0).collect();
     let c = sample.image.channels();
-    let mut chw = vec![0; sample.image.data().len()];
-    for y in 0..h {
-        for x in 0..w {
-            for oc in 0..c {
-                let sc = if !retain_bgr && c == 3 && sample.image.color() == ColorOrder::Bgr {
-                    2 - oc
-                } else {
-                    oc
-                };
-                chw[(oc * h + y) * w + x] = sample.image.pixel(x, y)[sc];
-            }
-        }
-    }
     Ok(FormattedDetectionSample {
-        image_chw_u8: chw,
+        image_chw_u8: into_chw(sample.image, retain_bgr),
         image_shape: [c, h, w],
         classes: sample.classes,
         boxes_xywh_normalized: boxes,
@@ -104,12 +91,55 @@ pub fn apply(
     })
 }
 
+fn into_chw(image: super::ByteImage, retain_bgr: bool) -> Vec<u8> {
+    let channels = image.channels();
+    if channels == 1 {
+        return image.into_data();
+    }
+    let mut chw = Vec::with_capacity(image.data().len());
+    if channels == 3 {
+        let order = if !retain_bgr && image.color() == ColorOrder::Bgr {
+            [2, 1, 0]
+        } else {
+            [0, 1, 2]
+        };
+        let pixels = image.data().as_chunks::<3>().0;
+        for channel in order {
+            chw.extend(pixels.iter().map(|pixel| pixel[channel]));
+        }
+    } else {
+        for channel in 0..channels {
+            chw.extend(image.data()[channel..].iter().step_by(channels).copied());
+        }
+    }
+    chw
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
         BBox, BoxFormat, ByteImage, ColorOrder, GeometryMetadata, Instances, SourceMetadata,
     };
     use super::*;
+    #[test]
+    fn pixels_are_contiguous_in_each_output_plane() {
+        for (c, color, retain, expected) in [
+            (1, ColorOrder::Gray, false, vec![0, 1]),
+            (3, ColorOrder::Bgr, false, vec![2, 5, 1, 4, 0, 3]),
+            (3, ColorOrder::Bgr, true, vec![0, 3, 1, 4, 2, 5]),
+            (3, ColorOrder::Rgb, false, vec![0, 3, 1, 4, 2, 5]),
+            (
+                4,
+                ColorOrder::MultiChannel,
+                false,
+                vec![0, 4, 1, 5, 2, 6, 3, 7],
+            ),
+        ] {
+            let image = ByteImage::new(2, 1, c, color, (0..2 * c as u8).collect()).unwrap();
+            assert_eq!(into_chw(image, retain), expected);
+        }
+    }
+
     #[test]
     fn bgr_to_rgb_chw_and_normalized_box() {
         let s = AugSample {
