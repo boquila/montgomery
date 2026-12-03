@@ -117,9 +117,7 @@ fn weight_grad(input: &Primitive, grad: &Primitive, options: &ConvOptions<2>) ->
     } else {
         // Each block computes its own [output, tap × input] matrix. Bound the
         // unpacked inputs and partial matrices together before allocating either.
-        let block = [256, 128]
-            .into_iter()
-            .find(|&size| rows.is_multiple_of(size))?;
+        let block = (128..=256).rev().find(|&size| rows.is_multiple_of(size))?;
         let blocks = rows / block;
         let kernel = 2 * options.padding_begin()[0] + 1;
         let columns = inputs.checked_mul(kernel * kernel)?;
@@ -171,6 +169,7 @@ mod tests {
         for (inputs, outputs, kernel, groups, stride, height, width) in [
             (3, 16, 3, 1, 2, 35, 63),
             (16, 8, 3, 1, 1, 32, 32),
+            (16, 8, 3, 1, 1, 28, 28),
             (7, 11, 1, 1, 1, 32, 16),
             (16, 8, 3, 1, 1, 9, 13),
             (7, 7, 3, 7, 1, 35, 64),
