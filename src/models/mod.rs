@@ -21,6 +21,8 @@ macro_rules! classify_model {
             head: ClassifyHead,
         }
 
+        fold_children!($model => [body, head]);
+
         impl $model {
             pub fn forward(&self, input: Tensor<4>) -> ClassificationOutput {
                 self.head.forward(self.body.forward(input))

@@ -1305,17 +1305,6 @@ fn run_model_loader(
 ) -> Result<RuntimeModel> {
     use crate::models::PrepareForInference;
 
-    macro_rules! load_variant {
-        ($config:ty, $variant:path) => {
-            move |device: &Device| -> Result<RuntimeModel> {
-                let model = load_burnpack(
-                    <$config>::default().init_with_classes(num_classes, device),
-                    factory(),
-                )?;
-                Ok($variant(Box::new(model)))
-            }
-        };
-    }
     macro_rules! prepared {
         ($config:ty, $variant:path) => {
             move |device: &Device| -> Result<RuntimeModel> {
@@ -1360,11 +1349,11 @@ fn run_model_loader(
         ModelId::Yolo11MSeg => Box::new(prepared!(Yolo11SegMConfig, RuntimeModel::Yolo11SegM)),
         ModelId::Yolo11LSeg => Box::new(prepared!(Yolo11SegLConfig, RuntimeModel::Yolo11SegL)),
         ModelId::Yolo11XSeg => Box::new(prepared!(Yolo11SegXConfig, RuntimeModel::Yolo11SegX)),
-        ModelId::Yolo11NCls => Box::new(load_variant!(Yolo11ClsNConfig, RuntimeModel::Yolo11ClsN)),
-        ModelId::Yolo11SCls => Box::new(load_variant!(Yolo11ClsSConfig, RuntimeModel::Yolo11ClsS)),
-        ModelId::Yolo11MCls => Box::new(load_variant!(Yolo11ClsMConfig, RuntimeModel::Yolo11ClsM)),
-        ModelId::Yolo11LCls => Box::new(load_variant!(Yolo11ClsLConfig, RuntimeModel::Yolo11ClsL)),
-        ModelId::Yolo11XCls => Box::new(load_variant!(Yolo11ClsXConfig, RuntimeModel::Yolo11ClsX)),
+        ModelId::Yolo11NCls => Box::new(prepared!(Yolo11ClsNConfig, RuntimeModel::Yolo11ClsN)),
+        ModelId::Yolo11SCls => Box::new(prepared!(Yolo11ClsSConfig, RuntimeModel::Yolo11ClsS)),
+        ModelId::Yolo11MCls => Box::new(prepared!(Yolo11ClsMConfig, RuntimeModel::Yolo11ClsM)),
+        ModelId::Yolo11LCls => Box::new(prepared!(Yolo11ClsLConfig, RuntimeModel::Yolo11ClsL)),
+        ModelId::Yolo11XCls => Box::new(prepared!(Yolo11ClsXConfig, RuntimeModel::Yolo11ClsX)),
         ModelId::Yolov8N => Box::new(prepared!(Yolov8NConfig, RuntimeModel::Yolov8N)),
         ModelId::Yolov8S => Box::new(prepared!(Yolov8SConfig, RuntimeModel::Yolov8S)),
         ModelId::Yolov8M => Box::new(prepared!(Yolov8MConfig, RuntimeModel::Yolov8M)),
@@ -1375,11 +1364,11 @@ fn run_model_loader(
         ModelId::Yolov8MSeg => Box::new(prepared!(Yolov8SegMConfig, RuntimeModel::Yolov8SegM)),
         ModelId::Yolov8LSeg => Box::new(prepared!(Yolov8SegLConfig, RuntimeModel::Yolov8SegL)),
         ModelId::Yolov8XSeg => Box::new(prepared!(Yolov8SegXConfig, RuntimeModel::Yolov8SegX)),
-        ModelId::Yolov8NCls => Box::new(load_variant!(Yolov8ClsNConfig, RuntimeModel::Yolov8ClsN)),
-        ModelId::Yolov8SCls => Box::new(load_variant!(Yolov8ClsSConfig, RuntimeModel::Yolov8ClsS)),
-        ModelId::Yolov8MCls => Box::new(load_variant!(Yolov8ClsMConfig, RuntimeModel::Yolov8ClsM)),
-        ModelId::Yolov8LCls => Box::new(load_variant!(Yolov8ClsLConfig, RuntimeModel::Yolov8ClsL)),
-        ModelId::Yolov8XCls => Box::new(load_variant!(Yolov8ClsXConfig, RuntimeModel::Yolov8ClsX)),
+        ModelId::Yolov8NCls => Box::new(prepared!(Yolov8ClsNConfig, RuntimeModel::Yolov8ClsN)),
+        ModelId::Yolov8SCls => Box::new(prepared!(Yolov8ClsSConfig, RuntimeModel::Yolov8ClsS)),
+        ModelId::Yolov8MCls => Box::new(prepared!(Yolov8ClsMConfig, RuntimeModel::Yolov8ClsM)),
+        ModelId::Yolov8LCls => Box::new(prepared!(Yolov8ClsLConfig, RuntimeModel::Yolov8ClsL)),
+        ModelId::Yolov8XCls => Box::new(prepared!(Yolov8ClsXConfig, RuntimeModel::Yolov8ClsX)),
         ModelId::Yolo12N => Box::new(prepared!(Yolo12NConfig, RuntimeModel::Yolo12N)),
         ModelId::Yolo12S => Box::new(prepared!(Yolo12SConfig, RuntimeModel::Yolo12S)),
         ModelId::Yolo12M => Box::new(prepared!(Yolo12MConfig, RuntimeModel::Yolo12M)),
@@ -1415,11 +1404,11 @@ fn run_model_loader(
         ModelId::Yolo26XDepth => {
             Box::new(prepared!(Yolo26DepthXConfig, RuntimeModel::Yolo26DepthX))
         }
-        ModelId::Yolo26NCls => Box::new(load_variant!(Yolo26ClsNConfig, RuntimeModel::Yolo26ClsN)),
-        ModelId::Yolo26SCls => Box::new(load_variant!(Yolo26ClsSConfig, RuntimeModel::Yolo26ClsS)),
-        ModelId::Yolo26MCls => Box::new(load_variant!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
-        ModelId::Yolo26LCls => Box::new(load_variant!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
-        ModelId::Yolo26XCls => Box::new(load_variant!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
+        ModelId::Yolo26NCls => Box::new(prepared!(Yolo26ClsNConfig, RuntimeModel::Yolo26ClsN)),
+        ModelId::Yolo26SCls => Box::new(prepared!(Yolo26ClsSConfig, RuntimeModel::Yolo26ClsS)),
+        ModelId::Yolo26MCls => Box::new(prepared!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
+        ModelId::Yolo26LCls => Box::new(prepared!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
+        ModelId::Yolo26XCls => Box::new(prepared!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
     };
     // Native targets build and load on a dedicated large-stack worker; wasm32 is single-threaded
     // and runs on the calling stack.

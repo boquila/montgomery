@@ -55,6 +55,9 @@ pub struct ClassifyHead {
     linear: nn::Linear,
 }
 
+fold_children!(ClassifyHead => [conv]);
+fold_children!(Yolo26ClassifyBodySmall, Yolo26ClassifyBodyLarge => [model_0, model_1, model_2, model_3, model_4, model_5, model_6, model_7, model_8, model_9]);
+
 impl ClassifyHead {
     pub fn forward(&self, input: Tensor<4>) -> ClassificationOutput {
         let [batch, _, _, _] = input.dims();

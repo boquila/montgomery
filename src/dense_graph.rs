@@ -51,6 +51,14 @@ fn runtime(model: ModelId) -> Option<&'static Runtime> {
 #[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
 fn create_runtime() -> Option<Runtime> {
     use burn::tensor::wgpu::{WgpuSetup, wgpu};
+    use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig, profiling::ProfilingLogLevel};
+    // Per-dispatch timing inserts GPU queries that cannot be recorded in a dispatch-only graph.
+    if !matches!(
+        CubeClRuntimeConfig::get().profiling.logger.level,
+        ProfilingLogLevel::Disabled | ProfilingLogLevel::Minimal
+    ) {
+        return None;
+    }
     let setup = crate::default_gpu_setup()?;
     if setup.backend != wgpu::Backend::Vulkan {
         return None;

@@ -50,6 +50,8 @@ pub struct Yolov8ClassifyBody {
     model_8: C2f,
 }
 
+fold_children!(Yolov8ClassifyBody => [model_0, model_1, model_2, model_3, model_4, model_5, model_6, model_7, model_8]);
+
 impl Yolov8ClassifyBody {
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
         let x = self.model_0.forward(input);

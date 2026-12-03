@@ -1,9 +1,18 @@
+use std::borrow::Cow;
+
 use burn::tensor::{Device, Tensor, TensorData};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, imageops};
 
 #[cfg(feature = "gpu")]
 mod gpu;
+
+fn rgb8(source: &DynamicImage) -> Cow<'_, RgbImage> {
+    match source.as_rgb8() {
+        Some(image) => Cow::Borrowed(image),
+        None => Cow::Owned(source.to_rgb8()),
+    }
+}
 
 #[cfg(any(feature = "gpu", test))]
 fn dense_gpu_buffers_fit(source: [u32; 2], canvas: [u32; 2], max_page_bytes: u64) -> bool {
@@ -34,16 +43,9 @@ fn resize_opencv_linear_into(
     height: u32,
     mut write: impl FnMut(usize, usize, [u8; 3]),
 ) {
-    // Borrow the RGB8 buffer when the source already is RGB8 to avoid a full-frame clone;
-    // otherwise convert once (same pixels `to_rgb8()` produced).
-    let owned;
-    let (source_raw, source_width, source_height) = match source.as_rgb8() {
-        Some(buffer) => (buffer.as_raw().as_slice(), buffer.width(), buffer.height()),
-        None => {
-            owned = source.to_rgb8();
-            (owned.as_raw().as_slice(), owned.width(), owned.height())
-        }
-    };
+    let source = rgb8(source);
+    let source_raw = source.as_raw();
+    let (source_width, source_height) = source.dimensions();
     if source_width == width && source_height == height {
         if width != 0 {
             for (y, row) in source_raw
@@ -113,14 +115,14 @@ fn resize_fir(
     height: u32,
     algorithm: fir::ResizeAlg,
 ) -> RgbImage {
-    let source = source.to_rgb8();
+    let source = rgb8(source);
     let mut destination = fir::images::Image::new(width, height, fir::PixelType::U8x3);
     let mut resizer = fir::Resizer::new();
     let options = fir::ResizeOptions::new()
         .resize_alg(algorithm)
         .use_alpha(false);
     resizer
-        .resize(&source, &mut destination, &options)
+        .resize(source.as_ref(), &mut destination, &options)
         .expect("fir resize of an rgb8 image into a matching buffer");
     ImageBuffer::from_raw(width, height, destination.into_vec()).expect("fir destination buffer")
 }
@@ -353,6 +355,9 @@ pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicI
         fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
     );
     let crop = size.min(resized.width().min(resized.height()) as usize) as u32;
+    if resized.dimensions() == (crop, crop) {
+        return DynamicImage::ImageRgb8(resized);
+    }
     let left = (resized.width() - crop) / 2;
     let top = (resized.height() - crop) / 2;
     DynamicImage::ImageRgb8(imageops::crop(&mut resized, left, top, crop, crop).to_image())
