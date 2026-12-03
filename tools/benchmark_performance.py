@@ -23,6 +23,7 @@ from urllib.request import urlretrieve
 from PIL import Image
 
 from bench_training_matrix import ROOT, selected_scenarios, sha256, training_weight_hashes
+from performance_data import write_csv, write_measurements
 from prepare_training_benchmark_data import link_or_copy, main as prepare_data
 
 TOOLS = ROOT / "tools"
@@ -156,17 +157,18 @@ def larger_training_section(measurements):
         "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     tasks = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation"}
-    for row in measurements["workloads"]:
+    for row in measurements["featured_workloads"]:
         cells = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
                  f"{row['input_px']} px / {row['batch']}"]
         warm, total = [], []
         for framework in ("montgomery", "ultralytics"):
-            trials = row["trials"][framework]
-            warm.append(statistics.median(statistics.mean(t["epoch_2_3_seconds"]) for t in trials))
+            trials = [t for t in measurements["training_trials"] if t["comparison"] == "larger-datasets"
+                      and (t["framework"], t["model"], t["images"], t["batch"], t["input_px"], t["dataset"]) ==
+                      (framework, row["model"], row["training_images"], row["batch"], row["input_px"], row["dataset"])]
+            warm.append(statistics.median(t["warm_epoch_seconds"] for t in trials))
             total.append(statistics.median(t["wall_seconds"] for t in trials))
         cells.extend(f"{seconds:.2f} s" for seconds in (*warm, *total))
         lines.append("| " + " | ".join(cells) + " |")
-    lines.extend(["", "[Larger-dataset trials and measured revisions](performance-comparison-large.json)"])
     return "\n".join(lines)
 
 
@@ -203,14 +205,16 @@ def publish(directory):
     p95 = sum(r["native"]["p95"] < r["ultralytics"]["p95"] for r in infer_rows)
     counted = len(infer["inputs"]) * sum(m["task"] in {"detect", "segment"} for m in models)
     matched = counted - len(infer["object_count_differences"])
-    larger = json.loads((ROOT / "docs/performance-comparison-large.json").read_text(encoding="utf-8"))
+    scaling = json.loads((ROOT / "docs/performance-comparison.json").read_text(encoding="utf-8"))["scaling"]
     report = f"""# Montgomery vs Ultralytics
 
 Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The batch-2 and inference benchmarks ran on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
 
+[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json). Each CSV row is one trial. For the Imagenette batch-2/32 and 64-image COCO numbers in PR #22, filter `comparison = pr-scaling` and `build = final` or `ultra`.
+
 ## Training
 
-{larger_training_section(larger)}
+{larger_training_section(scaling)}
 
 ### Batch 2 on small datasets
 
@@ -234,7 +238,7 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 
-[Batch-2 training and inference measurements](performance-comparison.json) · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
+Batch-2 and inference builds · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
 Rerun batch-2 training and inference with `uv run --locked --project tools tools/benchmark_performance.py`.
 """
@@ -252,11 +256,14 @@ Rerun batch-2 training and inference with `uv run --locked --project tools tools
         result["source"]["ultralytics_origin"] = infer["source"]["ultralytics_origin"]
         result["source"]["build_features"] = ["training"]
     raw = stage / "performance-comparison.json"
-    raw.write_text(json.dumps({"training": train, "inference": infer}, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    csv = stage / "performance-comparison.csv"
+    data = {"training": train, "inference": infer, "scaling": scaling}
+    write_measurements(raw, data)
+    write_csv(csv, data)
     document = stage / "performance-comparison.MD"
     document.write_text(report, encoding="utf-8")
     charts = ("trial-repeatability.png", "training-memory.png", "inference-latency.png", "inference-memory.png")
-    outputs = [raw, *(assets / name for name in charts)]
+    outputs = [raw, csv, *(assets / name for name in charts)]
     if not all(path.is_file() for path in outputs):
         raise ValueError("the report is missing a measured chart or results file")
     for file in [*outputs, document]:

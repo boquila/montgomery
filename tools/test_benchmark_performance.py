@@ -1,3 +1,4 @@
+import csv
 import json
 import sys
 import tempfile
@@ -13,18 +14,33 @@ import plot_training_comparison
 class PerformanceReportTests(unittest.TestCase):
     def test_larger_dataset_table_matches_recorded_trials(self):
         docs = benchmark.ROOT / "docs"
-        raw = json.loads((docs / "performance-comparison-large.json").read_text(encoding="utf-8"))
-        self.assertEqual({row["task"] for row in raw["workloads"]}, {"classify", "detect", "segment"})
-        for row in raw["workloads"]:
-            for framework in ("montgomery", "ultralytics"):
-                trials = row["trials"][framework]
-                self.assertTrue(trials)
-                for trial in trials:
-                    times = trial["epoch_2_3_seconds"]
-                    self.assertEqual(len(times), 2)
-                    self.assertTrue(all(0 < t for t in times))
-                    self.assertGreater(trial["wall_seconds"], sum(times))
-        self.assertIn(benchmark.larger_training_section(raw), (docs / "performance-comparison.MD").read_text(encoding="utf-8"))
+        raw = json.loads((docs / "performance-comparison.json").read_bytes())
+        scaling = raw["scaling"]
+        self.assertEqual({w["task"] for w in scaling["featured_workloads"]}, {"classify", "detect", "segment"})
+        for trial in scaling["training_trials"]:
+            times = trial.get("epoch_2_3_seconds")
+            if times is not None:
+                self.assertEqual(len(times), 2)
+                self.assertTrue(all(t > 0 for t in times))
+                self.assertGreater(trial["wall_seconds"], sum(times))
+                self.assertAlmostEqual(trial["warm_images_per_second"], 2 * trial["images"] / sum(times))
+        report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
+        self.assertIn(benchmark.larger_training_section(scaling), report)
+
+    def test_csv_reproduces_the_published_data(self):
+        docs = benchmark.ROOT / "docs"
+        data = json.loads((docs / "performance-comparison.json").read_bytes())
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "measurements.csv"
+            benchmark.write_csv(path, data)
+            self.assertEqual(path.read_text(encoding="utf-8"), (docs / "performance-comparison.csv").read_text(encoding="utf-8"))
+            with path.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        keys = {(r["operation"], r["comparison"], r["run_id"], r["measurement"]) for r in rows}
+        self.assertEqual(len(keys), len(rows))
+        by_id = {r["run_id"]: r for r in rows if r["comparison"] == "pr-scaling" and r["operation"] == "training"}
+        self.assertAlmostEqual(float(by_id["final/classify-9440-b2-a"]["warm_images_per_second"]), 150.06, places=2)
+        self.assertAlmostEqual(float(by_id["ultra/classify-9440-b32-matched"]["wall_seconds"]), 36.7456161)
 
     def test_published_samples_and_rejected_mismatches(self):
         raw = json.loads((benchmark.ROOT / "docs/performance-comparison.json").read_text(encoding="utf-8"))

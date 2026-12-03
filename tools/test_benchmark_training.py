@@ -82,7 +82,7 @@ class BenchmarkTrainingTests(unittest.TestCase):
             "-c",
             "import sys,time; x=bytearray(1024*1024); time.sleep(.2); sys.exit(7)",
         ]
-        with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             output_root = Path(directory)
             with patch.object(matrix, "command_for", return_value=command):
                 with self.assertRaises(matrix.ObservedCommandError) as raised:
@@ -104,7 +104,7 @@ class BenchmarkTrainingTests(unittest.TestCase):
     def test_successful_command_output_failure_retains_resources(self) -> None:
         scenario = matrix.SCENARIOS[0]
         command = [sys.executable, "-c", "import time; time.sleep(.2)"]
-        with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             with patch.object(matrix, "command_for", return_value=command):
                 with self.assertRaises(matrix.ObservedCommandError) as raised:
                     matrix.run_once(
