@@ -3022,23 +3022,12 @@ fn image_to_tensor(image: DynamicImage, device: &Device) -> Tensor<3> {
     let rgb = image.into_rgb8();
     let width = rgb.width() as usize;
     let height = rgb.height() as usize;
-    let raw = rgb.into_raw();
-    // Fuse the HWC->CHW transpose with the u8->float cast on the host so the backend
-    // receives contiguous CHW directly (previously this uploaded HWC then ran a separate
-    // `permute` kernel over ~1.2M floats).
-    let mut chw = vec![0.0f32; width * height * 3];
-    let plane = width * height;
-    let (pixels, remainder) = raw.as_chunks::<3>();
-    debug_assert!(remainder.is_empty());
-    for (index, pixel) in pixels.iter().enumerate() {
-        chw[index] = pixel[0] as f32;
-        chw[plane + index] = pixel[1] as f32;
-        chw[2 * plane + index] = pixel[2] as f32;
+    let (pixels, _) = rgb.as_raw()[..width * height * 3].as_chunks::<3>();
+    let mut chw = Vec::with_capacity(pixels.len() * 3);
+    for channel in 0..3 {
+        chw.extend(pixels.iter().map(|pixel| f32::from(pixel[channel])));
     }
-    Tensor::<3>::from_data(
-        TensorData::new(chw, [3, height, width]).convert::<f32>(),
-        device,
-    )
+    Tensor::from_data(TensorData::new(chw, [3, height, width]), device)
 }
 
 /// Select the strongest detections from decoded end-to-end one2one predictions.
@@ -3585,6 +3574,16 @@ pub const COCO_CLASSES: [&str; 80] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_tensor_uses_only_visible_rgb_pixels() {
+        let rgb = image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6, 99]).unwrap();
+        let tensor = image_to_tensor(DynamicImage::ImageRgb8(rgb), &Device::flex());
+        assert_eq!(
+            tensor.into_data(),
+            TensorData::new(vec![1.0_f32, 4.0, 2.0, 5.0, 3.0, 6.0], [3, 1, 2])
+        );
+    }
 
     #[test]
     fn segmentation_box_branch_matches_the_full_head_for_custom_classes() {
