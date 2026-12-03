@@ -5,7 +5,9 @@ use burn::tensor::{Tensor, TensorData};
 use crate::{
     models::yolox::RawPredictions,
     training::{
-        assign::simota::{AnchorPrediction, GroundTruth, assign},
+        assign::simota::{
+            AnchorPrediction, AssignmentAnchor, GroundTruth, assign, assign_candidates,
+        },
         geometry::{BoxXywh, iou::iou},
     },
 };
@@ -73,7 +75,7 @@ pub fn loss(
             classification += bce_with_logits(*logit, target);
         }
         if use_l1 {
-            let encoded = encode_l1(truth, prediction);
+            let encoded = encode_l1(truth, prediction.center_xy, prediction.stride);
             l1 += prediction
                 .raw_box
                 .iter()
@@ -97,13 +99,13 @@ pub fn loss(
     })
 }
 
-fn encode_l1(gt: &GroundTruth, prediction: &AnchorPrediction) -> [f32; 4] {
+fn encode_l1(gt: &GroundTruth, center_xy: [f32; 2], stride: f32) -> [f32; 4] {
     let xywh = gt.bbox.to_xywh();
     [
-        xywh.cx / prediction.stride - (prediction.center_xy[0] / prediction.stride - 0.5),
-        xywh.cy / prediction.stride - (prediction.center_xy[1] / prediction.stride - 0.5),
-        (xywh.width / prediction.stride).max(1e-8).ln(),
-        (xywh.height / prediction.stride).max(1e-8).ln(),
+        xywh.cx / stride - (center_xy[0] / stride - 0.5),
+        xywh.cy / stride - (center_xy[1] / stride - 0.5),
+        (xywh.width / stride).max(1e-8).ln(),
+        (xywh.height / stride).max(1e-8).ln(),
     ]
 }
 
@@ -119,21 +121,25 @@ pub fn tensor_loss(
     if targets.len() != batch || classes == 0 {
         return Err("YOLOX target batch or class count does not match predictions");
     }
-    let [decoded_host, regression_host, objectness_host, classes_host] =
-        burn::tensor::Transaction::default()
-            .register(output.decoded_boxes.clone().detach())
-            .register(output.regression.clone().detach())
-            .register(output.objectness_logits.clone().detach())
-            .register(output.class_logits.clone().detach())
-            .execute()
-            .try_into()
-            .expect("YOLOX assignment transaction must preserve four tensors");
+    if output.regression.dtype() != burn::tensor::DType::F32 {
+        return Err("YOLOX deltas are not f32");
+    }
+    if output.regression.dims() != [batch, anchors, 4]
+        || output.decoded_boxes.dims() != [batch, anchors, 4]
+        || output.objectness_logits.dims() != [batch, anchors, 1]
+    {
+        return Err("YOLOX prediction shapes do not match");
+    }
+    let [decoded_host, objectness_host, classes_host] = burn::tensor::Transaction::default()
+        .register(output.decoded_boxes.clone().detach())
+        .register(output.objectness_logits.clone().detach())
+        .register(output.class_logits.clone().detach())
+        .execute()
+        .try_into()
+        .expect("YOLOX assignment transaction must preserve three tensors");
     let decoded = decoded_host
         .as_slice::<f32>()
         .map_err(|_| "YOLOX boxes are not f32")?;
-    let regression = regression_host
-        .as_slice::<f32>()
-        .map_err(|_| "YOLOX deltas are not f32")?;
     let objectness = objectness_host
         .as_slice::<f32>()
         .map_err(|_| "YOLOX objectness is not f32")?;
@@ -142,7 +148,7 @@ pub fn tensor_loss(
         .map_err(|_| "YOLOX classes are not f32")?;
 
     let mut dense_boxes = vec![0.0_f32; batch * anchors * 4];
-    let mut dense_raw = vec![0.0_f32; batch * anchors * 4];
+    let mut dense_raw = use_l1.then(|| vec![0.0_f32; batch * anchors * 4]);
     let mut dense_classes = vec![0.0_f32; batch * anchors * classes];
     let mut foreground = vec![0.0_f32; batch * anchors];
     let mut foreground_count = 0;
@@ -164,26 +170,24 @@ pub fn tensor_loss(
     }
     for image in 0..batch {
         gt_count += targets[image].len();
-        let predictions = (0..anchors)
-            .map(|anchor| {
-                let box_offset = (image * anchors + anchor) * 4;
-                let class_offset = (image * anchors + anchor) * classes;
-                AnchorPrediction {
-                    box_xywh: BoxXywh {
-                        cx: decoded[box_offset],
-                        cy: decoded[box_offset + 1],
-                        width: decoded[box_offset + 2],
-                        height: decoded[box_offset + 3],
-                    },
-                    raw_box: regression[box_offset..box_offset + 4].try_into().unwrap(),
-                    objectness_logit: objectness[image * anchors + anchor],
-                    class_logits: class_logits[class_offset..class_offset + classes].to_vec(),
-                    center_xy: [centers[anchor][0], centers[anchor][1]],
-                    stride: centers[anchor][2],
+        let predictions = (0..anchors).map(|anchor| {
+            let box_offset = (image * anchors + anchor) * 4;
+            let class_offset = (image * anchors + anchor) * classes;
+            AssignmentAnchor {
+                bbox: BoxXywh {
+                    cx: decoded[box_offset],
+                    cy: decoded[box_offset + 1],
+                    width: decoded[box_offset + 2],
+                    height: decoded[box_offset + 3],
                 }
-            })
-            .collect::<Vec<_>>();
-        for matched in assign(&targets[image], &predictions) {
+                .to_xyxy(),
+                objectness_logit: objectness[image * anchors + anchor],
+                class_logits: &class_logits[class_offset..class_offset + classes],
+                center_xy: [centers[anchor][0], centers[anchor][1]],
+                stride: centers[anchor][2],
+            }
+        });
+        for matched in assign_candidates(&targets[image], predictions) {
             let truth = &targets[image][matched.gt_index];
             if truth.class_id >= classes {
                 return Err("YOLOX target class is outside model channels");
@@ -199,8 +203,10 @@ pub fn tensor_loss(
                 xywh.width,
                 xywh.height,
             ]);
-            dense_raw[box_offset..box_offset + 4]
-                .copy_from_slice(&encode_l1(truth, &predictions[matched.anchor_index]));
+            if let Some(raw) = &mut dense_raw {
+                let [x, y, stride] = centers[matched.anchor_index];
+                raw[box_offset..box_offset + 4].copy_from_slice(&encode_l1(truth, [x, y], stride));
+            }
             dense_classes[flat * classes + truth.class_id] = matched.overlap;
         }
     }
@@ -209,7 +215,6 @@ pub fn tensor_loss(
     let fg = Tensor::from_data(TensorData::new(foreground, [batch, anchors, 1]), &device);
     let target_boxes =
         Tensor::from_data(TensorData::new(dense_boxes, [batch, anchors, 4]), &device);
-    let target_raw = Tensor::from_data(TensorData::new(dense_raw, [batch, anchors, 4]), &device);
     let target_classes = Tensor::from_data(
         TensorData::new(dense_classes, [batch, anchors, classes]),
         &device,
@@ -244,7 +249,8 @@ pub fn tensor_loss(
     let overlap = intersection.clone() / (pred_area + target_area - intersection + 1e-7);
     let iou_loss = ((overlap.clone() * overlap).neg() + 1.0) * fg.clone();
     let iou_loss = iou_loss.sum() / normalizer;
-    let l1_loss = if use_l1 {
+    let l1_loss = if let Some(raw) = dense_raw {
+        let target_raw = Tensor::from_data(TensorData::new(raw, [batch, anchors, 4]), &device);
         ((output.regression - target_raw).abs() * fg).sum() / normalizer
     } else {
         output.regression.sum() * 0.0
