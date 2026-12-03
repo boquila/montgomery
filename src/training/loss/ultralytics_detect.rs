@@ -97,17 +97,29 @@ struct PreparedDetectionLoss {
     profile_started: Option<std::time::Instant>,
 }
 
-fn target_class_ids(targets: &[Vec<TalGroundTruth>]) -> Vec<usize> {
-    let mut ids: Vec<_> = targets.iter().flatten().map(|gt| gt.class_id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+fn target_class_ids(targets: &[Vec<TalGroundTruth>]) -> Vec<Vec<usize>> {
+    targets
+        .iter()
+        .map(|image| {
+            let mut ids: Vec<_> = image.iter().map(|gt| gt.class_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect()
 }
 
 fn read_assignments<const N: usize>(
     heads: [&PreparedDetectionLoss; N],
-    class_ids: &[usize],
+    class_ids: &[Vec<usize>],
 ) -> Result<[(TensorData, TensorData); N], &'static str> {
+    // Each selected (image, class) row contains every anchor score for that image and class.
+    let rows: Vec<i64> = class_ids
+        .iter()
+        .enumerate()
+        .flat_map(|(image, ids)| ids.iter().flat_map(move |&id| [image as i64, id as i64]))
+        .collect();
+    let count = rows.len() / 2;
     let mut transaction = Transaction::default();
     for head in heads {
         transaction =
@@ -115,31 +127,30 @@ fn read_assignments<const N: usize>(
         if head.classes == 0 {
             return Err("prediction class count must be positive");
         }
-        let Some((&first, &last)) = class_ids.first().zip(class_ids.last()) else {
+        if count == 0 {
             continue;
-        };
-        if last >= head.classes {
+        }
+        if class_ids
+            .iter()
+            .any(|ids| ids.last().is_some_and(|&id| id >= head.classes))
+        {
             return Err("ground-truth class outside prediction channels");
         }
-        let mut scores = head.raw_scores.clone().detach();
-        if class_ids.len() < head.classes {
-            scores = if last - first + 1 == class_ids.len() {
-                scores.slice_dim(1, first..last + 1)
-            } else {
-                let indices = class_ids.iter().map(|&id| id as i64).collect();
-                let indices = Tensor::<1, Int>::from_data(
-                    TensorData::new(indices, [class_ids.len()]),
-                    &scores.device(),
-                );
-                scores.select(1, indices)
-            };
-        }
-        transaction = transaction.register(activation::sigmoid(scores));
+        let scores = head.raw_scores.clone().detach();
+        transaction = if count == head.batch * head.classes {
+            transaction.register(activation::sigmoid(scores))
+        } else {
+            let indices = Tensor::<2, Int>::from_data(
+                TensorData::new(rows.clone(), [count, 2]),
+                &head.device,
+            );
+            transaction.register(activation::sigmoid(scores.gather_nd::<2, 2>(indices)))
+        };
     }
     let mut data = transaction.execute().into_iter();
     Ok(std::array::from_fn(|_| {
         let boxes = data.next().expect("registered assignment boxes");
-        let scores = if class_ids.is_empty() {
+        let scores = if count == 0 {
             TensorData::new(Vec::<f32>::new(), [0])
         } else {
             data.next().expect("registered assignment scores")
@@ -333,7 +344,7 @@ pub fn tensor_loss_with_matches(
 fn finish_prepared_detection_loss(
     prepared: PreparedDetectionLoss,
     targets: &[Vec<TalGroundTruth>],
-    class_ids: &[usize],
+    class_ids: &[Vec<usize>],
     (decoded_data, score_data): (TensorData, TensorData),
     readback_elapsed: Option<std::time::Duration>,
 ) -> Result<DetectionLossWithMatches, &'static str> {
@@ -364,17 +375,19 @@ fn finish_prepared_detection_loss(
     let mut dfl_distribution = Vec::new();
     let mut target_count = 0;
     let mut mask_matches = Vec::new();
+    let mut remaining_scores = score_host;
     for (image, image_targets) in targets.iter().enumerate().take(batch) {
         target_count += image_targets.len();
         let box_start = image * anchor_count * 4;
-        let scores_per_image = anchor_count * class_ids.len();
-        let score_start = image * scores_per_image;
+        let ids = &class_ids[image];
+        let (scores, rest) = remaining_scores.split_at(anchor_count * ids.len());
+        remaining_scores = rest;
         // DFL-free YOLO26 distances are raw signed outputs. Early in fine-tuning they can decode
         // to inverted edges; those predictions have zero overlap and remain valid candidates.
         let predictions = TalPredictions::for_target_classes(
             &decoded_host[box_start..box_start + anchor_count * 4],
-            &score_host[score_start..score_start + scores_per_image],
-            class_ids,
+            scores,
+            ids,
         )?;
         let matches = if config.one_to_one && config.top_k > 1 {
             assign_one_to_one(image_targets, predictions, &anchors, config.top_k)?
@@ -478,14 +491,14 @@ fn finish_prepared_detection_loss(
         (readback_elapsed, host_elapsed, loss_started)
     {
         eprintln!(
-            "tal-profile top_k={} anchors={} foreground={} readback_ms={:.3} host_ms={:.3} loss_enqueue_ms={:.3} score_channels={} score_bytes={}",
+            "tal-profile top_k={} anchors={} foreground={} readback_ms={:.3} host_ms={:.3} loss_enqueue_ms={:.3} score_rows={} score_bytes={}",
             config.top_k,
             anchor_count,
             foreground,
             readback.as_secs_f64() * 1e3,
             host.as_secs_f64() * 1e3,
             loss_started.elapsed().as_secs_f64() * 1e3,
-            class_ids.len(),
+            class_ids.iter().map(Vec::len).sum::<usize>(),
             std::mem::size_of_val(score_host),
         );
     }
@@ -643,10 +656,12 @@ mod tests {
         .unwrap();
         let bbox = crate::training::geometry::BoxXyxy::new([0., 0., 4., 1.]).unwrap();
         for labels in [
-            [vec![4, 1, 4], vec![1]], // Disjoint channels and repeated IDs.
+            [vec![4, 1, 4], vec![1]], // Shared class across images and repeated IDs.
             [vec![4], vec![]],        // A single channel and an empty image.
             [vec![3, 2], vec![4]],    // Consecutive channels.
             [vec![0, 1, 2], vec![3, 4, 5]],
+            [(0..classes).collect(), (0..classes).collect()],
+            [vec![], vec![5, 1, 5]],
             [vec![], vec![]],
         ] {
             let targets = labels.map(|image| {
@@ -659,12 +674,17 @@ mod tests {
             let [(boxes, scores)] = read_assignments([&head], &ids).unwrap();
             let boxes = boxes.as_slice::<f32>().unwrap();
             let scores = scores.as_slice::<f32>().unwrap();
-            assert_eq!(scores.len(), batch * anchors * ids.len());
+            assert_eq!(
+                scores.len(),
+                anchors * ids.iter().map(Vec::len).sum::<usize>()
+            );
+            let mut remaining_scores = scores;
             for (image, targets) in targets.iter().enumerate() {
                 let boxes = &boxes[image * anchors * 4..(image + 1) * anchors * 4];
                 let dense = &full[image * anchors * classes..(image + 1) * anchors * classes];
-                let compact =
-                    &scores[image * anchors * ids.len()..(image + 1) * anchors * ids.len()];
+                let ids = &ids[image];
+                let (compact, rest) = remaining_scores.split_at(anchors * ids.len());
+                remaining_scores = rest;
                 for (column, &id) in ids.iter().enumerate() {
                     for anchor in 0..anchors {
                         assert_eq!(
@@ -674,7 +694,7 @@ mod tests {
                     }
                 }
                 let expected = TalPredictions::new(boxes, dense, classes).unwrap();
-                let actual = TalPredictions::for_target_classes(boxes, compact, &ids).unwrap();
+                let actual = TalPredictions::for_target_classes(boxes, compact, ids).unwrap();
                 for k in [1, 2] {
                     assert_eq!(
                         assign(targets, actual, &head.anchors, k).unwrap(),
@@ -684,7 +704,7 @@ mod tests {
             }
         }
         assert_eq!(
-            read_assignments([&head], &[classes]).unwrap_err(),
+            read_assignments([&head], &[vec![], vec![classes]]).unwrap_err(),
             "ground-truth class outside prediction channels"
         );
     }
