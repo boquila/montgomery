@@ -48,8 +48,8 @@ pub trait EpochBatchSource<Batch> {
     fn next_batch(&mut self) -> Result<Option<Batch>, String>;
 }
 
-/// Epoch-dependent criterion switches. Keeping this value outside model modules makes restart
-/// semantics explicit and lets the engine persist the exact loss recipe in [`TrainingState`].
+/// Epoch-dependent loss settings and reusable detection geometry. The loss schedule is
+/// restored from [`TrainingState`], and the grid is rebuilt on demand.
 #[derive(Debug)]
 pub struct LossContext<'a> {
     pub anchors: &'a mut super::loss::ultralytics_detect::AnchorCache,

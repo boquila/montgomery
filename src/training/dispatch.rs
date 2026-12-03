@@ -236,7 +236,7 @@ macro_rules! yolo11_detect_task {
                 let [_, _, height, width] = batch.images.dims();
                 let output = self.forward_train(batch.images.clone());
                 ultralytics_detect::loss_with_matches(
-            context.anchors,
+                    context.anchors,
                     output.boxes,
                     output.scores,
                     &[
@@ -247,7 +247,8 @@ macro_rules! yolo11_detect_task {
                     detection_targets(batch)?,
                     ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
                 )
-                .map(|(loss, _)| loss).map_err(str::to_string)
+                .map(|(loss, _)| loss)
+                .map_err(str::to_string)
             }
         }
     )+ };

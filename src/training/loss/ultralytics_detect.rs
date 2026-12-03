@@ -721,18 +721,17 @@ mod tests {
             width: anchors,
             stride: 1,
         }];
-        // All anchors decode to the same full-image box; repeated scores then exercise ties.
-        let raw_boxes = Tensor::<3>::from_data(
-            TensorData::new(
-                [
-                    0.5_f32, 1.5, 2.5, 3.5, 0.5, 0.5, 0.5, 0.5, 3.5, 2.5, 1.5, 0.5, 0.5, 0.5, 0.5,
-                    0.5,
-                ]
-                .repeat(batch),
-                [batch, 4, anchors],
-            ),
-            &device,
-        );
+        // Equal boxes within each image exercise ties. Distinct left edges across images
+        // detect packing the wrong image when the preceding image has no targets.
+        let mut values = [
+            0.5_f32, 1.5, 2.5, 3.5, 0.5, 0.5, 0.5, 0.5, 3.5, 2.5, 1.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+        ]
+        .repeat(batch);
+        for distance in &mut values[4 * anchors..5 * anchors] {
+            *distance += 1.;
+        }
+        let raw_boxes =
+            Tensor::<3>::from_data(TensorData::new(values, [batch, 4, anchors]), &device);
         let head = prepare_detection_loss(
             raw_boxes,
             raw_scores,
@@ -777,7 +776,7 @@ mod tests {
                     continue;
                 }
                 let boxes = remaining_boxes.next().unwrap();
-                assert_eq!(boxes, &[0., 0., 4., 1.].repeat(anchors));
+                assert_eq!(boxes, &[-(image as f32), 0., 4., 1.].repeat(anchors));
                 let dense = &full[image * anchors * classes..(image + 1) * anchors * classes];
                 let ids = &ids[image];
                 let (compact, rest) = remaining_scores.split_at(anchors * ids.len());

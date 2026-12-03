@@ -23,6 +23,12 @@ class PerformanceReportTests(unittest.TestCase):
                                 dict(common, framework="ultralytics", warm_epoch_seconds=10, wall_seconds=42,
                                      peak_rss_bytes=6 * 2**30, peak_dedicated_vram_bytes=8 * 2**30),
                             ])
+        measurements["featured_software"] = {"montgomery": {"revision": "current"}}
+        measurements["training_trials"][0]["revision"] = "current"
+        measurements["training_trials"][1].update(revision="report-only", training_revision="current")
+        measurements["training_trials"].append(dict(common, framework="montgomery", revision="previous",
+                                                  warm_epoch_seconds=70, wall_seconds=220,
+                                                  peak_rss_bytes=2**32, peak_dedicated_vram_bytes=2**33))
         section = benchmark.larger_training_section(measurements)
         self.assertIn("| Montgomery | 15.00 s | 51.00 s | 0.50 GiB | 4.00 GiB |", section)
         self.assertIn("| Ultralytics | 10.00 s | 42.00 s | 6.00 GiB | 8.00 GiB |", section)

@@ -3417,12 +3417,12 @@ mod tests {
                     batch.samples.len(),
                     indices.len().saturating_sub(start).min(3)
                 );
-                for (offset, pixels) in batch.pixels.chunks_exact(6).enumerate() {
+                for (offset, pixels) in batch.pixels.as_chunks::<6>().0.iter().enumerate() {
                     let index = indices[start + offset];
                     let position = 8 + start + offset;
                     assert_eq!(batch.samples[offset], (index, pixels.as_ptr() as usize));
                     assert_eq!(batch.metadata[offset].image_id, position.to_string());
-                    assert_eq!(pixels, [index as u8, position as u8, 2, 5, 1, 4]);
+                    assert_eq!(*pixels, [index as u8, position as u8, 2, 5, 1, 4]);
                 }
             }
         }

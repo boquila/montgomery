@@ -8,15 +8,15 @@ Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workload
 
 ### Larger datasets
 
-Both frameworks trained on the same images with four workers on NVIDIA GeForce RTX 5080 (Windows). Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. Each column shows the median across runs. Memory was sampled every 120 ms, with separate Montgomery memory runs for classification and detection. RAM sums process working sets. VRAM is dedicated GPU memory.
+Both frameworks trained on the same images with four workers on NVIDIA GeForce RTX 5080 (Windows). Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. Each column shows the median across runs. Peak RAM sums process working sets. Peak VRAM is dedicated GPU memory. Both were sampled every 120 ms.
 
 | Task · model | Training images | Input / batch | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.64 s | 17.81 s | 0.48 GiB | 3.63 GiB |
+| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.43 s | 21.44 s | 0.44 GiB | 2.05 GiB |
 | Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Ultralytics | 5.09 s | 29.49 s | 6.17 GiB | 2.92 GiB |
-| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 15.23 s | 50.98 s | 0.61 GiB | 9.69 GiB |
+| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 14.89 s | 57.95 s | 0.54 GiB | 8.97 GiB |
 | Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Ultralytics | 10.25 s | 41.59 s | 7.65 GiB | 10.34 GiB |
-| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 6.67 s | 31.60 s | 0.59 GiB | 6.29 GiB |
+| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 6.99 s | 33.31 s | 0.60 GiB | 6.03 GiB |
 | Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Ultralytics | 5.43 s | 27.02 s | 5.73 GiB | 6.63 GiB |
 
 ### Batch 2 on small datasets

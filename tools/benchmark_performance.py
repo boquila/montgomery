@@ -151,8 +151,8 @@ def larger_training_section(measurements):
         "",
         f"Both frameworks trained on the same images with four workers on {host['gpu']} ({host['os']}). "
         "Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. "
-        "Each column shows the median across runs. Memory was sampled every 120 ms, with separate Montgomery "
-        "memory runs for classification and detection. RAM sums process working sets. VRAM is dedicated GPU memory.",
+        "Each column shows the median across runs. Peak RAM sums process working sets. "
+        "Peak VRAM is dedicated GPU memory. Both were sampled every 120 ms.",
         "",
         "| Task · model | Training images | Input / batch | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
@@ -162,7 +162,9 @@ def larger_training_section(measurements):
         workload = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
                     f"{row['input_px']} px / {row['batch']}"]
         for framework, label in (("montgomery", "Montgomery"), ("ultralytics", "Ultralytics")):
+            revision = measurements.get("featured_software", {}).get(framework, {}).get("revision")
             trials = [t for t in measurements["training_trials"] if t["comparison"] == "larger-datasets"
+                      and (revision is None or t.get("training_revision", t.get("revision")) == revision)
                       and (t["framework"], t["model"], t["images"], t["batch"], t["input_px"], t["dataset"]) ==
                       (framework, row["model"], row["training_images"], row["batch"], row["input_px"], row["dataset"])]
             timing = [t for t in trials if t.get("measurement", "timing") == "timing"]
