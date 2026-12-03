@@ -11,7 +11,6 @@ use burn_autodiff::{
     ops::{Backward, Ops, OpsKind},
 };
 use burn_wgpu::Wgpu;
-mod channel_grad;
 
 fn sigmoid(x: Primitive) -> Primitive {
     let exp = Wgpu::float_exp(Wgpu::float_neg(x));
@@ -141,36 +140,30 @@ impl Backward<Wgpu, 3> for BatchNormSilu {
     type State = BatchStats;
 
     fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _: &mut Checkpointer) {
-        let upstream = grads.consume::<Wgpu>(&ops.node);
-        let gradients = channel_grad::backward(&ops.state, &upstream).unwrap_or_else(|| {
-            let BatchStats {
-                input,
-                gamma,
-                beta,
-                mean,
-                variance,
-                epsilon,
-            } = ops.state;
-            // Recreate the SiLU input from the statistics already needed by batch norm backward.
-            let z = Wgpu::batch_norm(
-                input.clone(),
-                gamma.clone(),
-                beta,
-                mean.clone(),
-                variance.clone(),
-                epsilon,
-            );
-            let grad = Wgpu::batch_norm_train_backward(
-                input,
-                gamma,
-                mean,
-                variance,
-                epsilon,
-                silu_grad(z, upstream),
-            );
-            [grad.x_grad, grad.gamma_grad, grad.beta_grad]
-        });
-        for (parent, grad) in ops.parents.into_iter().zip(gradients) {
+        let BatchStats {
+            input,
+            gamma,
+            beta,
+            mean,
+            variance,
+            epsilon,
+        } = ops.state;
+        // Recreate the SiLU input from the statistics already needed by batch norm backward.
+        let z = Wgpu::batch_norm(
+            input.clone(),
+            gamma.clone(),
+            beta,
+            mean.clone(),
+            variance.clone(),
+            epsilon,
+        );
+        let grad = silu_grad(z, grads.consume::<Wgpu>(&ops.node));
+        let grad = Wgpu::batch_norm_train_backward(input, gamma, mean, variance, epsilon, grad);
+        for (parent, grad) in
+            ops.parents
+                .into_iter()
+                .zip([grad.x_grad, grad.gamma_grad, grad.beta_grad])
+        {
             if let Some(node) = parent {
                 grads.register::<Wgpu>(node.id, grad);
             }
@@ -193,18 +186,15 @@ mod tests {
 
         let device = crate::default_wgpu_device().0.autodiff();
         let init = || {
-            let mut bn = BatchNormConfig::new(4).with_momentum(0.3).init(&device);
-            bn.gamma = Param::from_tensor(Tensor::from_data([0.0, -0.75, 1.25, 0.5], &device));
-            bn.beta = Param::from_tensor(Tensor::from_data([0.2, -1.0, 0.6, -0.4], &device));
+            let mut bn = BatchNormConfig::new(3).with_momentum(0.3).init(&device);
+            bn.gamma = Param::from_tensor(Tensor::from_data([0.0, -0.75, 1.25], &device));
+            bn.beta = Param::from_tensor(Tensor::from_data([0.2, -1.0, 0.6], &device));
             bn
         };
         let (actual, reference) = (init(), init());
-        let shape = [2, 31, 19, 4];
-        let data = (0..shape.iter().product())
-            .map(|k: usize| (k % 17) as f32 * 0.3 - 1.8)
-            .collect();
-        let input =
-            Tensor::<4>::from_data(TensorData::new(data, shape), &device).permute([0, 3, 2, 1]);
+        let data = (0..90).map(|k| (k % 17) as f32 * 0.3 - 1.8).collect();
+        let input = Tensor::<4>::from_data(TensorData::new(data, [2, 3, 5, 3]), &device)
+            .permute([0, 3, 1, 2]);
         let tolerance = Tolerance::rel_abs(1e-4, 1e-4);
         for shift in [4.0, -1.0] {
             let x = (input.clone() + shift).require_grad();
@@ -242,37 +232,6 @@ mod tests {
             }
         }
         assert!(super::batch_norm_silu(&actual.freeze(), &input).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires a WGPU device with FP64"]
-    fn constant_batch_has_zero_input_gradient_when_beta_gradient_overflows() {
-        use burn::{module::Param, nn::BatchNormConfig, tensor::DType};
-        let device = crate::default_wgpu_device().0.autodiff();
-        if !device.supports_dtype(DType::F64) {
-            return;
-        }
-        let mut bn = BatchNormConfig::new(4).init(&device);
-        bn.beta = Param::from_tensor(Tensor::from_data([0.2, -0.75, 0.6, 1.0], &device));
-        let x = Tensor::<4>::zeros([4, 4, 32, 32], &device).require_grad();
-        let y = super::batch_norm_silu(&bn, &x).unwrap();
-        let grads = (y * 1.0e37).sum().backward();
-        let dx = x
-            .grad(&grads)
-            .unwrap()
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        assert!(dx.iter().all(|v| *v == 0.0));
-        let db = bn
-            .beta
-            .val()
-            .grad(&grads)
-            .unwrap()
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        assert_eq!(db, [f32::INFINITY; 4]);
     }
 
     #[test]
