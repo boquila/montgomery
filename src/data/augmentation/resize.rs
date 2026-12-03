@@ -43,15 +43,16 @@ pub(super) fn resize_region(
         out.copy_rect_from(image, [left, top], [0, 0], [width, height]);
         return Ok(out);
     }
-    let center =
-        |i: usize, src: usize, dst: usize| (i as f32 + 0.5) * src as f32 / dst as f32 - 0.5;
 
     match method {
         Interpolation::Nearest => {
             let source = &image.data()[image.offset(left, top, 0)..];
             let stride = image.width() * channels;
-            let nearest =
-                |i, src, dst| center(i, src, dst).round().clamp(0.0, (src - 1) as f32) as usize;
+            let nearest = |i, src, dst| {
+                resize_center(i, src, dst)
+                    .round()
+                    .clamp(0.0, (src - 1) as f32) as usize
+            };
             let columns: Vec<_> = (0..width)
                 .map(|x| nearest(x, input_width, width) * channels)
                 .collect();
@@ -74,7 +75,7 @@ pub(super) fn resize_region(
         }
         Interpolation::Bilinear => {
             let coordinates = |src: usize, dst: usize| {
-                (0..dst).map(move |i| (i, center(i, src, dst).clamp(0.0, (src - 1) as f32)))
+                (0..dst).map(move |i| (i, resize_center(i, src, dst).clamp(0.0, (src - 1) as f32)))
             };
             bilinear_rows(
                 image,
@@ -167,6 +168,15 @@ fn warp_pixels<const PERSPECTIVE: bool>(
     }
 }
 
+pub(super) fn resize_center(i: usize, src: usize, dst: usize) -> f32 {
+    (i as f32 + 0.5) * src as f32 / dst as f32 - 0.5
+}
+
+pub(super) fn bilinear_span(position: f32, size: usize) -> (usize, usize, f32) {
+    let lo = (position as usize).min(size - 1);
+    (lo, (lo + 1).min(size - 1), position - lo as f32)
+}
+
 fn bilinear_rows(
     image: &ByteImage,
     out: &mut ByteImage,
@@ -175,13 +185,9 @@ fn bilinear_rows(
     y_coordinates: impl Iterator<Item = (usize, f32)>,
 ) {
     let channels = image.channels();
-    let span = |position: f32, size: usize| {
-        let lo = (position as usize).min(size - 1);
-        (lo, (lo + 1).min(size - 1), position - lo as f32)
-    };
     let columns: Vec<_> = x_coordinates
         .map(|(x, position)| {
-            let (lo, hi, weight) = span(position, right - left);
+            let (lo, hi, weight) = bilinear_span(position, right - left);
             (x * channels, lo * channels, hi * channels, weight)
         })
         .collect();
@@ -191,7 +197,7 @@ fn bilinear_rows(
     };
     let stride = out.width() * channels;
     for (y, position) in y_coordinates {
-        let (y0, y1, wy) = span(position, bottom - top);
+        let (y0, y1, wy) = bilinear_span(position, bottom - top);
         let (above, below) = (source_row(y0), source_row(y1));
         let output = &mut out.data_mut()[y * stride..][..stride];
         for &(dst, x0, x1, wx) in &columns {
@@ -215,9 +221,12 @@ fn bilinear_pixel(
     wy: f32,
 ) {
     let sample = |c: usize| {
-        let a = f32::from(top_left[c]) * (1.0 - wx) + f32::from(top_right[c]) * wx;
-        let b = f32::from(bottom_left[c]) * (1.0 - wx) + f32::from(bottom_right[c]) * wx;
-        round_pixel(a * (1.0 - wy) + b * wy)
+        bilinear_value(
+            [top_left[c], top_right[c]],
+            [bottom_left[c], bottom_right[c]],
+            wx,
+            wy,
+        )
     };
     match pixel {
         [r, g, b] => [*r, *g, *b] = [sample(0), sample(1), sample(2)],
@@ -227,6 +236,13 @@ fn bilinear_pixel(
             }
         }
     }
+}
+
+#[inline]
+pub(super) fn bilinear_value([tl, tr]: [u8; 2], [bl, br]: [u8; 2], wx: f32, wy: f32) -> u8 {
+    let a = f32::from(tl) * (1.0 - wx) + f32::from(tr) * wx;
+    let b = f32::from(bl) * (1.0 - wx) + f32::from(br) * wx;
+    round_pixel(a * (1.0 - wy) + b * wy)
 }
 
 fn invert(a: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
