@@ -11,6 +11,8 @@ use burn_autodiff::{
 };
 use burn_wgpu::Wgpu;
 
+mod depthwise;
+
 type Primitive = <Wgpu as BackendTypes>::FloatTensorPrimitive;
 
 /// Run FP32 convolutions with blocked filter gradients on supported WGPU devices.
@@ -84,7 +86,8 @@ impl Backward<Wgpu, 2> for SpatialConv {
             grads.register::<Wgpu>(node.id, dx);
         }
         if let Some(node) = weight {
-            let dw = weight_grad(&x, &grad, &options)
+            let dw = depthwise::weight_grad(&x, &w, &grad, &options)
+                .or_else(|| weight_grad(&x, &grad, &options))
                 .unwrap_or_else(|| Wgpu::conv2d_weight_backward(x, w, grad, options));
             grads.register::<Wgpu>(node.id, dw);
         }
@@ -232,6 +235,8 @@ mod tests {
             (7, 7, 3, 7, 1, 35, 64),
             (7, 7, 3, 7, 2, 35, 63),
             (7, 7, 3, 7, 2, 9, 13),
+            (40, 40, 3, 40, 1, 33, 65),
+            (40, 40, 3, 40, 2, 65, 63),
         ] {
             let pad = kernel / 2;
             let conv = Conv2dConfig::new([inputs, outputs], [kernel; 2])
