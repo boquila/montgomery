@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::{Int, Tensor, TensorData};
 
 use crate::{
     models::yolox::RawPredictions,
@@ -149,9 +149,12 @@ pub fn tensor_loss(
 
     let mut dense_boxes = vec![0.0_f32; batch * anchors * 4];
     let mut dense_raw = use_l1.then(|| vec![0.0_f32; batch * anchors * 4]);
-    let mut dense_classes = vec![0.0_f32; batch * anchors * classes];
+    if !class_logits.iter().all(|x| x.is_finite()) {
+        return Err("YOLOX class logits must be finite");
+    }
+    let mut positive_indices = Vec::new();
+    let mut class_targets = Vec::new();
     let mut foreground = vec![0.0_f32; batch * anchors];
-    let mut foreground_count = 0;
     let mut gt_count = 0;
     let mut centers = Vec::with_capacity(anchors);
     for level in output.levels {
@@ -194,7 +197,6 @@ pub fn tensor_loss(
             }
             let flat = image * anchors + matched.anchor_index;
             foreground[flat] = 1.0;
-            foreground_count += 1;
             let box_offset = flat * 4;
             let xywh = truth.bbox.to_xywh();
             dense_boxes[box_offset..box_offset + 4].copy_from_slice(&[
@@ -207,7 +209,10 @@ pub fn tensor_loss(
                 let [x, y, stride] = centers[matched.anchor_index];
                 raw[box_offset..box_offset + 4].copy_from_slice(&encode_l1(truth, [x, y], stride));
             }
-            dense_classes[flat * classes + truth.class_id] = matched.overlap;
+            positive_indices.push(flat as i64);
+            let start = class_targets.len();
+            class_targets.resize(start + classes, 0.0_f32);
+            class_targets[start + truth.class_id] = matched.overlap;
         }
     }
 
@@ -215,17 +220,28 @@ pub fn tensor_loss(
     let fg = Tensor::from_data(TensorData::new(foreground, [batch, anchors, 1]), &device);
     let target_boxes =
         Tensor::from_data(TensorData::new(dense_boxes, [batch, anchors, 4]), &device);
-    let target_classes = Tensor::from_data(
-        TensorData::new(dense_classes, [batch, anchors, classes]),
-        &device,
-    );
+    let foreground_count = positive_indices.len();
     let normalizer = foreground_count.max(1) as f64;
 
     let objectness_loss =
         bce_with_logits_tensor(output.objectness_logits, fg.clone()).sum() / normalizer;
-    let classification_loss =
-        (bce_with_logits_tensor(output.class_logits, target_classes) * fg.clone()).sum()
-            / normalizer;
+    let classification_loss = if positive_indices.is_empty() {
+        super::common::connected_zero(output.class_logits)
+    } else {
+        let indices = Tensor::<1, Int>::from_data(
+            TensorData::new(positive_indices, [foreground_count]),
+            &device,
+        );
+        let logits = output
+            .class_logits
+            .reshape([batch * anchors, classes])
+            .select(0, indices);
+        let targets = Tensor::from_data(
+            TensorData::new(class_targets, [foreground_count, classes]),
+            &device,
+        );
+        bce_with_logits_tensor(logits, targets).sum() / normalizer
+    };
     let predicted = output.decoded_boxes;
     let pred_xy = predicted.clone().slice([0..batch, 0..anchors, 0..2]);
     let pred_wh = predicted.clone().slice([0..batch, 0..anchors, 2..4]);
@@ -283,6 +299,58 @@ mod tests {
     use crate::training::geometry::BoxXywh;
 
     use super::*;
+
+    #[test]
+    fn foreground_class_loss_matches_dense_masked_values_and_gradients() {
+        use crate::models::yolox::FeatureLevelShape;
+        use burn::tensor::{Device, Tolerance};
+
+        let device = Device::flex().autodiff();
+        let class_values = [[[0.5, 1.0], [1.5, -2.0], [-4.0, 3.0]]];
+        let boxes = [[[4., 4., 6., 6.], [60., 60., 4., 4.], [70., 70., 4., 4.]]];
+        let truth = GroundTruth {
+            class_id: 1,
+            bbox: crate::training::geometry::BoxXyxy::new([0., 0., 8., 8.]).unwrap(),
+        };
+        for targets in [vec![truth], vec![]] {
+            let logits = Tensor::<3>::from_data(class_values, &device).require_grad();
+            let reference = Tensor::<3>::from_data(class_values, &device).require_grad();
+            let output = RawPredictions {
+                regression: Tensor::zeros([1, 3, 4], &device),
+                objectness_logits: Tensor::zeros([1, 3, 1], &device),
+                class_logits: logits.clone(),
+                decoded_boxes: Tensor::from_data(boxes, &device),
+                levels: [8, 16, 32].map(|stride| FeatureLevelShape {
+                    height: 1,
+                    width: 1,
+                    stride,
+                }),
+            };
+            let active = !targets.is_empty();
+            let loss = tensor_loss(output, &[targets], false).unwrap();
+            assert_eq!(loss.foreground, usize::from(active));
+            let one_hot = Tensor::from_data([[[0., 36. / 64.], [0., 0.], [0., 0.]]], &device);
+            let gate = Tensor::from_data([[[f32::from(active)], [0.], [0.]]], &device);
+            let dense = (bce_with_logits_tensor(reference.clone(), one_hot) * gate).sum();
+            let component = loss
+                .deferred
+                .iter()
+                .find(|x| x.component.as_deref() == Some("classification_loss"))
+                .unwrap();
+            component
+                .value
+                .to_data()
+                .assert_approx_eq::<f32>(&dense.to_data(), Tolerance::default());
+            logits
+                .grad(&loss.total.backward())
+                .unwrap()
+                .to_data()
+                .assert_approx_eq::<f32>(
+                    &reference.grad(&dense.backward()).unwrap().to_data(),
+                    Tolerance::default(),
+                );
+        }
+    }
 
     #[test]
     fn empty_batch_has_only_finite_background_objectness() {
