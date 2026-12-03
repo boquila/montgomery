@@ -11,5 +11,7 @@ mod pafpn;
 pub mod weights;
 
 pub use crate::postprocess::BoundingBox;
+#[cfg(feature = "training")]
+pub(crate) use head::decode_boxes;
 pub use head::{FeatureLevelShape, RawPredictions};
 pub use model::{Yolox, YoloxConfig};

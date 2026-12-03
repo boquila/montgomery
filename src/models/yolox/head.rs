@@ -56,6 +56,16 @@ pub struct RawPredictions {
     pub levels: [FeatureLevelShape; 3],
 }
 
+pub(crate) fn decode_boxes<const D: usize>(
+    regression: Tensor<D>,
+    grid: Tensor<D>,
+    strides: Tensor<D>,
+) -> Tensor<D> {
+    let centers = (regression.clone().slice_dim(D - 1, 0..2) + grid) * strides.clone();
+    let sizes = regression.slice_dim(D - 1, 2..4).exp() * strides;
+    Tensor::cat(vec![centers, sizes], D - 1)
+}
+
 impl Head {
     pub fn forward(&self, x: FpnFeatures) -> Tensor<3> {
         let raw = self.forward_train(x);
@@ -101,13 +111,11 @@ impl Head {
             levels.map(|l| (l.height, l.width, l.stride)),
             &regression.device(),
         );
-        let centers = (regression.clone().slice_dim(2, 0..2) + grid.anchors) * grid.strides.clone();
-        let sizes = regression.clone().slice_dim(2, 2..4).exp() * grid.strides;
         RawPredictions {
+            decoded_boxes: decode_boxes(regression.clone(), grid.anchors, grid.strides),
             regression,
             objectness_logits,
             class_logits,
-            decoded_boxes: Tensor::cat(vec![centers, sizes], 2),
             levels,
         }
     }

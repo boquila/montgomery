@@ -8,6 +8,9 @@ fn intersection(a: BoxXyxy, b: BoxXyxy) -> f32 {
 
 pub fn iou(a: BoxXyxy, b: BoxXyxy) -> f32 {
     let intersection = intersection(a, b);
+    if intersection == 0.0 {
+        return 0.0;
+    }
     intersection / (a.area() + b.area() - intersection + 1e-7)
 }
 
