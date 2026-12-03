@@ -399,32 +399,9 @@ fn enhance(image: &mut ByteImage, m: f32, kind: Enhance) {
                 *v = (mean + (*v as f32 - mean) * factor).round().clamp(0., 255.) as u8;
             }
         }
-        Enhance::Sharpness => {
-            let old = image.clone();
-            for y in 0..image.height() {
-                for x in 0..image.width() {
-                    for c in 0..3 {
-                        let mut avg = 0.;
-                        let mut n = 0.;
-                        for dy in -1..=1 {
-                            for dx in -1..=1 {
-                                let xx =
-                                    (x as isize + dx).clamp(0, image.width() as isize - 1) as usize;
-                                let yy = (y as isize + dy).clamp(0, image.height() as isize - 1)
-                                    as usize;
-                                avg += old.pixel(xx, yy)[c] as f32;
-                                n += 1.;
-                            }
-                        }
-                        let original = old.pixel(x, y)[c] as f32;
-                        image.pixel_mut(x, y)[c] = (avg / n + (original - avg / n) * factor)
-                            .round()
-                            .clamp(0., 255.)
-                            as u8;
-                    }
-                }
-            }
-        }
+        Enhance::Sharpness => super::photometric::box_filter_3x3(image, |byte, mean| {
+            super::round_pixel(mean + (f32::from(byte) - mean) * factor)
+        }),
     }
 }
 fn autocontrast(image: &mut ByteImage) {

@@ -1,15 +1,48 @@
 //! Typed native equivalents of the pinned default Albumentations photometric set.
 
 use super::{
-    ColorOrder,
+    ByteImage, ColorOrder, round_pixel,
     sample::{AugSample, AugmentationError},
 };
+
+/// Apply a pixel transform using the mean of a 3x3 neighborhood with replicated edges.
+/// Three rows of horizontal sums let us update the image in place.
+pub(super) fn box_filter_3x3(image: &mut ByteImage, filter: impl Fn(u8, f32) -> u8) {
+    let channels = image.channels();
+    let stride = image.width() * channels;
+    let horizontal = |row: &[u8], sums: &mut [u16]| {
+        let last = stride - channels;
+        let left = row[..channels].iter().chain(&row[..last]);
+        let right = row[channels..].iter().chain(&row[last..]);
+        for (((sum, &middle), &left), &right) in sums.iter_mut().zip(row).zip(left).zip(right) {
+            *sum = u16::from(left) + u16::from(middle) + u16::from(right);
+        }
+    };
+    let mut current = vec![0; stride];
+    horizontal(&image.data()[..stride], &mut current);
+    let mut previous = current.clone();
+    let mut next = vec![0; stride];
+    for y in 0..image.height() {
+        let below = (y + 1).min(image.height() - 1) * stride;
+        horizontal(&image.data()[below..below + stride], &mut next);
+        let row = &mut image.data_mut()[y * stride..(y + 1) * stride];
+        for (((byte, &a), &b), &c) in row.iter_mut().zip(&previous).zip(&current).zip(&next) {
+            *byte = filter(*byte, f32::from(a + b + c) / 9.0);
+        }
+        std::mem::swap(&mut previous, &mut current);
+        std::mem::swap(&mut current, &mut next);
+    }
+}
 
 pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, AugmentationError> {
     if kernel == 0 || kernel.is_multiple_of(2) {
         return Err(AugmentationError::new(
             "blur kernel must be positive and odd",
         ));
+    }
+    if kernel == 3 {
+        box_filter_3x3(&mut sample.image, |_, mean| round_pixel(mean));
+        return Ok(sample);
     }
     let source = sample.image.clone();
     let radius = (kernel / 2) as isize;
@@ -171,4 +204,44 @@ pub fn clahe(sample: AugSample, clip_limit: f32) -> Result<AugSample, Augmentati
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_box_filter_matches_replicated_edges() {
+        for (w, h) in [(1usize, 1usize), (1, 4), (5, 1), (2, 2), (7, 5)] {
+            for channels in [1, 3, 4] {
+                let source = ByteImage::new(
+                    w,
+                    h,
+                    channels,
+                    ColorOrder::MultiChannel,
+                    (0..w * h * channels).map(|i| (i * 117) as u8).collect(),
+                )
+                .unwrap();
+                let mut actual = source.clone();
+                box_filter_3x3(&mut actual, |byte, mean| {
+                    round_pixel(2.0 * f32::from(byte) - mean)
+                });
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..channels {
+                            let mut sum = 0u16;
+                            for yy in [y.saturating_sub(1), y, (y + 1).min(h - 1)] {
+                                for xx in [x.saturating_sub(1), x, (x + 1).min(w - 1)] {
+                                    sum += u16::from(source.pixel(xx, yy)[c]);
+                                }
+                            }
+                            let expected =
+                                2.0 * f32::from(source.pixel(x, y)[c]) - f32::from(sum) / 9.0;
+                            assert_eq!(actual.pixel(x, y)[c], expected.round() as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

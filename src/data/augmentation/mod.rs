@@ -42,3 +42,9 @@ pub use trace::{AugmentationTrace, TraceEvent, TraceValue};
 
 pub const ULTRALYTICS_SOURCE_COMMIT: &str = "461196cf09175b64c9b9bd8babebf081c0540520";
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
+
+fn round_pixel(value: f32) -> u8 {
+    // Widen before adding half so even the f32 just below a tie rounds down.
+    // The byte cast truncates and saturates.
+    (f64::from(value) + 0.5) as u8
+}

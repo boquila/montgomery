@@ -1,15 +1,9 @@
 //! Explicit pixel-center resize/warp kernels used instead of inference preprocessing.
 
 use super::{
-    Interpolation,
+    Interpolation, round_pixel,
     sample::{AugmentationError, ByteImage},
 };
-
-fn round_pixel(value: f32) -> u8 {
-    // Widen before adding half so even the f32 just below a tie rounds down.
-    // The byte cast truncates and saturates.
-    (f64::from(value) + 0.5) as u8
-}
 
 pub fn resize(
     image: &ByteImage,
