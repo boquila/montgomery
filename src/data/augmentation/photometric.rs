@@ -5,6 +5,22 @@ use super::{
     sample::{AugSample, AugmentationError},
 };
 
+/// Apply the same intensity curve to each byte in the image.
+pub(super) fn map_intensities(image: &mut ByteImage, curve: impl Fn(f32) -> f32) {
+    let bytes = image.data_mut();
+    let map = |byte: u8| round_pixel(curve(f32::from(byte)));
+    if bytes.len() < 256 {
+        for byte in bytes {
+            *byte = map(*byte);
+        }
+        return;
+    }
+    let table = std::array::from_fn::<_, 256, _>(|i| map(i as u8));
+    for byte in bytes {
+        *byte = table[usize::from(*byte)];
+    }
+}
+
 /// Apply a pixel transform using the mean of a 3x3 neighborhood with replicated edges.
 /// Three rows of horizontal sums let us update the image in place.
 pub(super) fn box_filter_3x3(image: &mut ByteImage, filter: impl Fn(u8, f32) -> u8) {
@@ -109,17 +125,11 @@ pub fn grayscale(mut sample: AugSample) -> Result<AugSample, AugmentationError> 
     Ok(sample)
 }
 pub fn brightness_contrast(mut sample: AugSample, alpha: f32, beta: f32) -> AugSample {
-    for v in sample.image.data_mut() {
-        *v = (*v as f32 * alpha + beta * 255.).round().clamp(0., 255.) as u8;
-    }
+    map_intensities(&mut sample.image, |value| value * alpha + beta * 255.);
     sample
 }
 pub fn gamma(mut sample: AugSample, gamma: f32) -> AugSample {
-    for v in sample.image.data_mut() {
-        *v = (255. * (*v as f32 / 255.).powf(gamma))
-            .round()
-            .clamp(0., 255.) as u8;
-    }
+    map_intensities(&mut sample.image, |value| 255. * (value / 255.).powf(gamma));
     sample
 }
 

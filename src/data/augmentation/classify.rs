@@ -5,7 +5,9 @@
 use super::{
     AugRng, AugmentationTrace, AutoAugmentPolicy, ByteImage, ColorOrder, Interpolation,
     ResolvedAugmentationConfig, SeedKey, TraceEvent, TraceValue,
+    photometric::map_intensities,
     resize::{mat_mul, resize, resize_region, warp},
+    round_pixel,
     sample::AugmentationError,
 };
 
@@ -378,29 +380,24 @@ enum Enhance {
 fn enhance(image: &mut ByteImage, m: f32, kind: Enhance) {
     let factor = 1.0 + m;
     match kind {
-        Enhance::Brightness => {
-            for v in image.data_mut() {
-                *v = (*v as f32 * factor).round().clamp(0., 255.) as u8
-            }
-        }
+        Enhance::Brightness => map_intensities(image, |value| value * factor),
         Enhance::Color => {
             for p in image.data_mut().as_chunks_mut::<3>().0 {
-                let gray =
-                    (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).round();
+                let gray = f32::from(round_pixel(
+                    0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]),
+                ));
                 for v in p {
-                    *v = (gray + (*v as f32 - gray) * factor).round().clamp(0., 255.) as u8;
+                    *v = round_pixel(gray + (f32::from(*v) - gray) * factor);
                 }
             }
         }
         Enhance::Contrast => {
             let mean =
                 image.data().iter().map(|v| *v as f32).sum::<f32>() / image.data().len() as f32;
-            for v in image.data_mut() {
-                *v = (mean + (*v as f32 - mean) * factor).round().clamp(0., 255.) as u8;
-            }
+            map_intensities(image, |value| mean + (value - mean) * factor);
         }
         Enhance::Sharpness => super::photometric::box_filter_3x3(image, |byte, mean| {
-            super::round_pixel(mean + (f32::from(byte) - mean) * factor)
+            round_pixel(mean + (f32::from(byte) - mean) * factor)
         }),
     }
 }
