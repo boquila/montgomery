@@ -95,16 +95,47 @@ fn weight_grad(input: &Primitive, grad: &Primitive, options: &ConvOptions<2>) ->
     const MAX_FLOATS: usize = (128 << 20) / size_of::<f32>();
     let input = Tensor::<4>::from_primitive::<Wgpu>(input.clone());
     let grad = Tensor::<4>::from_primitive::<Wgpu>(grad.clone());
+    blocked_weight_grad(input, grad, options, MAX_FLOATS)?
+        .try_into_primitive::<Wgpu>()
+        .ok()
+}
+
+fn blocked_weight_grad(
+    input: Tensor<4>,
+    grad: Tensor<4>,
+    options: &ConvOptions<2>,
+    max_floats: usize,
+) -> Option<Tensor<4>> {
     let [batch, outputs, height, width] = grad.dims();
     let inputs = input.dims()[1];
-    let rows = batch * height * width;
+    let rows = batch.checked_mul(height)?.checked_mul(width)?;
     if rows < 1024 {
         return None;
     }
+    // Filter gradients add across images. Split oversized workspaces along the batch
+    // dimension so each half can use the same bounded matrix or depthwise reduction.
+    let split_batch = || {
+        let mid = batch / 2;
+        if mid == 0 {
+            return None;
+        }
+        let part = |range: std::ops::Range<usize>| {
+            blocked_weight_grad(
+                input.clone().slice_dim(0, range.clone()),
+                grad.clone().slice_dim(0, range),
+                options,
+                max_floats,
+            )
+        };
+        Some(part(0..mid)? + part(mid..batch)?)
+    };
     let stride = options.stride[0];
     let weight = if options.groups > 1 {
         const BLOCK: usize = 32;
-        if !rows.is_multiple_of(BLOCK) || rows * inputs > MAX_FLOATS / 9 {
+        if rows > max_floats / inputs.checked_mul(9)? {
+            return split_batch();
+        }
+        if !rows.is_multiple_of(BLOCK) {
             return None;
         }
         let grad = grad
@@ -123,8 +154,8 @@ fn weight_grad(input: &Primitive, grad: &Primitive, options: &ConvOptions<2>) ->
         let kernel = 2 * options.padding_begin()[0] + 1;
         let columns = inputs.checked_mul(kernel * kernel)?;
         let matrix_rows = rows.checked_add(blocks.checked_mul(outputs)?)?;
-        if matrix_rows > MAX_FLOATS / columns {
-            return None;
+        if matrix_rows > max_floats / columns {
+            return split_batch();
         }
         let input = if kernel == 1 {
             input
@@ -143,7 +174,7 @@ fn weight_grad(input: &Primitive, grad: &Primitive, options: &ConvOptions<2>) ->
             .reshape([outputs, kernel, kernel, inputs])
             .permute([0, 3, 1, 2])
     };
-    weight.try_into_primitive::<Wgpu>().ok()
+    Some(weight)
 }
 
 fn windows(input: Tensor<4>, stride: usize) -> Tensor<6> {
@@ -158,6 +189,31 @@ fn windows(input: Tensor<4>, stride: usize) -> Tensor<6> {
 mod tests {
     use super::*;
     use burn::{nn::conv::Conv2dConfig, tensor::TensorData};
+
+    #[test]
+    fn splitting_filter_gradients_includes_every_image_of_an_odd_batch() {
+        let device = burn::tensor::Device::flex();
+        let samples = |shape: [usize; 4], period: usize| {
+            let values = (0..shape.iter().product())
+                .map(|i| (i % period) as f32 - (period / 2) as f32)
+                .collect();
+            Tensor::<4>::from_data(TensorData::new(values, shape), &device)
+        };
+        for (kernel, stride, groups) in [(1, 1, 1), (3, 2, 1), (3, 1, 2)] {
+            let inputs = 2;
+            let outputs = if groups == 1 { 3 } else { inputs };
+            let input = samples([5, inputs, 32 * stride, 32 * stride], 23);
+            let grad = samples([5, outputs, 32, 32], 13);
+            let options = ConvOptions::new([stride; 2], [kernel / 2; 2], [1; 2], groups);
+            let compute =
+                |budget| blocked_weight_grad(input.clone(), grad.clone(), &options, budget);
+            // Two images fit at a time, so the five-image batch splits twice.
+            let budget = (2 * 1024 + 8 * outputs) * inputs * kernel * kernel;
+            let expected = compute(usize::MAX).unwrap().into_data();
+            assert_eq!(compute(budget).unwrap().into_data(), expected);
+            assert!(compute(1).is_none());
+        }
+    }
 
     #[test]
     #[ignore = "requires a WGPU device"]
