@@ -42,10 +42,54 @@ impl ClassificationPipeline {
 
     pub fn apply_traced(
         &self,
-        mut image: ByteImage,
+        image: ByteImage,
         class_id: u32,
         key: SeedKey<'_>,
     ) -> Result<(FormattedClassificationSample, AugmentationTrace), AugmentationError> {
+        let (image_chw_f32, trace) =
+            self.apply_pixels(image, class_id, key, |image| self.normalized_chw(image))?;
+        Ok((
+            FormattedClassificationSample {
+                image_chw_f32,
+                image_shape: self.image_shape(),
+                class_id,
+            },
+            trace,
+        ))
+    }
+
+    pub(crate) fn image_shape(&self) -> [usize; 3] {
+        let side = self.config.config.imgsz;
+        [3, side, side]
+    }
+
+    pub(crate) fn normalized_chw(&self, image: ByteImage) -> Result<Vec<f32>, AugmentationError> {
+        let config = &self.config.config;
+        let (mean, std) = (config.classification_mean, config.classification_std);
+        if std.iter().any(|v| *v <= 0. || !v.is_finite()) {
+            return Err(AugmentationError::new(
+                "normalization standard deviations must be positive",
+            ));
+        }
+        let pixels = image.data().as_chunks::<3>().0;
+        let mut out = Vec::with_capacity(image.data().len());
+        for channel in 0..3 {
+            let values = std::array::from_fn::<_, 256, _>(|v| {
+                (v as f32 / 255. - mean[channel]) / std[channel]
+            });
+            out.extend(pixels.iter().map(|rgb| values[usize::from(rgb[channel])]));
+        }
+        Ok(out)
+    }
+
+    /// Apply random erasing after formatting so its fill is zero in the chosen representation.
+    pub(crate) fn apply_pixels<T: Copy + Default>(
+        &self,
+        mut image: ByteImage,
+        class_id: u32,
+        key: SeedKey<'_>,
+        format: impl FnOnce(ByteImage) -> Result<Vec<T>, AugmentationError>,
+    ) -> Result<(Vec<T>, AugmentationTrace), AugmentationError> {
         if image.channels() != 3 {
             return Err(AugmentationError::new(
                 "classification requires a three-channel image",
@@ -154,11 +198,7 @@ impl ClassificationPipeline {
             );
             trace.events.push(event);
         }
-        let mut chw = to_normalized_chw(
-            &image,
-            self.config.config.classification_mean,
-            self.config.config.classification_std,
-        )?;
+        let mut chw = format(image)?;
         let erase_gate = self.config.training && rng.gate(self.config.config.erasing);
         let erased = if erase_gate {
             random_erasing(
@@ -177,14 +217,7 @@ impl ClassificationPipeline {
             .params
             .insert("gate".into(), TraceValue::Bool(erase_gate));
         trace.events.push(erase_event);
-        Ok((
-            FormattedClassificationSample {
-                image_chw_f32: chw,
-                image_shape: [3, side, side],
-                class_id,
-            },
-            trace,
-        ))
+        Ok((chw, trace))
     }
 }
 
@@ -489,27 +522,8 @@ fn color_jitter(
     }
     Ok(())
 }
-fn to_normalized_chw(
-    image: &ByteImage,
-    mean: [f32; 3],
-    std: [f32; 3],
-) -> Result<Vec<f32>, AugmentationError> {
-    if std.iter().any(|v| *v <= 0. || !v.is_finite()) {
-        return Err(AugmentationError::new(
-            "normalization standard deviations must be positive",
-        ));
-    }
-    let pixels = image.data().as_chunks::<3>().0;
-    let mut out = Vec::with_capacity(image.data().len());
-    for channel in 0..3 {
-        let values =
-            std::array::from_fn::<_, 256, _>(|v| (v as f32 / 255. - mean[channel]) / std[channel]);
-        out.extend(pixels.iter().map(|rgb| values[usize::from(rgb[channel])]));
-    }
-    Ok(out)
-}
-fn random_erasing(
-    data: &mut [f32],
+fn random_erasing<T: Copy + Default>(
+    data: &mut [T],
     shape: [usize; 3],
     rng: &mut AugRng,
     scale: [f32; 2],
@@ -527,11 +541,9 @@ fn random_erasing(
             let top = rng.uniform_inclusive_i32(0, (h - eh) as i32) as usize;
             let left = rng.uniform_inclusive_i32(0, (w - ew) as i32) as usize;
             for ch in 0..c {
-                let fill = 0.0;
                 for y in top..top + eh {
-                    for x in left..left + ew {
-                        data[(ch * h + y) * w + x] = fill;
-                    }
+                    let start = (ch * h + y) * w + left;
+                    data[start..start + ew].fill(T::default());
                 }
             }
             return true;
@@ -571,5 +583,48 @@ mod tests {
                 assert_eq!(image.data().len(), base.data().len());
             }
         }
+    }
+
+    #[test]
+    fn compact_training_pixels_match_normalization_after_random_erasing() {
+        use crate::{data::augmentation::AugmentationConfig, training::TaskKind};
+        let config = AugmentationConfig {
+            imgsz: 32,
+            erasing: 1.0,
+            ..AugmentationConfig::for_task(TaskKind::Classify)
+        };
+        let pipeline =
+            ClassificationPipeline::new(config.resolve(TaskKind::Classify, true).unwrap()).unwrap();
+        let image = ByteImage::new(
+            29,
+            37,
+            3,
+            ColorOrder::Bgr,
+            (0..29 * 37 * 3).map(|i| (i * 37) as u8).collect(),
+        )
+        .unwrap();
+        let key = SeedKey {
+            run_seed: 7,
+            epoch: 1,
+            logical_position: 3,
+            sample_index: 5,
+            rank: 0,
+            path: "class/image",
+        };
+        let (expected, trace) = pipeline
+            .apply_traced(image.clone(), 2, key.clone())
+            .unwrap();
+        let (bytes, actual_trace) = pipeline
+            .apply_pixels(image, 2, key, |image| Ok(image.into_chw(false)))
+            .unwrap();
+        assert!(trace.events.last().unwrap().applied);
+        assert_eq!(trace, actual_trace);
+        assert_eq!(
+            expected.image_chw_f32,
+            bytes
+                .into_iter()
+                .map(|v| f32::from(v) / 255.)
+                .collect::<Vec<_>>()
+        );
     }
 }

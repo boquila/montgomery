@@ -225,31 +225,34 @@ impl FormattedDetectionBatch {
                 });
             }
         }
-        let images = if device.supports_dtype(DType::U8) {
-            let pixels = self.images_nchw_u8.len();
-            let indices = Tensor::<1, Int>::from_data(
-                TensorData::new(self.images_nchw_u8, [pixels]),
-                (device, DType::U8),
-            );
-            // GPU division can approximate 1/255. Look up the exact host-normalized
-            // values while keeping the image upload at one byte per channel.
-            let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
-            Tensor::<1>::from_data(normalized, device)
-                .select(0, indices)
-                .reshape(self.image_shape)
-        } else {
-            let values = self
-                .images_nchw_u8
-                .into_iter()
-                .map(|v| f32::from(v) / 255.0)
-                .collect();
-            Tensor::from_data(TensorData::new(values, self.image_shape), device)
-        };
+        let images = unit_rgb_tensor(
+            TensorData::new(self.images_nchw_u8, self.image_shape),
+            device,
+        );
         Ok(DetectionBatch {
             images,
             targets,
             metadata,
         })
+    }
+}
+
+fn unit_rgb_tensor(data: TensorData, device: &Device) -> Tensor<4> {
+    let shape = data.shape().dims::<4>();
+    if device.supports_dtype(DType::U8) {
+        let indices = Tensor::<4, Int>::from_data(data, (device, DType::U8)).flatten::<1>(0, 3);
+        // A lookup preserves the exact host FP32 values even on GPUs that approximate division.
+        let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
+        Tensor::<1>::from_data(normalized, device)
+            .select(0, indices)
+            .reshape(shape)
+    } else {
+        let values = data
+            .as_bytes()
+            .iter()
+            .map(|&v| f32::from(v) / 255.0)
+            .collect();
+        Tensor::from_data(TensorData::new(values, shape), device)
     }
 }
 
@@ -416,17 +419,43 @@ impl FormattedClassificationBatch {
         metadata: Vec<ImageMeta>,
         device: &Device,
     ) -> Result<ClassificationBatch, String> {
-        let [batch, channels, height, width] = self.image_shape;
-        if metadata.len() != batch || self.classes.len() != batch {
+        if self
+            .image_shape
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            != Some(self.images_nchw_f32.len())
+        {
+            return Err("classification image buffer does not match its shape".into());
+        }
+        ClassificationBatch::from_data(
+            TensorData::new(self.images_nchw_f32, self.image_shape),
+            self.classes,
+            metadata,
+            device,
+        )
+    }
+}
+
+impl ClassificationBatch {
+    pub(crate) fn from_data(
+        images: TensorData,
+        classes: Vec<u32>,
+        metadata: Vec<ImageMeta>,
+        device: &Device,
+    ) -> Result<Self, String> {
+        let batch = images.shape()[0];
+        if metadata.len() != batch || classes.len() != batch {
             return Err("classification metadata/target batch mismatch".into());
         }
-        Ok(ClassificationBatch {
-            images: Tensor::from_data(
-                TensorData::new(self.images_nchw_f32, [batch, channels, height, width]),
-                device,
-            ),
+        let images = if images.dtype() == DType::U8 {
+            unit_rgb_tensor(images, device)
+        } else {
+            Tensor::from_data(images, device)
+        };
+        Ok(Self {
+            images,
             classes: Tensor::from_data(
-                TensorData::new(self.classes.into_iter().map(i64::from).collect(), [batch]),
+                TensorData::new(classes.into_iter().map(i64::from).collect(), [batch]),
                 device,
             ),
             metadata,

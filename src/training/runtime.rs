@@ -9,8 +9,7 @@ use std::{
 use burn::{
     module::Module,
     optim::{SgdConfig, momentum::MomentumConfig},
-    tensor::Device,
-    tensor::Tensor,
+    tensor::{Device, Element, Tensor, TensorData},
 };
 use burn_store::{ApplyError, ModuleSnapshot, PathFilter};
 use serde::{Deserialize, Serialize};
@@ -18,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ModelId,
     data::augmentation::{
-        AugSample, AugmentationPipeline, ByteImage, ClassificationPipeline, ColorOrder,
-        FormattedClassificationSample, FormattedDetectionSample, SeedKey,
+        AugSample, AugmentationError, AugmentationPipeline, ByteImage, ClassificationPipeline,
+        ColorOrder, FormattedDetectionSample, SeedKey,
     },
     models::{
         yolo11::{
@@ -55,8 +54,8 @@ use crate::{
         data::{
             DatasetFormat, DatasetManifest,
             batch::{
-                ClassificationBatch, DetectionBatch, FormattedClassificationBatch,
-                FormattedDetectionBatch, FormattedSegmentationBatch, SegmentationBatch,
+                ClassificationBatch, DetectionBatch, FormattedDetectionBatch,
+                FormattedSegmentationBatch, SegmentationBatch,
             },
             prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
@@ -138,6 +137,12 @@ fn prepare_window<W: Send, T: Send>(
     .collect())
 }
 
+struct HostClassificationBatch {
+    images: TensorData,
+    classes: Vec<u32>,
+    metadata: Vec<ImageMeta>,
+}
+
 struct ClassificationBatchSource<'a> {
     config: &'a TrainingConfig,
     labels: crate::dataset::manifest::ClassificationLabels<'a>,
@@ -147,7 +152,7 @@ struct ClassificationBatchSource<'a> {
     order: Vec<usize>,
     epoch: u64,
     next_sample: usize,
-    pending: VecDeque<(FormattedClassificationBatch, Vec<ImageMeta>)>,
+    pending: VecDeque<HostClassificationBatch>,
 }
 
 impl<'a> ClassificationBatchSource<'a> {
@@ -181,6 +186,18 @@ impl<'a> ClassificationBatchSource<'a> {
     }
 
     fn refill(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let aug = &self.config.augmentation;
+        if aug.classification_mean == [0.; 3] && aug.classification_std == [1.; 3] {
+            self.refill_with(|_, image| Ok(image.into_chw(false)))
+        } else {
+            self.refill_with(ClassificationPipeline::normalized_chw)
+        }
+    }
+
+    fn refill_with<T: Element>(
+        &mut self,
+        format: impl Fn(&ClassificationPipeline, ByteImage) -> Result<Vec<T>, AugmentationError> + Sync,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if self.next_sample >= self.order.len() {
             return Ok(());
         }
@@ -196,20 +213,36 @@ impl<'a> ClassificationBatchSource<'a> {
             self.next_sample,
             self.config.batch_size,
             |_, position, index| {
-                prepare_classification_sample(
-                    self.config,
-                    &self.labels,
-                    self.images,
-                    &self.pipeline,
-                    self.epoch,
-                    position,
-                    index,
-                )
+                let (image, class_id, metadata) =
+                    load_classification_image(self.config, &self.labels, &self.images[index])?;
+                let key = SeedKey {
+                    run_seed: self.config.seed,
+                    epoch: self.epoch,
+                    logical_position: position as u64,
+                    sample_index: index as u64,
+                    rank: 0,
+                    path: &metadata.image_id,
+                };
+                let (pixels, _) = self
+                    .pipeline
+                    .apply_pixels(image, class_id, key, |image| format(&self.pipeline, image))?;
+                Ok(((pixels, class_id), metadata))
             },
         )?;
         for (samples, metadata) in batches {
-            self.pending
-                .push_back((FormattedClassificationBatch::collate(&samples)?, metadata));
+            let [channels, height, width] = self.pipeline.image_shape();
+            let shape = [samples.len(), channels, height, width];
+            let mut images = Vec::with_capacity(shape.iter().product());
+            let mut classes = Vec::with_capacity(samples.len());
+            for (pixels, class_id) in samples {
+                images.extend_from_slice(&pixels);
+                classes.push(class_id);
+            }
+            self.pending.push_back(HostClassificationBatch {
+                images: TensorData::new(images, shape),
+                classes,
+                metadata,
+            });
         }
         self.next_sample = end;
         Ok(())
@@ -229,7 +262,7 @@ impl EpochBatchSource<ClassificationBatch> for ClassificationBatchSource<'_> {
 }
 
 impl PrepareBatch<ClassificationBatch> for ClassificationBatchSource<'_> {
-    type Host = (FormattedClassificationBatch, Vec<ImageMeta>);
+    type Host = HostClassificationBatch;
 
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         if self.pending.is_empty() {
@@ -238,11 +271,8 @@ impl PrepareBatch<ClassificationBatch> for ClassificationBatchSource<'_> {
         Ok(self.pending.pop_front())
     }
 
-    fn upload(
-        (batch, metadata): Self::Host,
-        device: &Device,
-    ) -> Result<ClassificationBatch, String> {
-        batch.into_device(metadata, device)
+    fn upload(batch: Self::Host, device: &Device) -> Result<ClassificationBatch, String> {
+        ClassificationBatch::from_data(batch.images, batch.classes, batch.metadata, device)
     }
 }
 
@@ -2161,16 +2191,11 @@ fn validation_fitness(summary: &ValidationSummary) -> f64 {
     }
 }
 
-fn prepare_classification_sample(
+fn load_classification_image(
     config: &TrainingConfig,
     labels: &crate::dataset::manifest::ClassificationLabels<'_>,
-    images: &[PathBuf],
-    pipeline: &ClassificationPipeline,
-    epoch: u64,
-    logical_position: usize,
-    index: usize,
-) -> Result<(FormattedClassificationSample, ImageMeta), Box<dyn Error + Send + Sync>> {
-    let path = &images[index];
+    path: &std::path::Path,
+) -> Result<(ByteImage, u32, ImageMeta), Box<dyn Error + Send + Sync>> {
     let class_id = labels.class_id(path).ok_or_else(|| {
         format!(
             "image has no class folder matching YAML names: {}",
@@ -2186,21 +2211,8 @@ fn prepare_classification_sample(
         ColorOrder::Rgb,
         rgb.into_raw(),
     )?;
-    let path_text = path.to_string_lossy().into_owned();
-    let sample = pipeline.apply(
-        image,
-        class_id as u32,
-        SeedKey {
-            run_seed: config.seed,
-            epoch,
-            logical_position: logical_position as u64,
-            sample_index: index as u64,
-            rank: 0,
-            path: &path_text,
-        },
-    )?;
     let metadata = ImageMeta {
-        image_id: path_text,
+        image_id: path.to_string_lossy().into_owned(),
         source_size,
         canvas_size: [
             config.model.input_size[1] as u32,
@@ -2210,7 +2222,7 @@ fn prepare_classification_sample(
         pad: [0.0, 0.0],
         crowd: Vec::new(),
     };
-    Ok((sample, metadata))
+    Ok((image, class_id as u32, metadata))
 }
 
 fn prepare_yolox_validation_sample(
