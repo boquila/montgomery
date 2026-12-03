@@ -3022,7 +3022,29 @@ fn image_to_tensor(image: DynamicImage, device: &Device) -> Tensor<3> {
     let rgb = image.into_rgb8();
     let width = rgb.width() as usize;
     let height = rgb.height() as usize;
-    let (pixels, _) = rgb.as_raw()[..width * height * 3].as_chunks::<3>();
+    let visible = width * height * 3;
+    #[cfg(feature = "gpu")]
+    {
+        use burn::{
+            backend::DispatchDevice,
+            tensor::{DType, FloatDType, Int},
+        };
+        if matches!(device.as_dispatch(), DispatchDevice::Cube(_))
+            && device.settings().float_dtype == FloatDType::F32
+            && device.supports_dtype(DType::U8)
+        {
+            // Transfer RGB bytes in their existing layout and expand them on the GPU.
+            let mut bytes = rgb.into_raw();
+            bytes.truncate(visible);
+            return Tensor::<3, Int>::from_data(
+                TensorData::new(bytes, [height, width, 3]),
+                (device, DType::U8),
+            )
+            .float()
+            .permute([2, 0, 1]);
+        }
+    }
+    let (pixels, _) = rgb.as_raw()[..visible].as_chunks::<3>();
     let mut chw = Vec::with_capacity(pixels.len() * 3);
     for channel in 0..3 {
         chw.extend(pixels.iter().map(|pixel| f32::from(pixel[channel])));
@@ -3583,6 +3605,17 @@ mod tests {
             tensor.into_data(),
             TensorData::new(vec![1.0_f32, 4.0, 2.0, 5.0, 3.0, 6.0], [3, 1, 2])
         );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_rgb_byte_upload_matches_the_host_tensor() {
+        let bytes = (0..5 * 19 * 3 + 2).map(|i| (i * 97) as u8).collect();
+        let image = DynamicImage::ImageRgb8(image::RgbImage::from_raw(5, 19, bytes).unwrap());
+        let expected = image_to_tensor(image.clone(), &Device::flex()).into_data();
+        let actual = image_to_tensor(image, &default_wgpu_device().0).into_data();
+        assert_eq!(actual, expected);
     }
 
     #[test]
