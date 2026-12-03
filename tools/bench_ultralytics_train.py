@@ -84,6 +84,9 @@ def main() -> None:
         erasing=0.4,
         fliplr=0.5,
         scale=0.5,
+        # Montgomery closes mosaic for the final ten epochs, including every epoch of a
+        # shorter run. Ultralytics skips its close trigger when the trigger epoch is negative.
+        mosaic=0.0 if args.epochs < 10 else 1.0,
         val=args.val,
         save=True,
         save_period=args.save_period,
