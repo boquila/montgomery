@@ -5,9 +5,11 @@ use burn::{
         Initializer, PaddingConfig2d,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{Device, Int, Shape, Tensor, activation::sigmoid},
+    tensor::{Device, Tensor, activation::sigmoid},
 };
-use itertools::{izip, multiunzip};
+use itertools::multiunzip;
+
+use crate::models::decode::DecodeCache;
 
 use super::{
     blocks::{BaseConv, BaseConvConfig, ConvBlock, ConvBlockConfig, expand},
@@ -17,22 +19,6 @@ use super::{
 const STRIDES: [usize; 3] = [8, 16, 32];
 const IN_CHANNELS: [usize; 3] = [256, 512, 1024];
 const PRIOR_PROB: f64 = 1e-2;
-
-/// Create a 2D coordinate grid for the specified dimensions.
-/// Similar to [`numpy.indices`](https://numpy.org/doc/stable/reference/generated/numpy.indices.html)
-/// but specific to two dimensions.
-fn create_2d_grid(x: usize, y: usize, device: &Device) -> Tensor<3, Int> {
-    let y_idx = Tensor::arange(0..y as i64, device)
-        .reshape::<2, _>(Shape::new([y, 1]))
-        .repeat_dim(1, x)
-        .reshape::<2, _>(Shape::new([y, x]));
-    let x_idx = Tensor::arange(0..x as i64, device)
-        .reshape::<2, _>(Shape::new([1, x])) // can only repeat with dim=1
-        .repeat_dim(0, y)
-        .reshape(Shape::new([y, x]));
-
-    Tensor::stack(vec![x_idx, y_idx], 2)
-}
 
 /// YOLOX head.
 #[derive(Module, Debug)]
@@ -44,6 +30,9 @@ pub struct Head {
     reg_preds: Vec<Conv2d>,
     obj_preds: Vec<Conv2d>,
     num_classes: usize,
+    // YOLOX predicts centers relative to the integer corner of each grid cell.
+    #[module(skip)]
+    decode: DecodeCache<3, 1, false>,
 }
 
 /// One feature level's geometry in a YOLOX raw training output.
@@ -84,87 +73,43 @@ impl Head {
     pub fn forward_train(&self, x: FpnFeatures) -> RawPredictions {
         let features: [Tensor<4>; 3] = [x.0, x.1, x.2];
 
-        // Outputs for each feature map
-        let (outputs, shapes): (Vec<Tensor<3>>, Vec<(usize, usize)>) = izip!(
-            features,
-            &self.stems,
-            &self.cls_convs,
-            &self.cls_preds,
-            &self.reg_convs,
-            &self.reg_preds,
-            &self.obj_preds,
-            &STRIDES
-        )
-        .map(
-            |(feat, stem, cls_conv, cls_pred, reg_conv, reg_pred, obj_pred, _stride)| {
-                let feat = stem.forward(feat);
+        let levels = core::array::from_fn(|i| {
+            let [_, _, height, width] = features[i].dims();
+            FeatureLevelShape {
+                height,
+                width,
+                stride: STRIDES[i],
+            }
+        });
+        let (boxes, objects, classes): (Vec<_>, Vec<_>, Vec<_>) =
+            multiunzip(features.into_iter().enumerate().map(|(i, feature)| {
+                let stem = self.stems[i].forward(feature);
+                let classes = self.cls_convs[i].forward(stem.clone());
+                let boxes = self.reg_convs[i].forward(stem);
+                (
+                    self.reg_preds[i].forward(boxes.clone()).flatten(2, 3),
+                    self.obj_preds[i].forward(boxes).flatten(2, 3),
+                    self.cls_preds[i].forward(classes).flatten(2, 3),
+                )
+            }));
 
-                let cls_feat = cls_conv.forward(feat.clone());
-                let cls_out = cls_pred.forward(cls_feat);
-
-                let reg_feat = reg_conv.forward(feat);
-                let reg_out = reg_pred.forward(reg_feat.clone());
-
-                let obj_out = obj_pred.forward(reg_feat);
-
-                // Output [B, 5 + num_classes, num_anchors]. Sigmoid belongs to inference only.
-                let out = Tensor::cat(vec![reg_out, obj_out, cls_out], 1);
-                let [_, _, h, w] = out.dims();
-                (out.flatten(2, 3), (h, w))
-            },
-        )
-        .unzip();
-
-        let outputs = Tensor::cat(outputs, 2).swap_dims(2, 1);
-        let [batch, anchors, _] = outputs.dims();
-        let regression = outputs.clone().slice([0..batch, 0..anchors, 0..4]);
-        let objectness_logits = outputs.clone().slice([0..batch, 0..anchors, 4..5]);
-        let class_logits = outputs.slice([0..batch, 0..anchors, 5..5 + self.num_classes]);
-        let decoded_boxes = self.decode_boxes(regression.clone(), shapes.as_ref());
+        let regression = Tensor::cat(boxes, 2).swap_dims(1, 2);
+        let objectness_logits = Tensor::cat(objects, 2).swap_dims(1, 2);
+        let class_logits = Tensor::cat(classes, 2).swap_dims(1, 2);
+        debug_assert_eq!(class_logits.dims()[2], self.num_classes);
+        let grid = self.decode.grid(
+            levels.map(|l| (l.height, l.width, l.stride)),
+            &regression.device(),
+        );
+        let centers = (regression.clone().slice_dim(2, 0..2) + grid.anchors) * grid.strides.clone();
+        let sizes = regression.clone().slice_dim(2, 2..4).exp() * grid.strides;
         RawPredictions {
             regression,
             objectness_logits,
             class_logits,
-            decoded_boxes,
-            levels: core::array::from_fn(|index| FeatureLevelShape {
-                height: shapes[index].0,
-                width: shapes[index].1,
-                stride: STRIDES[index],
-            }),
+            decoded_boxes: Tensor::cat(vec![centers, sizes], 2),
+            levels,
         }
-    }
-
-    /// Decode bounding box absolute values from regression output offsets.
-    fn decode_boxes(&self, outputs: Tensor<3>, shapes: &[(usize, usize)]) -> Tensor<3> {
-        let device = outputs.device();
-        let [b, num_anchors, _] = outputs.dims();
-
-        let (grids, strides) = shapes
-            .iter()
-            .zip(STRIDES)
-            .map(|((h, w), stride)| {
-                // Grid (x, y) coordinates
-                let num_anchors = w * h;
-                let grid = create_2d_grid(*w, *h, &device).reshape(Shape::new([1, num_anchors, 2]));
-                let strides: Tensor<3, Int> =
-                    Tensor::full(Shape::new([1, num_anchors, 1]), stride as i64, &device);
-
-                (grid, strides)
-            })
-            .unzip();
-
-        let grids = Tensor::cat(grids, 1).float();
-        let strides = Tensor::cat(strides, 1).float();
-
-        Tensor::cat(
-            vec![
-                // Add grid offset to center coordinates and scale to image dimensions
-                (outputs.clone().slice([0..b, 0..num_anchors, 0..2]) + grids) * strides.clone(),
-                // Decode `log` encoded boxes with `exp`and scale to image dimensions
-                outputs.clone().slice([0..b, 0..num_anchors, 2..4]).exp() * strides,
-            ],
-            2,
-        )
     }
 }
 
@@ -235,6 +180,7 @@ impl HeadConfig {
             reg_preds: self.reg_preds.iter().map(|m| m.init(device)).collect(),
             obj_preds: self.obj_preds.iter().map(|m| m.init(device)).collect(),
             num_classes: self.num_classes,
+            decode: DecodeCache::default(),
         }
     }
 }

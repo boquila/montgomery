@@ -5,23 +5,26 @@ type Levels<const N: usize> = [(usize, usize, usize); N];
 
 /// A model clone starts with an empty grid cache, including when Burn moves it to another device.
 #[derive(Debug, Default)]
-pub(super) struct DecodeCache<const N: usize, const BINS: usize> {
+pub(super) struct DecodeCache<const N: usize, const BINS: usize, const CENTERED: bool = true> {
     entries: Mutex<Vec<(Levels<N>, DecodeGrid)>>,
 }
 
-impl<const N: usize, const BINS: usize> Clone for DecodeCache<N, BINS> {
+impl<const N: usize, const BINS: usize, const CENTERED: bool> Clone
+    for DecodeCache<N, BINS, CENTERED>
+{
     fn clone(&self) -> Self {
         Self::default()
     }
 }
 
-impl<const N: usize, const BINS: usize> DecodeCache<N, BINS> {
+impl<const N: usize, const BINS: usize, const CENTERED: bool> DecodeCache<N, BINS, CENTERED> {
     pub(super) fn grid(&self, levels: Levels<N>, device: &Device) -> DecodeGrid {
         let total = levels.iter().map(|(h, w, _)| h * w).sum::<usize>();
+        let offset = if CENTERED { 0.5 } else { 0.0 };
         // Keep at most four common shapes, each under 1 MiB of FP32 coordinates and strides.
         // Training graphs and unusually large images need no retained inference buffers.
         if device.is_autodiff() || total > 65_536 {
-            return DecodeGrid::new(levels, total, BINS, device);
+            return DecodeGrid::new(levels, total, BINS, offset, device);
         }
         let dtype = device.settings().float_dtype.into();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -30,7 +33,7 @@ impl<const N: usize, const BINS: usize> DecodeCache<N, BINS> {
         }) {
             return grid.clone();
         }
-        let grid = DecodeGrid::new(levels, total, BINS, device);
+        let grid = DecodeGrid::new(levels, total, BINS, offset, device);
         if entries.len() == 4 {
             entries.remove(0);
         }
@@ -47,13 +50,19 @@ pub(super) struct DecodeGrid {
 }
 
 impl DecodeGrid {
-    fn new<const N: usize>(levels: Levels<N>, total: usize, bins: usize, device: &Device) -> Self {
+    fn new<const N: usize>(
+        levels: Levels<N>,
+        total: usize,
+        bins: usize,
+        offset: f32,
+        device: &Device,
+    ) -> Self {
         let mut anchors = Vec::with_capacity(total * 2);
         let mut strides = Vec::with_capacity(total);
         for (height, width, stride) in levels {
             for y in 0..height {
                 for x in 0..width {
-                    anchors.extend([x as f32 + 0.5, y as f32 + 0.5]);
+                    anchors.extend([x as f32 + offset, y as f32 + offset]);
                     strides.push(stride as f32);
                 }
             }
@@ -112,6 +121,19 @@ mod tests {
         assert_eq!(
             strides.into_data().as_slice::<f32>().unwrap(),
             &[8., 8., 8., 8., 8., 8., 16., 16.]
+        );
+    }
+
+    #[test]
+    fn yolox_grids_start_each_level_at_the_integer_corner() {
+        let grid =
+            DecodeCache::<2, 1, false>::default().grid([(2, 3, 8), (1, 2, 16)], &Device::flex());
+        let centers = grid.anchors * grid.strides;
+        assert_eq!(
+            centers.into_data().as_slice::<f32>().unwrap(),
+            &[
+                0., 0., 8., 0., 16., 0., 0., 8., 8., 8., 16., 8., 0., 0., 16., 0.
+            ]
         );
     }
 
