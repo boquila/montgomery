@@ -43,51 +43,46 @@ pub(super) fn resize_region(
         out.copy_rect_from(image, [left, top], [0, 0], [width, height]);
         return Ok(out);
     }
-    let source = &image.data()[image.offset(left, top, 0)..];
-    let stride = image.width() * channels;
     let center =
         |i: usize, src: usize, dst: usize| (i as f32 + 0.5) * src as f32 / dst as f32 - 0.5;
-    let rows = out.data_mut().chunks_exact_mut(width * channels);
+
     match method {
         Interpolation::Nearest => {
+            let source = &image.data()[image.offset(left, top, 0)..];
+            let stride = image.width() * channels;
             let nearest =
                 |i, src, dst| center(i, src, dst).round().clamp(0.0, (src - 1) as f32) as usize;
             let columns: Vec<_> = (0..width)
                 .map(|x| nearest(x, input_width, width) * channels)
                 .collect();
-            for (y, row) in rows.enumerate() {
+            for (y, row) in out
+                .data_mut()
+                .chunks_exact_mut(width * channels)
+                .enumerate()
+            {
                 let start = nearest(y, input_height, height) * stride;
                 let source_row = &source[start..];
                 for (pixel, &x) in row.chunks_exact_mut(channels).zip(&columns) {
-                    pixel.copy_from_slice(&source_row[x..x + channels]);
+                    // A fixed-size RGB copy avoids a dynamic memcpy per pixel.
+                    if pixel.len() == 3 {
+                        pixel.copy_from_slice(&source_row[x..x + 3]);
+                    } else {
+                        pixel.copy_from_slice(&source_row[x..x + channels]);
+                    }
                 }
             }
         }
         Interpolation::Bilinear => {
-            let span = |i, src, dst| {
-                let f = center(i, src, dst);
-                let lo = f.floor().clamp(0.0, (src - 1) as f32) as usize;
-                (lo, (lo + 1).min(src - 1), (f - lo as f32).clamp(0.0, 1.0))
+            let coordinates = |src: usize, dst: usize| {
+                (0..dst).map(move |i| (i, center(i, src, dst).clamp(0.0, (src - 1) as f32)))
             };
-            let columns: Vec<_> = (0..width)
-                .map(|x| {
-                    let (lo, hi, w) = span(x, input_width, width);
-                    (lo * channels, hi * channels, w)
-                })
-                .collect();
-            for (y, row) in rows.enumerate() {
-                let (y0, y1, wy) = span(y, input_height, height);
-                let top = &source[y0 * stride..][..input_width * channels];
-                let bottom = &source[y1 * stride..][..input_width * channels];
-                for (pixel, &(x0, x1, wx)) in row.chunks_exact_mut(channels).zip(&columns) {
-                    for (c, byte) in pixel.iter_mut().enumerate() {
-                        let a = f32::from(top[x0 + c]) * (1.0 - wx) + f32::from(top[x1 + c]) * wx;
-                        let b =
-                            f32::from(bottom[x0 + c]) * (1.0 - wx) + f32::from(bottom[x1 + c]) * wx;
-                        *byte = round_pixel(a * (1.0 - wy) + b * wy);
-                    }
-                }
-            }
+            bilinear_rows(
+                image,
+                &mut out,
+                [left, top, right, bottom],
+                coordinates(input_width, width),
+                coordinates(input_height, height),
+            );
         }
     }
     Ok(out)
@@ -105,6 +100,24 @@ pub fn warp(
     let mut out = ByteImage::filled(width, height, image.channels(), image.color(), fill);
     if perspective {
         warp_pixels::<true>(image, &mut out, inv);
+    } else if inv[0][1] == 0.0
+        && inv[1][0] == 0.0
+        && inv[..2].iter().flatten().all(|v| v.is_finite())
+    {
+        // Scale and translation map each output axis independently.
+        let visible = |src: usize, dst: usize, scale: f32, offset: f32| {
+            (0..dst).filter_map(move |i| {
+                let v = i as f32 * scale + offset;
+                (v >= 0.0 && v <= (src - 1) as f32).then_some((i, v))
+            })
+        };
+        bilinear_rows(
+            image,
+            &mut out,
+            [0, 0, image.width(), image.height()],
+            visible(image.width(), width, inv[0][0], inv[0][2]),
+            visible(image.height(), height, inv[1][1], inv[1][2]),
+        );
     } else {
         warp_pixels::<false>(image, &mut out, inv);
     }
@@ -143,22 +156,74 @@ fn warp_pixels<const PERSPECTIVE: bool>(
             let y1 = (y0 + 1).min(image.height() - 1);
             let wx = sx - x0 as f32;
             let wy = sy - y0 as f32;
-            let top_left = image.pixel(x0, y0);
-            let top_right = image.pixel(x1, y0);
-            let bottom_left = image.pixel(x0, y1);
-            let bottom_right = image.pixel(x1, y1);
-            let sample = |c: usize| {
-                let a = f32::from(top_left[c]) * (1.0 - wx) + f32::from(top_right[c]) * wx;
-                let b = f32::from(bottom_left[c]) * (1.0 - wx) + f32::from(bottom_right[c]) * wx;
-                round_pixel(a * (1.0 - wy) + b * wy)
-            };
-            match out.pixel_mut(x, y) {
-                [a, b, c] => [*a, *b, *c] = [sample(0), sample(1), sample(2)],
-                pixel => {
-                    for (c, byte) in pixel.iter_mut().enumerate() {
-                        *byte = sample(c);
-                    }
-                }
+            bilinear_pixel(
+                out.pixel_mut(x, y),
+                [image.pixel(x0, y0), image.pixel(x1, y0)],
+                [image.pixel(x0, y1), image.pixel(x1, y1)],
+                wx,
+                wy,
+            );
+        }
+    }
+}
+
+fn bilinear_rows(
+    image: &ByteImage,
+    out: &mut ByteImage,
+    [left, top, right, bottom]: [usize; 4],
+    x_coordinates: impl Iterator<Item = (usize, f32)>,
+    y_coordinates: impl Iterator<Item = (usize, f32)>,
+) {
+    let channels = image.channels();
+    let span = |position: f32, size: usize| {
+        let lo = (position as usize).min(size - 1);
+        (lo, (lo + 1).min(size - 1), position - lo as f32)
+    };
+    let columns: Vec<_> = x_coordinates
+        .map(|(x, position)| {
+            let (lo, hi, weight) = span(position, right - left);
+            (x * channels, lo * channels, hi * channels, weight)
+        })
+        .collect();
+    let source_row = |y| {
+        let start = image.offset(left, top + y, 0);
+        &image.data()[start..][..(right - left) * channels]
+    };
+    let stride = out.width() * channels;
+    for (y, position) in y_coordinates {
+        let (y0, y1, wy) = span(position, bottom - top);
+        let (above, below) = (source_row(y0), source_row(y1));
+        let output = &mut out.data_mut()[y * stride..][..stride];
+        for &(dst, x0, x1, wx) in &columns {
+            bilinear_pixel(
+                &mut output[dst..dst + channels],
+                [&above[x0..x0 + channels], &above[x1..x1 + channels]],
+                [&below[x0..x0 + channels], &below[x1..x1 + channels]],
+                wx,
+                wy,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+fn bilinear_pixel(
+    pixel: &mut [u8],
+    [top_left, top_right]: [&[u8]; 2],
+    [bottom_left, bottom_right]: [&[u8]; 2],
+    wx: f32,
+    wy: f32,
+) {
+    let sample = |c: usize| {
+        let a = f32::from(top_left[c]) * (1.0 - wx) + f32::from(top_right[c]) * wx;
+        let b = f32::from(bottom_left[c]) * (1.0 - wx) + f32::from(bottom_right[c]) * wx;
+        round_pixel(a * (1.0 - wy) + b * wy)
+    };
+    match pixel {
+        [r, g, b] => [*r, *g, *b] = [sample(0), sample(1), sample(2)],
+        pixel => {
+            for (c, byte) in pixel.iter_mut().enumerate() {
+                *byte = sample(c);
             }
         }
     }
@@ -234,6 +299,31 @@ mod tests {
             i
         );
     }
+
+    #[test]
+    fn axis_aligned_warps_match_the_general_sampler() {
+        for channels in [1, 3, 4] {
+            let image = ByteImage::new(
+                7,
+                5,
+                channels,
+                ColorOrder::MultiChannel,
+                (0..7 * 5 * channels).map(|i| (i * 37) as u8).collect(),
+            )
+            .unwrap();
+            for [sx, sy, tx, ty] in [
+                [1.25, 0.75, -1.5, 2.],
+                [-0.5, -1., 5., 3.25],
+                [1., 1., 9., 7.],
+            ] {
+                let m = [[sx, 0., tx], [0., sy, ty], [0., 0., 1.]];
+                let mut expected = ByteImage::filled(9, 7, channels, image.color(), 114);
+                warp_pixels::<false>(&image, &mut expected, invert(m).unwrap());
+                assert_eq!(warp(&image, m, 9, 7, false, 114).unwrap(), expected);
+            }
+        }
+    }
+
     #[test]
     fn resizing_a_crop_matches_copying_it_first() {
         let source = ByteImage::new(8, 6, 3, ColorOrder::Rgb, (0..144).collect()).unwrap();
