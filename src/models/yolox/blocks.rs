@@ -1,4 +1,4 @@
-use crate::models::conv::silu;
+use crate::models::conv::batch_norm_silu;
 use alloc::vec;
 use burn::{
     config::Config,
@@ -83,9 +83,7 @@ pub struct BaseConv {
 impl BaseConv {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let x = crate::models::conv::spatial_conv(&self.conv, x);
-        let x = self.bn.forward(x);
-
-        silu(x)
+        batch_norm_silu(&self.bn, x)
     }
 }
 

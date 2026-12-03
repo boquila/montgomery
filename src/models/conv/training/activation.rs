@@ -1,5 +1,9 @@
 use super::Primitive;
-use burn::{backend::ops::FloatTensorOps, tensor::Tensor};
+use burn::{
+    backend::ops::{FloatTensorOps, ModuleOps},
+    nn::BatchNorm,
+    tensor::Tensor,
+};
 use burn_autodiff::{
     Autodiff,
     checkpoint::{base::Checkpointer, strategy::NoCheckpointing},
@@ -13,13 +17,25 @@ fn sigmoid(x: Primitive) -> Primitive {
     Wgpu::float_recip(Wgpu::float_add_scalar(exp, 1.0.into()))
 }
 
+fn silu_value(x: Primitive) -> Primitive {
+    Wgpu::float_mul(x.clone(), sigmoid(x))
+}
+
+fn silu_grad(x: Primitive, upstream: Primitive) -> Primitive {
+    let gate = sigmoid(x.clone());
+    let y = Wgpu::float_mul(x, gate.clone());
+    let complement = Wgpu::float_add_scalar(Wgpu::float_neg(gate.clone()), 1.0.into());
+    let slope = Wgpu::float_add(gate, Wgpu::float_mul(y, complement));
+    Wgpu::float_mul(upstream, slope)
+}
+
 pub(in crate::models::conv) fn silu(input: &Tensor<4>) -> Option<Tensor<4>> {
     let (x, node) = input
         .clone()
         .try_into_primitive::<Autodiff<Wgpu>>()
         .ok()?
         .into_parts();
-    let y = Wgpu::float_mul(x.clone(), sigmoid(x.clone()));
+    let y = silu_value(x.clone());
     let op = Silu
         .prepare::<NoCheckpointing>([node])
         .compute_bound()
@@ -40,13 +56,117 @@ impl Backward<Wgpu, 1> for Silu {
     fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _: &mut Checkpointer) {
         if let [Some(parent)] = ops.parents {
             // Recompute the sigmoid from x so backward retains only one activation tensor.
-            let x = ops.state;
-            let s = sigmoid(x.clone());
-            let y = Wgpu::float_mul(x, s.clone());
-            let complement = Wgpu::float_add_scalar(Wgpu::float_neg(s.clone()), 1.0.into());
-            let slope = Wgpu::float_add(s, Wgpu::float_mul(y, complement));
             let grad = grads.consume::<Wgpu>(&ops.node);
-            grads.register::<Wgpu>(parent.id, Wgpu::float_mul(grad, slope));
+            grads.register::<Wgpu>(parent.id, silu_grad(ops.state, grad));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BatchStats {
+    input: Primitive,
+    gamma: Primitive,
+    beta: Primitive,
+    mean: Primitive,
+    variance: Primitive,
+    epsilon: f64,
+}
+
+pub(in crate::models::conv) fn batch_norm_silu(
+    bn: &BatchNorm,
+    input: &Tensor<4>,
+) -> Option<Tensor<4>> {
+    if !bn.training.is_enabled()
+        || !input.device().is_autodiff()
+        || input.dtype() != burn::tensor::DType::F32
+    {
+        return None;
+    }
+    let (x, x_node) = input
+        .clone()
+        .try_into_primitive::<Autodiff<Wgpu>>()
+        .ok()?
+        .into_parts();
+    let gamma = bn.gamma.val();
+    let beta = bn.beta.val();
+    if gamma.dtype() != input.dtype() || beta.dtype() != input.dtype() {
+        return None;
+    }
+    let (gamma, gamma_node) = gamma
+        .try_into_primitive::<Autodiff<Wgpu>>()
+        .ok()?
+        .into_parts();
+    let (beta, beta_node) = beta
+        .try_into_primitive::<Autodiff<Wgpu>>()
+        .ok()?
+        .into_parts();
+    let batch = Wgpu::batch_norm_train(x.clone(), gamma.clone(), beta.clone(), bn.epsilon);
+    let device = input.device();
+    let update = |running: Tensor<1>, observed: Primitive| {
+        let observed = Tensor::<1>::from_primitive::<Wgpu>(observed).autodiff();
+        (running.to_device(&device) * (1.0 - bn.momentum) + observed * bn.momentum).detach()
+    };
+    bn.running_mean
+        .update(update(bn.running_mean.value_sync(), batch.mean.clone()));
+    bn.running_var
+        .update(update(bn.running_var.value_sync(), batch.variance.clone()));
+
+    let y = silu_value(batch.output);
+    let op = BatchNormSilu
+        .prepare::<NoCheckpointing>([x_node, gamma_node, beta_node])
+        .compute_bound()
+        .stateful();
+    let y = match op {
+        OpsKind::Tracked(op) => op.finish(
+            BatchStats {
+                input: x,
+                gamma,
+                beta,
+                mean: batch.mean,
+                variance: batch.variance,
+                epsilon: bn.epsilon,
+            },
+            y,
+        ),
+        OpsKind::UnTracked(op) => op.finish(y),
+    };
+    Some(Tensor::from_primitive::<Autodiff<Wgpu>>(y))
+}
+
+#[derive(Debug)]
+struct BatchNormSilu;
+
+impl Backward<Wgpu, 3> for BatchNormSilu {
+    type State = BatchStats;
+
+    fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _: &mut Checkpointer) {
+        let BatchStats {
+            input,
+            gamma,
+            beta,
+            mean,
+            variance,
+            epsilon,
+        } = ops.state;
+        // Recreate the SiLU input from the statistics already needed by batch norm backward.
+        let z = Wgpu::batch_norm(
+            input.clone(),
+            gamma.clone(),
+            beta,
+            mean.clone(),
+            variance.clone(),
+            epsilon,
+        );
+        let grad = silu_grad(z, grads.consume::<Wgpu>(&ops.node));
+        let grad = Wgpu::batch_norm_train_backward(input, gamma, mean, variance, epsilon, grad);
+        for (parent, grad) in
+            ops.parents
+                .into_iter()
+                .zip([grad.x_grad, grad.gamma_grad, grad.beta_grad])
+        {
+            if let Some(node) = parent {
+                grads.register::<Wgpu>(node.id, grad);
+            }
         }
     }
 }
@@ -54,6 +174,65 @@ impl Backward<Wgpu, 1> for Silu {
 #[cfg(test)]
 mod tests {
     use burn::tensor::{Tensor, TensorData};
+
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_batch_norm_silu_matches_native_backward_and_running_stats() {
+        use burn::{
+            module::{Module, Param},
+            nn::BatchNormConfig,
+            tensor::{Tolerance, activation::silu},
+        };
+
+        let device = crate::default_wgpu_device().0.autodiff();
+        let init = || {
+            let mut bn = BatchNormConfig::new(3).with_momentum(0.3).init(&device);
+            bn.gamma = Param::from_tensor(Tensor::from_data([0.0, -0.75, 1.25], &device));
+            bn.beta = Param::from_tensor(Tensor::from_data([0.2, -1.0, 0.6], &device));
+            bn
+        };
+        let (actual, reference) = (init(), init());
+        let data = (0..90).map(|k| (k % 17) as f32 * 0.3 - 1.8).collect();
+        let input = Tensor::<4>::from_data(TensorData::new(data, [2, 3, 5, 3]), &device)
+            .permute([0, 3, 1, 2]);
+        let tolerance = Tolerance::rel_abs(1e-4, 1e-4);
+        for shift in [4.0, -1.0] {
+            let x = (input.clone() + shift).require_grad();
+            let x_ref = x.clone().detach().require_grad();
+            let y = super::batch_norm_silu(&actual, &x).unwrap();
+            let y_ref = silu(reference.forward(x_ref.clone()));
+            y.to_data()
+                .assert_approx_eq::<f32>(&y_ref.to_data(), tolerance);
+            let grad = (y * input.clone()).sum().backward();
+            let grad_ref = (y_ref * input.clone()).sum().backward();
+            x.grad(&grad)
+                .unwrap()
+                .to_data()
+                .assert_approx_eq::<f32>(&x_ref.grad(&grad_ref).unwrap().to_data(), tolerance);
+            for (a, b) in [
+                (&actual.gamma, &reference.gamma),
+                (&actual.beta, &reference.beta),
+            ] {
+                a.val()
+                    .grad(&grad)
+                    .unwrap()
+                    .to_data()
+                    .assert_approx_eq::<f32>(
+                        &b.val().grad(&grad_ref).unwrap().to_data(),
+                        tolerance,
+                    );
+            }
+            for (a, b) in [
+                (&actual.running_mean, &reference.running_mean),
+                (&actual.running_var, &reference.running_var),
+            ] {
+                a.value_sync()
+                    .to_data()
+                    .assert_approx_eq::<f32>(&b.value_sync().to_data(), tolerance);
+            }
+        }
+        assert!(super::batch_norm_silu(&actual.freeze(), &input).is_none());
+    }
 
     #[test]
     #[ignore = "requires a WGPU device"]

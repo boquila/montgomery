@@ -25,6 +25,14 @@ pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
     burn::tensor::activation::silu(input)
 }
 
+pub(super) fn batch_norm_silu(bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if let Some(output) = training::batch_norm_silu(bn, &input) {
+        return output;
+    }
+    silu(bn.forward(input))
+}
+
 pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
     #[cfg(feature = "training")]
     if input.device().is_autodiff()
@@ -82,8 +90,11 @@ impl Conv {
             #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
             return x.clone() / ((-x).exp() + 1.0);
         }
-        let x = self.bn.forward(x);
-        if self.act { silu(x) } else { x }
+        if self.act {
+            batch_norm_silu(&self.bn, x)
+        } else {
+            self.bn.forward(x)
+        }
     }
 
     #[cfg(feature = "pretrained")]
