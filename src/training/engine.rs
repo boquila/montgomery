@@ -162,7 +162,7 @@ impl Trainer {
     where
         M: TrainableTask,
         F: FnMut(&M, u64) -> Result<(), String>,
-        S: EpochBatchSource<M::Batch>,
+        S: EpochBatchSource<M::Batch> + ?Sized,
     {
         let batch_count = batches.batch_count();
         if batch_count == 0 {

@@ -56,8 +56,9 @@ use crate::{
             DatasetFormat, DatasetManifest,
             batch::{
                 ClassificationBatch, DetectionBatch, FormattedClassificationBatch,
-                FormattedDetectionBatch, SegmentationBatch, segmentation_into_device,
+                FormattedDetectionBatch, FormattedSegmentationBatch, SegmentationBatch,
             },
+            prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
         engine::{EpochBatchSource, TrainableTask},
@@ -90,6 +91,51 @@ where
 
 fn prefetch_sample_capacity(batch_size: usize, prefetch: usize) -> usize {
     batch_size.saturating_mul(prefetch).max(1)
+}
+
+type SampleBatch<T> = (Vec<T>, Vec<ImageMeta>);
+
+/// Each worker owns a contiguous part of the permutation. Joining in that same order
+/// preserves both the seed's logical position and the order seen by the optimizer.
+fn prepare_window<W: Send, T: Send>(
+    workers: impl ExactSizeIterator<Item = W>,
+    indices: &[usize],
+    start: usize,
+    batch_size: usize,
+    prepare: impl Fn(&mut W, usize, usize) -> Result<(T, ImageMeta), Box<dyn Error + Send + Sync>>
+    + Sync,
+) -> Result<Vec<SampleBatch<T>>, Box<dyn Error + Send + Sync>> {
+    let chunk_size = indices.len().div_ceil(workers.len()).max(1);
+    let mut samples = std::thread::scope(|scope| {
+        let prepare = &prepare;
+        let handles: Vec<_> = workers
+            .zip(indices.chunks(chunk_size))
+            .enumerate()
+            .map(|(i, (mut worker, chunk))| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &index)| prepare(&mut worker, start + i * chunk_size + j, index))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut ordered = Vec::with_capacity(indices.len());
+        for handle in handles {
+            ordered.extend(
+                handle
+                    .join()
+                    .map_err(|_| "training data worker panicked")??,
+            );
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(ordered)
+    })?
+    .into_iter();
+    Ok(std::iter::from_fn(move || {
+        (samples.len() != 0).then(|| samples.by_ref().take(batch_size).unzip())
+    })
+    .collect())
 }
 
 struct ClassificationBatchSource<'a> {
@@ -139,64 +185,31 @@ impl<'a> ClassificationBatchSource<'a> {
             return Ok(());
         }
         let sample_count = prefetch_sample_capacity(self.config.batch_size, self.config.prefetch);
-        let end = (self.next_sample + sample_count).min(self.order.len());
-        let indexed = (self.next_sample..end)
-            .map(|logical_position| (logical_position, self.order[logical_position]))
-            .collect::<Vec<_>>();
-        let workers = self.config.workers.max(1).min(indexed.len());
-        let worker_chunk = indexed.len().div_ceil(workers);
-        let config = self.config;
-        let dataset = self.dataset;
-        let images = self.images;
-        let epoch = self.epoch;
-        let mut prepared =
-            std::thread::scope(|scope| -> Result<Vec<_>, Box<dyn Error + Send + Sync>> {
-                let handles = indexed
-                    .chunks(worker_chunk.max(1))
-                    .map(|chunk| {
-                        let pipeline = self.pipeline.clone();
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(logical_position, index)| {
-                                    prepare_classification_sample(
-                                        config,
-                                        dataset,
-                                        images,
-                                        &pipeline,
-                                        epoch,
-                                        logical_position,
-                                        index,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut output = Vec::with_capacity(indexed.len());
-                for handle in handles {
-                    output.extend(handle.join().map_err(|_| {
-                        Box::<dyn Error + Send + Sync>::from("classification data worker panicked")
-                    })??);
-                }
-                Ok(output)
-            })?;
-        prepared.sort_unstable_by_key(|sample| sample.0);
-        let mut prepared = prepared.into_iter();
-        loop {
-            let chunk = prepared
-                .by_ref()
-                .take(self.config.batch_size)
-                .collect::<Vec<_>>();
-            if chunk.is_empty() {
-                break;
-            }
-            let (formatted, metadata): (Vec<_>, Vec<_>) = chunk
-                .into_iter()
-                .map(|(_, sample, metadata)| (sample, metadata))
-                .unzip();
+        let end = self
+            .next_sample
+            .saturating_add(sample_count)
+            .min(self.order.len());
+        let workers = self.config.workers.min(end - self.next_sample);
+        let batches = prepare_window(
+            std::iter::repeat_n((), workers),
+            &self.order[self.next_sample..end],
+            self.next_sample,
+            self.config.batch_size,
+            |_, position, index| {
+                prepare_classification_sample(
+                    self.config,
+                    self.dataset,
+                    self.images,
+                    &self.pipeline,
+                    self.epoch,
+                    position,
+                    index,
+                )
+            },
+        )?;
+        for (samples, metadata) in batches {
             self.pending
-                .push_back((FormattedClassificationBatch::collate(&formatted)?, metadata));
+                .push_back((FormattedClassificationBatch::collate(&samples)?, metadata));
         }
         self.next_sample = end;
         Ok(())
@@ -209,13 +222,27 @@ impl EpochBatchSource<ClassificationBatch> for ClassificationBatchSource<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<ClassificationBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl PrepareBatch<ClassificationBatch> for ClassificationBatchSource<'_> {
+    type Host = (FormattedClassificationBatch, Vec<ImageMeta>);
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         if self.pending.is_empty() {
             self.refill().map_err(|error| error.to_string())?;
         }
-        self.pending
-            .pop_front()
-            .map(|(batch, metadata)| batch.into_device(metadata, self.device))
-            .transpose()
+        Ok(self.pending.pop_front())
+    }
+
+    fn upload(
+        (batch, metadata): Self::Host,
+        device: &Device,
+    ) -> Result<ClassificationBatch, String> {
+        batch.into_device(metadata, device)
     }
 }
 
@@ -493,7 +520,7 @@ struct VisionEpochFormatter<'a> {
     pending: VecDeque<FormattedVisionBatch>,
 }
 
-type FormattedVisionBatch = (Vec<FormattedDetectionSample>, Vec<ImageMeta>);
+type FormattedVisionBatch = SampleBatch<FormattedDetectionSample>;
 
 impl<'a> VisionEpochFormatter<'a> {
     fn new(
@@ -550,72 +577,34 @@ impl<'a> VisionEpochFormatter<'a> {
     }
 
     fn refill(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let end = (self.next_sample
-            + prefetch_sample_capacity(self.config.batch_size, self.config.prefetch))
-        .min(self.order.len());
+        let end = self
+            .next_sample
+            .saturating_add(prefetch_sample_capacity(
+                self.config.batch_size,
+                self.config.prefetch,
+            ))
+            .min(self.order.len());
         if self.next_sample == end {
             return Ok(());
         }
-        let indexed = (self.next_sample..end)
-            .map(|logical_position| (logical_position, self.order[logical_position]))
-            .collect::<Vec<_>>();
-        let worker_count = self.pools.len().min(indexed.len());
-        let worker_chunk = indexed.len().div_ceil(worker_count);
-        let config = self.config;
-        let images = self.images;
-        let epoch = self.epoch;
-        let pipeline = &self.pipeline;
-        let mut prepared =
-            std::thread::scope(|scope| -> Result<Vec<_>, Box<dyn Error + Send + Sync>> {
-                let handles = self
-                    .pools
-                    .iter_mut()
-                    .take(worker_count)
-                    .zip(indexed.chunks(worker_chunk))
-                    .map(|(pool, chunk)| {
-                        let pipeline = pipeline.clone();
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(logical_position, index)| {
-                                    prepare_vision_sample(
-                                        config,
-                                        images,
-                                        &pipeline,
-                                        pool,
-                                        epoch,
-                                        logical_position,
-                                        index,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut output = Vec::with_capacity(indexed.len());
-                for handle in handles {
-                    output.extend(handle.join().map_err(|_| {
-                        Box::<dyn Error + Send + Sync>::from("vision data worker panicked")
-                    })??);
-                }
-                Ok(output)
-            })?;
-        prepared.sort_unstable_by_key(|(logical_position, _, _)| *logical_position);
-        let mut prepared = prepared.into_iter();
-        loop {
-            let chunk = prepared
-                .by_ref()
-                .take(self.config.batch_size)
-                .collect::<Vec<_>>();
-            if chunk.is_empty() {
-                break;
-            }
-            let (samples, metadata): (Vec<_>, Vec<_>) = chunk
-                .into_iter()
-                .map(|(_, sample, metadata)| (sample, metadata))
-                .unzip();
-            self.pending.push_back((samples, metadata));
-        }
+        let batches = prepare_window(
+            self.pools.iter_mut(),
+            &self.order[self.next_sample..end],
+            self.next_sample,
+            self.config.batch_size,
+            |pool, position, index| {
+                prepare_vision_sample(
+                    self.config,
+                    self.images,
+                    &self.pipeline,
+                    pool,
+                    self.epoch,
+                    position,
+                    index,
+                )
+            },
+        )?;
+        self.pending.extend(batches);
         self.next_sample = end;
         Ok(())
     }
@@ -629,7 +618,7 @@ fn prepare_vision_sample(
     epoch: u64,
     logical_position: usize,
     index: usize,
-) -> Result<(usize, FormattedDetectionSample, ImageMeta), Box<dyn Error + Send + Sync>> {
+) -> Result<(FormattedDetectionSample, ImageMeta), Box<dyn Error + Send + Sync>> {
     let primary = pool.load(index)?;
     let path_text = images[index].to_string_lossy().into_owned();
     let (sample, _) = pipeline.apply(
@@ -657,7 +646,7 @@ fn prepare_vision_sample(
         pad: geometry.pad,
         crowd: primary.crowd,
     };
-    Ok((logical_position, sample, metadata))
+    Ok((sample, metadata))
 }
 
 struct DetectionBatchSource<'a> {
@@ -695,12 +684,24 @@ impl EpochBatchSource<DetectionBatch> for DetectionBatchSource<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<DetectionBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl PrepareBatch<DetectionBatch> for DetectionBatchSource<'_> {
+    type Host = (FormattedDetectionBatch, Vec<ImageMeta>);
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         self.formatter
             .next_formatted()?
-            .map(|(samples, metadata)| {
-                FormattedDetectionBatch::collate(&samples)?.into_device(metadata, self.device)
-            })
+            .map(|(samples, metadata)| Ok((FormattedDetectionBatch::collate(&samples)?, metadata)))
             .transpose()
+    }
+
+    fn upload((batch, metadata): Self::Host, device: &Device) -> Result<DetectionBatch, String> {
+        batch.into_device(metadata, device)
     }
 }
 
@@ -740,10 +741,26 @@ impl EpochBatchSource<SegmentationBatch> for SegmentationBatchSource<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<SegmentationBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl PrepareBatch<SegmentationBatch> for SegmentationBatchSource<'_> {
+    type Host = (FormattedSegmentationBatch, Vec<ImageMeta>);
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         self.formatter
             .next_formatted()?
-            .map(|(samples, metadata)| segmentation_into_device(&samples, metadata, self.device))
+            .map(|(samples, metadata)| {
+                Ok((FormattedSegmentationBatch::collate(&samples)?, metadata))
+            })
             .transpose()
+    }
+
+    fn upload((batch, metadata): Self::Host, device: &Device) -> Result<SegmentationBatch, String> {
+        batch.into_device(metadata, device)
     }
 }
 
@@ -1719,7 +1736,7 @@ fn run_task<M, F, S, V>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: EpochBatchSource<M::Batch>,
+    S: PrepareBatch<M::Batch>,
     V: FnMut(M) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>,
 {
     if options.dry_run {
@@ -1934,7 +1951,7 @@ fn run_task_with_optimizer<M, F, S, V>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: EpochBatchSource<M::Batch>,
+    S: PrepareBatch<M::Batch>,
     V: FnMut(M) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>,
 {
     let (mut optimizer, external_weight_decay) = optimizer;
@@ -1952,17 +1969,22 @@ where
     }
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
-        let result = trainer.train_epoch(
-            model,
-            optimizer,
-            &mut batches,
-            external_weight_decay,
-            |current, _step| {
-                ema_model =
-                    crate::training::ema::update_model(ema_model.clone(), current, &mut ema_state)?;
-                Ok(())
-            },
-        );
+        let result = with_prefetch(&mut batches, options.device, |prefetched| {
+            trainer.train_epoch(
+                model,
+                optimizer,
+                prefetched,
+                external_weight_decay,
+                |current, _step| {
+                    ema_model = crate::training::ema::update_model(
+                        ema_model.clone(),
+                        current,
+                        &mut ema_state,
+                    )?;
+                    Ok(())
+                },
+            )
+        });
         if let Some(pending) = pending_checkpoint.take() {
             pending.finish()?;
         }
@@ -2141,7 +2163,7 @@ fn prepare_classification_sample(
     epoch: u64,
     logical_position: usize,
     index: usize,
-) -> Result<(usize, FormattedClassificationSample, ImageMeta), Box<dyn Error + Send + Sync>> {
+) -> Result<(FormattedClassificationSample, ImageMeta), Box<dyn Error + Send + Sync>> {
     let path = &images[index];
     let class_name = path
         .parent()
@@ -2186,7 +2208,7 @@ fn prepare_classification_sample(
         pad: [0.0, 0.0],
         crowd: Vec::new(),
     };
-    Ok((logical_position, sample, metadata))
+    Ok((sample, metadata))
 }
 
 fn build_yolox_validation_batches(

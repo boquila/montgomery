@@ -17,37 +17,49 @@ pub fn resize(
     if width == image.width() && height == image.height() {
         return Ok(image.clone());
     }
-    let mut out = ByteImage::filled(width, height, image.channels(), image.color(), 0);
-    for y in 0..height {
-        for x in 0..width {
-            match method {
-                Interpolation::Nearest => {
-                    let sx = ((x as f32 + 0.5) * image.width() as f32 / width as f32 - 0.5)
-                        .round()
-                        .clamp(0.0, (image.width() - 1) as f32)
-                        as usize;
-                    let sy = ((y as f32 + 0.5) * image.height() as f32 / height as f32 - 0.5)
-                        .round()
-                        .clamp(0.0, (image.height() - 1) as f32)
-                        as usize;
-                    out.pixel_mut(x, y).copy_from_slice(image.pixel(sx, sy));
+    let channels = image.channels();
+    let mut out = ByteImage::filled(width, height, channels, image.color(), 0);
+    let center =
+        |i: usize, src: usize, dst: usize| (i as f32 + 0.5) * src as f32 / dst as f32 - 0.5;
+    let rows = out.data_mut().chunks_exact_mut(width * channels);
+    match method {
+        Interpolation::Nearest => {
+            let nearest =
+                |i, src, dst| center(i, src, dst).round().clamp(0.0, (src - 1) as f32) as usize;
+            let columns: Vec<_> = (0..width)
+                .map(|x| nearest(x, image.width(), width) * channels)
+                .collect();
+            for (y, row) in rows.enumerate() {
+                let start = nearest(y, image.height(), height) * image.width() * channels;
+                let source = &image.data()[start..];
+                for (pixel, &x) in row.chunks_exact_mut(channels).zip(&columns) {
+                    pixel.copy_from_slice(&source[x..x + channels]);
                 }
-                Interpolation::Bilinear => {
-                    let fx = (x as f32 + 0.5) * image.width() as f32 / width as f32 - 0.5;
-                    let fy = (y as f32 + 0.5) * image.height() as f32 / height as f32 - 0.5;
-                    let x0 = fx.floor().clamp(0.0, (image.width() - 1) as f32) as usize;
-                    let y0 = fy.floor().clamp(0.0, (image.height() - 1) as f32) as usize;
-                    let x1 = (x0 + 1).min(image.width() - 1);
-                    let y1 = (y0 + 1).min(image.height() - 1);
-                    let wx = (fx - x0 as f32).clamp(0.0, 1.0);
-                    let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-                    for c in 0..image.channels() {
-                        let a = image.pixel(x0, y0)[c] as f32 * (1.0 - wx)
-                            + image.pixel(x1, y0)[c] as f32 * wx;
-                        let b = image.pixel(x0, y1)[c] as f32 * (1.0 - wx)
-                            + image.pixel(x1, y1)[c] as f32 * wx;
-                        out.pixel_mut(x, y)[c] =
-                            (a * (1.0 - wy) + b * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Interpolation::Bilinear => {
+            let span = |i, src, dst| {
+                let f = center(i, src, dst);
+                let lo = f.floor().clamp(0.0, (src - 1) as f32) as usize;
+                (lo, (lo + 1).min(src - 1), (f - lo as f32).clamp(0.0, 1.0))
+            };
+            let columns: Vec<_> = (0..width)
+                .map(|x| {
+                    let (lo, hi, w) = span(x, image.width(), width);
+                    (lo * channels, hi * channels, w)
+                })
+                .collect();
+            let stride = image.width() * channels;
+            for (y, row) in rows.enumerate() {
+                let (y0, y1, wy) = span(y, image.height(), height);
+                let top = &image.data()[y0 * stride..(y0 + 1) * stride];
+                let bottom = &image.data()[y1 * stride..(y1 + 1) * stride];
+                for (pixel, &(x0, x1, wx)) in row.chunks_exact_mut(channels).zip(&columns) {
+                    for (c, byte) in pixel.iter_mut().enumerate() {
+                        let a = f32::from(top[x0 + c]) * (1.0 - wx) + f32::from(top[x1 + c]) * wx;
+                        let b =
+                            f32::from(bottom[x0 + c]) * (1.0 - wx) + f32::from(bottom[x1 + c]) * wx;
+                        *byte = (a * (1.0 - wy) + b * wy).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }

@@ -551,14 +551,12 @@ fn to_normalized_chw(
             "normalization standard deviations must be positive",
         ));
     }
-    let mut out = vec![0.; image.data().len()];
-    for y in 0..image.height() {
-        for x in 0..image.width() {
-            for c in 0..3 {
-                out[(c * image.height() + y) * image.width() + x] =
-                    (image.pixel(x, y)[c] as f32 / 255. - mean[c]) / std[c];
-            }
-        }
+    let pixels = image.data().as_chunks::<3>().0;
+    let mut out = Vec::with_capacity(image.data().len());
+    for channel in 0..3 {
+        let values =
+            std::array::from_fn::<_, 256, _>(|v| (v as f32 / 255. - mean[channel]) / std[channel]);
+        out.extend(pixels.iter().map(|rgb| values[usize::from(rgb[channel])]));
     }
     Ok(out)
 }
