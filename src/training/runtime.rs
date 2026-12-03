@@ -2966,6 +2966,12 @@ where
                 .candidates
                 .sort_unstable_by(|a, b| b.bbox.confidence.total_cmp(&a.bbox.confidence));
             output.candidates.truncate(validation.max_detections);
+            let mut raster = crate::instance_mask::Raster::new(&output, image_width, image_height);
+            let prediction_grid = crate::instance_mask::SourceGrid::for_validation(
+                metadata,
+                image_width,
+                image_height,
+            );
             for candidate in &output.candidates {
                 let canvas_box = [
                     candidate.bbox.xmin,
@@ -2976,14 +2982,10 @@ where
                 let Some(bbox) = source_box(metadata, canvas_box) else {
                     continue;
                 };
-                let canvas_mask = crate::canvas_instance_mask(
-                    &output,
-                    candidate.anchor,
-                    image_width,
-                    image_height,
-                    canvas_box,
-                );
-                let source_mask = source_mask(metadata, &canvas_mask, image_width, image_height);
+                let Some(crop) = raster.render(&output, candidate.anchor, canvas_box) else {
+                    continue;
+                };
+                let source_mask = prediction_grid.project(crop).data;
                 if !source_mask.iter().any(|value| *value) {
                     continue;
                 }
@@ -3002,6 +3004,8 @@ where
                     },
                 );
             }
+            let target_grid =
+                crate::instance_mask::SourceGrid::for_validation(metadata, mask_width, mask_height);
             for (target, item) in batch.detection.targets[image].iter().enumerate() {
                 let Some(bbox) = source_box(
                     metadata,
@@ -3015,11 +3019,10 @@ where
                     continue;
                 };
                 let mask_start = (image * mask_count + target) * mask_height * mask_width;
-                let canvas_mask = masks[mask_start..mask_start + mask_height * mask_width]
-                    .iter()
-                    .map(|value| *value > 0.5)
-                    .collect::<Vec<_>>();
-                let mask = source_mask(metadata, &canvas_mask, mask_width, mask_height);
+                let mask = target_grid.project_target(
+                    &masks[mask_start..mask_start + mask_height * mask_width],
+                    mask_width,
+                );
                 box_targets.push(crate::training::metrics::detection::MetricTarget {
                     image_id: metadata.image_id.clone(),
                     class_id: item.class_id,
@@ -3050,35 +3053,6 @@ where
         )),
         mask_metrics: Some(mask_evaluator.finish()),
     })
-}
-
-fn source_mask(
-    metadata: &ImageMeta,
-    canvas_mask: &[bool],
-    mask_width: usize,
-    mask_height: usize,
-) -> Vec<bool> {
-    if canvas_mask.len() != mask_width * mask_height || mask_width == 0 || mask_height == 0 {
-        return Vec::new();
-    }
-    let [source_width, source_height] = metadata.source_size.map(|value| value as usize);
-    let canvas_width = metadata.canvas_size[0].max(1) as f32;
-    let canvas_height = metadata.canvas_size[1].max(1) as f32;
-    let mut output = vec![false; source_width * source_height];
-    for y in 0..source_height {
-        let canvas_y = y as f32 * metadata.scale[1] + metadata.pad[1];
-        let mask_y = (canvas_y * mask_height as f32 / canvas_height + 0.5)
-            .floor()
-            .clamp(0.0, mask_height.saturating_sub(1) as f32) as usize;
-        for x in 0..source_width {
-            let canvas_x = x as f32 * metadata.scale[0] + metadata.pad[0];
-            let mask_x = (canvas_x * mask_width as f32 / canvas_width + 0.5)
-                .floor()
-                .clamp(0.0, mask_width.saturating_sub(1) as f32) as usize;
-            output[y * source_width + x] = canvas_mask[mask_y * mask_width + mask_x];
-        }
-    }
-    output
 }
 
 fn source_box(

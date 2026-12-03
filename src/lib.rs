@@ -2015,9 +2015,6 @@ pub(crate) fn classic_mask_boxes(
         .collect()
 }
 
-#[cfg(feature = "training")]
-use instance_mask::canvas_instance_mask;
-
 impl<M: EndToEndDetector> EndToEndDetector for Box<M> {
     fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
         (**self).detect(input)

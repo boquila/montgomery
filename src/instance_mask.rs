@@ -144,13 +144,51 @@ impl SourceGrid {
                 })
                 .collect()
         };
-        let columns = axis(width, pad_x, canvas_width);
+        Self::from_axes(
+            axis(width, pad_x, canvas_width),
+            axis(height, pad_y, canvas_height),
+        )
+    }
+
+    fn from_axes(columns: Vec<usize>, rows: Vec<usize>) -> Self {
         let contiguous_columns = columns.windows(2).all(|p| p[0] + 1 == p[1]);
         Self {
             columns,
-            rows: axis(height, pad_y, canvas_height),
+            rows,
             contiguous_columns,
         }
+    }
+
+    #[cfg(feature = "training")]
+    pub(super) fn for_validation(
+        meta: &crate::training::data::sample::ImageMeta,
+        mask_width: usize,
+        mask_height: usize,
+    ) -> Self {
+        let axis = |dim: usize, mask: usize| {
+            (0..meta.source_size[dim])
+                .map(|pixel| {
+                    let canvas = pixel as f32 * meta.scale[dim] + meta.pad[dim];
+                    (canvas * mask as f32 / meta.canvas_size[dim].max(1) as f32 + 0.5)
+                        .floor()
+                        .clamp(0.0, mask.saturating_sub(1) as f32) as usize
+                })
+                .collect()
+        };
+        Self::from_axes(axis(0, mask_width), axis(1, mask_height))
+    }
+
+    #[cfg(feature = "training")]
+    pub(super) fn project_target(&self, mask: &[f32], stride: usize) -> Vec<bool> {
+        if mask.is_empty() || stride == 0 {
+            return Vec::new();
+        }
+        let mut pixels = Vec::with_capacity(self.columns.len() * self.rows.len());
+        for &y in &self.rows {
+            let row = &mask[y * stride..(y + 1) * stride];
+            pixels.extend(self.columns.iter().map(|&x| row[x] > 0.5));
+        }
+        pixels
     }
 
     pub(super) fn project(&self, crop: Crop<'_>) -> InstanceMask {
@@ -185,29 +223,53 @@ impl SourceGrid {
     }
 }
 
-#[cfg(feature = "training")]
-pub(crate) fn canvas_instance_mask(
-    output: &SegmentationOutputCpu,
-    anchor: usize,
-    width: usize,
-    height: usize,
-    bbox: [f32; 4],
-) -> Vec<bool> {
-    let mut raster = Raster::new(output, width, height);
-    let mut canvas = vec![false; width * height];
-    if let Some(crop) = raster.render(output, anchor, bbox) {
-        for (i, row) in crop.pixels.chunks_exact(crop.width).enumerate() {
-            let start = (i + crop.top) * width + crop.left;
-            canvas[start..start + crop.width].copy_from_slice(row);
-        }
-    }
-    canvas
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::DynamicImage;
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn validation_grid_matches_nearest_sampling_at_both_mask_resolutions() {
+        let meta = crate::training::data::sample::ImageMeta {
+            image_id: "example".into(),
+            source_size: [13, 9],
+            canvas_size: [19, 17],
+            scale: [1.18, 1.49],
+            pad: [1.0, 2.0],
+            crowd: Vec::new(),
+        };
+        for (width, height) in [(19, 17), (5, 4)] {
+            let mask = (0..width * height)
+                .map(|i| (i % 7) as f32 / 6.0)
+                .collect::<Vec<_>>();
+            let bits = mask.iter().map(|&v| v > 0.5).collect::<Vec<_>>();
+            let reference = (0..9)
+                .flat_map(|y| (0..13).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let i = (((x as f32 * 1.18 + 1.0) * width as f32 / 19.0 + 0.5).floor()
+                        as usize)
+                        .min(width - 1);
+                    let j = (((y as f32 * 1.49 + 2.0) * height as f32 / 17.0 + 0.5).floor()
+                        as usize)
+                        .min(height - 1);
+                    bits[j * width + i]
+                })
+                .collect::<Vec<_>>();
+            let grid = SourceGrid::for_validation(&meta, width, height);
+            assert_eq!(grid.project_target(&mask, width), reference);
+            assert_eq!(
+                grid.project(Crop {
+                    left: 0,
+                    top: 0,
+                    width,
+                    pixels: &bits
+                })
+                .data,
+                reference
+            );
+        }
+    }
 
     // Independent full-canvas oracle: accumulate every prototype pixel, threshold on the
     // canvas, then project its boolean pixels to the source with the original nearest map.
