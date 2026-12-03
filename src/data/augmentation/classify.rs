@@ -60,8 +60,11 @@ impl ClassificationPipeline {
         trace: Option<&mut AugmentationTrace>,
     ) -> Result<FormattedClassificationSample, AugmentationError> {
         Ok(FormattedClassificationSample {
-            image_chw_f32: self
-                .apply_pixels(image, key, trace, |image| self.normalized_chw(image))?,
+            image_chw_f32: self.apply_pixels(image, key, trace, |image| {
+                let mut out = vec![0.; image.data().len()];
+                self.write_normalized_chw(image, &mut out)?;
+                Ok(out)
+            })?,
             image_shape: self.image_shape(),
             class_id,
         })
@@ -72,7 +75,11 @@ impl ClassificationPipeline {
         [3, side, side]
     }
 
-    pub(crate) fn normalized_chw(&self, image: ByteImage) -> Result<Vec<f32>, AugmentationError> {
+    pub(crate) fn write_normalized_chw(
+        &self,
+        image: ByteImage,
+        out: &mut [f32],
+    ) -> Result<(), AugmentationError> {
         let config = &self.config.config;
         let (mean, std) = (config.classification_mean, config.classification_std);
         if std.iter().any(|v| *v <= 0. || !v.is_finite()) {
@@ -81,24 +88,28 @@ impl ClassificationPipeline {
             ));
         }
         let pixels = image.data().as_chunks::<3>().0;
-        let mut out = Vec::with_capacity(image.data().len());
-        for channel in 0..3 {
+        if out.len() != image.data().len() {
+            return Err(AugmentationError::new("batch slot and image sizes differ"));
+        }
+        for (channel, plane) in out.chunks_exact_mut(pixels.len()).enumerate() {
             let values = std::array::from_fn::<_, 256, _>(|v| {
                 (v as f32 / 255. - mean[channel]) / std[channel]
             });
-            out.extend(pixels.iter().map(|rgb| values[usize::from(rgb[channel])]));
+            for (dst, rgb) in plane.iter_mut().zip(pixels) {
+                *dst = values[usize::from(rgb[channel])];
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Apply random erasing after formatting so its fill is zero in the chosen representation.
-    pub(crate) fn apply_pixels<T: Copy + Default>(
+    pub(crate) fn apply_pixels<T: Copy + Default, P: AsMut<[T]>>(
         &self,
         mut image: ByteImage,
         key: SeedKey<'_>,
         mut trace: Option<&mut AugmentationTrace>,
-        format: impl FnOnce(ByteImage) -> Result<Vec<T>, AugmentationError>,
-    ) -> Result<Vec<T>, AugmentationError> {
+        format: impl FnOnce(ByteImage) -> Result<P, AugmentationError>,
+    ) -> Result<P, AugmentationError> {
         if image.channels() != 3 {
             return Err(AugmentationError::new(
                 "classification requires a three-channel image",
@@ -228,7 +239,7 @@ impl ClassificationPipeline {
         let erase_gate = self.config.training && rng.gate(self.config.config.erasing);
         let erased = if erase_gate {
             random_erasing(
-                &mut chw,
+                chw.as_mut(),
                 [3, side, side],
                 &mut rng,
                 [0.02, 0.33],

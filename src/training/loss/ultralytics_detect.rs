@@ -76,10 +76,47 @@ pub fn dfl_loss(logits: &[f32], distance: f32) -> Result<f32, &'static str> {
     Ok(-log_prob[left] * left_weight - log_prob[right] * right_weight)
 }
 
+#[derive(Debug)]
 struct AnchorGeometry {
+    levels: Vec<FeatureLevelLayout>,
+    device: Device,
     anchors: Arc<[AnchorPoint]>,
     anchor_tensor: Tensor<3>,
     stride_tensor: Tensor<3>,
+}
+
+/// The current feature grid, shared by both heads and successive batches of the same size.
+#[derive(Debug, Default)]
+pub struct AnchorCache(Option<AnchorGeometry>);
+
+impl AnchorCache {
+    fn get(&mut self, levels: &[FeatureLevelLayout], device: &Device) -> &AnchorGeometry {
+        if self.0.as_ref().is_none_or(|grid| {
+            grid.levels != levels
+                || grid.device != *device
+                || grid.device.gradient_checkpointing_strategy()
+                    != device.gradient_checkpointing_strategy()
+        }) {
+            let anchors = make_anchors(levels);
+            let count = anchors.len();
+            let mut xy = Vec::with_capacity(count * 2);
+            let mut strides = Vec::with_capacity(count);
+            for anchor in &anchors {
+                xy.extend(anchor.grid_xy);
+                strides.push(anchor.stride);
+            }
+            self.0 = Some(AnchorGeometry {
+                levels: levels.to_vec(),
+                device: device.clone(),
+                anchors: anchors.into(),
+                anchor_tensor: Tensor::<2>::from_data(TensorData::new(xy, [count, 2]), device)
+                    .unsqueeze(),
+                stride_tensor: Tensor::<2>::from_data(TensorData::new(strides, [count, 1]), device)
+                    .unsqueeze(),
+            });
+        }
+        self.0.as_ref().expect("initialized anchor grid")
+    }
 }
 
 struct PreparedDetectionLoss {
@@ -87,7 +124,6 @@ struct PreparedDetectionLoss {
     raw_scores: Tensor<3>,
     decoded: Tensor<3>,
     anchors: Arc<[AnchorPoint]>,
-    anchor_tensor: Tensor<3>,
     stride_tensor: Tensor<3>,
     device: Device,
     batch: usize,
@@ -113,22 +149,9 @@ fn read_assignments<const N: usize>(
     heads: [&PreparedDetectionLoss; N],
     class_ids: &[Vec<usize>],
 ) -> Result<[(TensorData, TensorData); N], &'static str> {
-    // Each selected (image, class) row contains every anchor score for that image and class.
-    let rows: Vec<i64> = class_ids
-        .iter()
-        .enumerate()
-        .flat_map(|(image, ids)| ids.iter().flat_map(move |&id| [image as i64, id as i64]))
-        .collect();
-    let count = rows.len() / 2;
-    let mut transaction = Transaction::default();
     for head in heads {
-        transaction =
-            transaction.register(head.decoded.clone().detach() * head.stride_tensor.clone());
         if head.classes == 0 {
             return Err("prediction class count must be positive");
-        }
-        if count == 0 {
-            continue;
         }
         if class_ids
             .iter()
@@ -136,26 +159,61 @@ fn read_assignments<const N: usize>(
         {
             return Err("ground-truth class outside prediction channels");
         }
+    }
+    let count = class_ids.iter().map(Vec::len).sum::<usize>();
+    if count == 0 {
+        return Ok(std::array::from_fn(|_| {
+            let empty = || TensorData::new(Vec::<f32>::new(), [0]);
+            (empty(), empty())
+        }));
+    }
+    let device = &heads[0].device;
+    let active_count = class_ids.iter().filter(|ids| !ids.is_empty()).count();
+    let active_images = (active_count < class_ids.len()).then(|| {
+        let images = class_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, ids)| !ids.is_empty())
+            .map(|(image, _)| image as i64)
+            .collect();
+        Tensor::<1, Int>::from_data(TensorData::new(images, [active_count]), device)
+    });
+    let rows = heads
+        .iter()
+        .any(|head| count != head.batch * head.classes)
+        .then(|| {
+            let rows = class_ids
+                .iter()
+                .enumerate()
+                .flat_map(|(image, ids)| ids.iter().flat_map(move |&id| [image as i64, id as i64]))
+                .collect();
+            Tensor::<2, Int>::from_data(TensorData::new(rows, [count, 2]), device)
+        });
+    let mut transaction = Transaction::default();
+    for head in heads {
+        let mut boxes = head.decoded.clone().detach();
+        if let Some(images) = &active_images {
+            boxes = boxes.select(0, images.clone().to_device(&head.device));
+        }
+        transaction = transaction.register(boxes * head.stride_tensor.clone());
         let scores = head.raw_scores.clone().detach();
         transaction = if count == head.batch * head.classes {
             transaction.register(activation::sigmoid(scores))
         } else {
-            let indices = Tensor::<2, Int>::from_data(
-                TensorData::new(rows.clone(), [count, 2]),
-                &head.device,
-            );
+            let indices = rows
+                .as_ref()
+                .expect("selected class rows")
+                .clone()
+                .to_device(&head.device);
             transaction.register(activation::sigmoid(scores.gather_nd::<2, 2>(indices)))
         };
     }
     let mut data = transaction.execute().into_iter();
     Ok(std::array::from_fn(|_| {
-        let boxes = data.next().expect("registered assignment boxes");
-        let scores = if count == 0 {
-            TensorData::new(Vec::<f32>::new(), [0])
-        } else {
-            data.next().expect("registered assignment scores")
-        };
-        (boxes, scores)
+        (
+            data.next().expect("registered boxes"),
+            data.next().expect("registered scores"),
+        )
     }))
 }
 
@@ -165,7 +223,7 @@ fn prepare_detection_loss(
     levels: &[FeatureLevelLayout],
     target_batch: usize,
     config: DetectionLossConfig,
-    shared_geometry: Option<AnchorGeometry>,
+    cache: &mut AnchorCache,
 ) -> Result<PreparedDetectionLoss, &'static str> {
     let profile_started =
         std::env::var_os("MONTGOMERY_PROFILE_TAL").map(|_| std::time::Instant::now());
@@ -181,39 +239,15 @@ fn prepare_detection_loss(
         return Err("invalid modern detection prediction/configuration shapes");
     }
     let device = raw_boxes.device();
-    let geometry = if let Some(shared) = shared_geometry {
-        if shared.anchors.len() != anchor_count {
-            return Err("shared feature-level geometry does not match prediction anchors");
-        }
-        shared
-    } else {
-        let anchors = Arc::<[AnchorPoint]>::from(make_anchors(levels));
-        if anchors.len() != anchor_count {
-            return Err("feature-level layout does not match prediction anchors");
-        }
-        let mut anchor_xy = Vec::with_capacity(anchor_count * 2);
-        let mut stride_values = Vec::with_capacity(anchor_count);
-        for anchor in anchors.iter() {
-            anchor_xy.extend(anchor.grid_xy);
-            stride_values.push(anchor.stride);
-        }
-        let anchor_tensor =
-            Tensor::<2>::from_data(TensorData::new(anchor_xy, [anchor_count, 2]), &device)
-                .unsqueeze::<3>();
-        let stride_tensor =
-            Tensor::<2>::from_data(TensorData::new(stride_values, [anchor_count, 1]), &device)
-                .unsqueeze::<3>();
-        AnchorGeometry {
-            anchors,
-            anchor_tensor,
-            stride_tensor,
-        }
-    };
-    let AnchorGeometry {
-        anchors,
-        anchor_tensor,
-        stride_tensor,
-    } = geometry;
+    if levels
+        .iter()
+        .map(|level| level.height * level.width)
+        .sum::<usize>()
+        != anchor_count
+    {
+        return Err("feature-level layout does not match prediction anchors");
+    }
+    let grid = cache.get(levels, &device);
     let distances = if config.reg_max > 1 {
         let projection = Tensor::<4>::from_data(
             TensorData::new(
@@ -238,8 +272,8 @@ fn prepare_detection_loss(
     let right_bottom = distances.slice([0..batch, 0..anchor_count, 2..4]);
     let decoded = Tensor::cat(
         vec![
-            anchor_tensor.clone() - left_top,
-            anchor_tensor.clone() + right_bottom,
+            grid.anchor_tensor.clone() - left_top,
+            grid.anchor_tensor.clone() + right_bottom,
         ],
         2,
     );
@@ -247,9 +281,8 @@ fn prepare_detection_loss(
         raw_boxes,
         raw_scores,
         decoded,
-        anchors,
-        anchor_tensor,
-        stride_tensor,
+        anchors: grid.anchors.clone(),
+        stride_tensor: grid.stride_tensor.clone(),
         device,
         batch,
         classes,
@@ -291,6 +324,16 @@ pub fn tensor_dual_loss_with_matches(
     levels: &[FeatureLevelLayout],
     targets: &[Vec<TalGroundTruth>],
 ) -> Result<(DetectionLossWithMatches, DetectionLossWithMatches), &'static str> {
+    dual_loss_with_matches(&mut AnchorCache::default(), many, one, levels, targets)
+}
+
+pub(crate) fn dual_loss_with_matches(
+    cache: &mut AnchorCache,
+    many: (Tensor<3>, Tensor<3>, DetectionLossConfig),
+    one: (Tensor<3>, Tensor<3>, DetectionLossConfig),
+    levels: &[FeatureLevelLayout],
+    targets: &[Vec<TalGroundTruth>],
+) -> Result<(DetectionLossWithMatches, DetectionLossWithMatches), &'static str> {
     let (many_boxes, many_scores, many_config) = many;
     let (one_boxes, one_scores, one_config) = one;
     let many = prepare_detection_loss(
@@ -299,20 +342,15 @@ pub fn tensor_dual_loss_with_matches(
         levels,
         targets.len(),
         many_config,
-        None,
+        cache,
     )?;
-    let shared_geometry = AnchorGeometry {
-        anchors: many.anchors.clone(),
-        anchor_tensor: many.anchor_tensor.clone(),
-        stride_tensor: many.stride_tensor.clone(),
-    };
     let one = prepare_detection_loss(
         one_boxes,
         one_scores,
         levels,
         targets.len(),
         one_config,
-        Some(shared_geometry),
+        cache,
     )?;
     let profile_started = many.profile_started;
     let class_ids = target_class_ids(targets);
@@ -332,8 +370,26 @@ pub fn tensor_loss_with_matches(
     targets: &[Vec<TalGroundTruth>],
     config: DetectionLossConfig,
 ) -> Result<DetectionLossWithMatches, &'static str> {
+    loss_with_matches(
+        &mut AnchorCache::default(),
+        raw_boxes,
+        raw_scores,
+        levels,
+        targets,
+        config,
+    )
+}
+
+pub(crate) fn loss_with_matches(
+    cache: &mut AnchorCache,
+    raw_boxes: Tensor<3>,
+    raw_scores: Tensor<3>,
+    levels: &[FeatureLevelLayout],
+    targets: &[Vec<TalGroundTruth>],
+    config: DetectionLossConfig,
+) -> Result<DetectionLossWithMatches, &'static str> {
     let prepared =
-        prepare_detection_loss(raw_boxes, raw_scores, levels, targets.len(), config, None)?;
+        prepare_detection_loss(raw_boxes, raw_scores, levels, targets.len(), config, cache)?;
     let profile_started = prepared.profile_started;
     let class_ids = target_class_ids(targets);
     let [data] = read_assignments([&prepared], &class_ids)?;
@@ -375,20 +431,21 @@ fn finish_prepared_detection_loss(
     let mut dfl_distribution = Vec::new();
     let mut target_count = 0;
     let mut mask_matches = Vec::new();
+    let mut remaining_boxes = decoded_host;
     let mut remaining_scores = score_host;
     for (image, image_targets) in targets.iter().enumerate().take(batch) {
+        if image_targets.is_empty() {
+            continue;
+        }
         target_count += image_targets.len();
-        let box_start = image * anchor_count * 4;
+        let (boxes, rest) = remaining_boxes.split_at(anchor_count * 4);
+        remaining_boxes = rest;
         let ids = &class_ids[image];
         let (scores, rest) = remaining_scores.split_at(anchor_count * ids.len());
         remaining_scores = rest;
         // DFL-free YOLO26 distances are raw signed outputs. Early in fine-tuning they can decode
         // to inverted edges; those predictions have zero overlap and remain valid candidates.
-        let predictions = TalPredictions::for_target_classes(
-            &decoded_host[box_start..box_start + anchor_count * 4],
-            scores,
-            ids,
-        )?;
+        let predictions = TalPredictions::for_target_classes(boxes, scores, ids)?;
         let matches = if config.one_to_one && config.top_k > 1 {
             assign_one_to_one(image_targets, predictions, &anchors, config.top_k)?
         } else {
@@ -614,6 +671,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn anchor_cache_keys_on_layout_and_autodiff_context() {
+        let device = Device::flex();
+        let mut cache = AnchorCache::default();
+        let level = FeatureLevelLayout {
+            height: 1,
+            width: 4,
+            stride: 8,
+        };
+        let first = cache.get(&[level], &device).anchors.clone();
+        assert!(Arc::ptr_eq(&first, &cache.get(&[level], &device).anchors));
+        let square = FeatureLevelLayout {
+            height: 2,
+            width: 2,
+            ..level
+        };
+        let replaced = cache.get(&[square], &device).anchors.clone();
+        assert_eq!(replaced.as_ref(), make_anchors(&[square]));
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        let wide_stride = FeatureLevelLayout {
+            stride: 16,
+            ..square
+        };
+        let replaced = cache.get(&[wide_stride], &device).anchors.clone();
+        assert_eq!(replaced[0].stride, 16.);
+        assert!(!Arc::ptr_eq(
+            &replaced,
+            &cache.get(&[wide_stride], &device.autodiff()).anchors
+        ));
+    }
+
+    #[test]
     fn target_class_readback_matches_full_scores_and_assignments() {
         let device = Device::flex();
         let [batch, classes, anchors] = [2, 6, 4];
@@ -651,7 +739,7 @@ mod tests {
             &levels,
             batch,
             DetectionLossConfig::direct([1, anchors], 2),
-            None,
+            &mut AnchorCache::default(),
         )
         .unwrap();
         let bbox = crate::training::geometry::BoxXyxy::new([0., 0., 4., 1.]).unwrap();
@@ -678,9 +766,18 @@ mod tests {
                 scores.len(),
                 anchors * ids.iter().map(Vec::len).sum::<usize>()
             );
+            assert_eq!(
+                boxes.len(),
+                anchors * 4 * targets.iter().filter(|image| !image.is_empty()).count()
+            );
+            let mut remaining_boxes = boxes.chunks_exact(anchors * 4);
             let mut remaining_scores = scores;
             for (image, targets) in targets.iter().enumerate() {
-                let boxes = &boxes[image * anchors * 4..(image + 1) * anchors * 4];
+                if targets.is_empty() {
+                    continue;
+                }
+                let boxes = remaining_boxes.next().unwrap();
+                assert_eq!(boxes, &[0., 0., 4., 1.].repeat(anchors));
                 let dense = &full[image * anchors * classes..(image + 1) * anchors * classes];
                 let ids = &ids[image];
                 let (compact, rest) = remaining_scores.split_at(anchors * ids.len());

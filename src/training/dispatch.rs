@@ -196,11 +196,12 @@ impl TrainableTask for Yolov3Tiny {
     fn forward_loss(
         &self,
         batch: &Self::Batch,
-        _context: LossContext,
+        context: LossContext,
     ) -> Result<crate::training::loss::common::LossOutput, String> {
         let [_, _, height, width] = batch.images.dims();
         let output = self.forward_train(batch.images.clone());
-        ultralytics_detect::tensor_loss(
+        ultralytics_detect::loss_with_matches(
+            context.anchors,
             output.boxes,
             output.scores,
             &[
@@ -218,6 +219,7 @@ impl TrainableTask for Yolov3Tiny {
             detection_targets(batch)?,
             ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
         )
+        .map(|(loss, _)| loss)
         .map_err(str::to_string)
     }
 }
@@ -229,11 +231,12 @@ macro_rules! yolo11_detect_task {
             fn forward_loss(
                 &self,
                 batch: &Self::Batch,
-                _context: LossContext,
+                context: LossContext,
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.images.dims();
                 let output = self.forward_train(batch.images.clone());
-                ultralytics_detect::tensor_loss(
+                ultralytics_detect::loss_with_matches(
+            context.anchors,
                     output.boxes,
                     output.scores,
                     &[
@@ -244,7 +247,7 @@ macro_rules! yolo11_detect_task {
                     detection_targets(batch)?,
                     ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
                 )
-                .map_err(str::to_string)
+                .map(|(loss, _)| loss).map_err(str::to_string)
             }
         }
     )+ };
@@ -320,7 +323,8 @@ macro_rules! dual_detect_task {
                     FeatureLevelLayout { height: height / 32, width: width / 32, stride: 32 },
                 ];
                 let targets = detection_targets(batch)?;
-                let (one_to_many, one_to_one) = ultralytics_detect::tensor_dual_loss(
+                let ((one_to_many, _), (one_to_one, _)) = ultralytics_detect::dual_loss_with_matches(
+                    context.anchors,
                     (
                         output.one_to_many.boxes,
                         output.one_to_many.scores,
@@ -355,11 +359,12 @@ macro_rules! yolo11_segment_task {
             fn forward_loss(
                 &self,
                 batch: &Self::Batch,
-                _context: LossContext,
+                context: LossContext,
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.detection.images.dims();
                 let output = self.forward_train(batch.detection.images.clone());
-                let (mut detection, matches) = ultralytics_detect::tensor_loss_with_matches(
+                let (mut detection, matches) = ultralytics_detect::loss_with_matches(
+                    context.anchors,
                     output.detection.boxes,
                     output.detection.scores,
                     &[
@@ -410,7 +415,8 @@ macro_rules! yolo26_segment_task {
                 ];
                 let targets = detection_targets(&batch.detection)?;
                 let ((mut many, many_matches), (mut one, one_matches)) =
-                    ultralytics_detect::tensor_dual_loss_with_matches(
+                    ultralytics_detect::dual_loss_with_matches(
+                        context.anchors,
                     (
                         output.detection.one_to_many.boxes,
                         output.detection.one_to_many.scores,

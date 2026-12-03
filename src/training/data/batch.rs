@@ -16,6 +16,18 @@ pub struct FormattedDetectionBatch {
 
 impl FormattedDetectionBatch {
     pub fn collate(samples: &[FormattedDetectionSample]) -> Result<Self, String> {
+        let mut pixels =
+            Vec::with_capacity(samples.iter().map(|sample| sample.image_chw_u8.len()).sum());
+        for sample in samples {
+            pixels.extend_from_slice(&sample.image_chw_u8);
+        }
+        Self::with_pixels(samples, pixels)
+    }
+
+    pub(crate) fn with_pixels<P>(
+        samples: &[FormattedDetectionSample<P>],
+        pixels: Vec<u8>,
+    ) -> Result<Self, String> {
         let first = samples
             .first()
             .ok_or_else(|| "cannot collate an empty batch".to_string())?;
@@ -23,18 +35,16 @@ impl FormattedDetectionBatch {
             return Err("formatted images have incompatible shapes".into());
         }
         let [channels, height, width] = first.image_shape;
-        let mut images = Vec::with_capacity(samples.len() * channels * height * width);
         let mut batch_indexes = Vec::new();
         let mut classes = Vec::new();
         let mut boxes = Vec::new();
         for (batch_index, sample) in samples.iter().enumerate() {
-            images.extend_from_slice(&sample.image_chw_u8);
             batch_indexes.extend(std::iter::repeat_n(batch_index, sample.classes.len()));
             classes.extend_from_slice(&sample.classes);
             boxes.extend_from_slice(&sample.boxes_xywh_normalized);
         }
         Ok(Self {
-            images_nchw_u8: images,
+            images_nchw_u8: pixels,
             image_shape: [samples.len(), channels, height, width],
             batch_indexes,
             classes,
@@ -301,9 +311,15 @@ pub(crate) struct FormattedSegmentationBatch {
 
 impl FormattedSegmentationBatch {
     pub(crate) fn collate(samples: &[FormattedDetectionSample]) -> Result<Self, String> {
+        Self::with_detection(samples, FormattedDetectionBatch::collate(samples)?)
+    }
+
+    pub(crate) fn with_detection<P>(
+        samples: &[FormattedDetectionSample<P>],
+        formatted: FormattedDetectionBatch,
+    ) -> Result<Self, String> {
         use crate::data::augmentation::MaskTargets;
 
-        let formatted = FormattedDetectionBatch::collate(samples)?;
         let batch = samples.len();
         let max_objects = samples
             .iter()

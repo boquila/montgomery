@@ -92,30 +92,62 @@ fn prefetch_sample_capacity(batch_size: usize, prefetch: usize) -> usize {
     batch_size.saturating_mul(prefetch).max(1)
 }
 
-type SampleBatch<T> = (Vec<T>, Vec<ImageMeta>);
+struct HostBatch<P, T> {
+    pixels: Vec<P>,
+    samples: Vec<T>,
+    metadata: Vec<ImageMeta>,
+}
 
-/// Each worker owns a contiguous part of the permutation. Joining in that same order
-/// preserves both the seed's logical position and the order seen by the optimizer.
-fn prepare_window<W: Send, T: Send>(
+/// Workers write disjoint image slots in the final batch allocation. Joining in permutation
+/// order preserves the logical seed positions and the order seen by the optimizer.
+fn prepare_window<W: Send, P: Default + Clone + Send, T: Send>(
     workers: impl ExactSizeIterator<Item = W>,
     indices: &[usize],
     start: usize,
     batch_size: usize,
-    prepare: impl Fn(&mut W, usize, usize) -> Result<(T, ImageMeta), Box<dyn Error + Send + Sync>>
+    image_shape: [usize; 3],
+    prepare: impl Fn(
+        &mut W,
+        usize,
+        usize,
+        &mut [P],
+    ) -> Result<(T, ImageMeta), Box<dyn Error + Send + Sync>>
     + Sync,
-) -> Result<Vec<SampleBatch<T>>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<HostBatch<P, T>>, Box<dyn Error + Send + Sync>> {
+    let image_len = image_shape
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .filter(|&len| len > 0)
+        .ok_or("invalid batch image shape")?;
     let chunk_size = indices.len().div_ceil(workers.len()).max(1);
+    let mut buffers: Vec<_> = indices
+        .chunks(batch_size)
+        .map(|batch| {
+            let len = batch
+                .len()
+                .checked_mul(image_len)
+                .ok_or("batch size overflow")?;
+            Ok(vec![P::default(); len])
+        })
+        .collect::<Result<_, &'static str>>()?;
+    let mut slots: Vec<_> = buffers
+        .iter_mut()
+        .flat_map(|buffer| buffer.chunks_exact_mut(image_len))
+        .collect();
     let mut samples = std::thread::scope(|scope| {
         let prepare = &prepare;
         let handles: Vec<_> = workers
-            .zip(indices.chunks(chunk_size))
+            .zip(indices.chunks(chunk_size).zip(slots.chunks_mut(chunk_size)))
             .enumerate()
-            .map(|(i, (mut worker, chunk))| {
+            .map(|(i, (mut worker, (chunk, slots)))| {
                 scope.spawn(move || {
                     chunk
                         .iter()
+                        .zip(slots)
                         .enumerate()
-                        .map(|(j, &index)| prepare(&mut worker, start + i * chunk_size + j, index))
+                        .map(|(j, (&index, slot))| {
+                            prepare(&mut worker, start + i * chunk_size + j, index, slot)
+                        })
                         .collect::<Result<Vec<_>, _>>()
                 })
             })
@@ -131,10 +163,17 @@ fn prepare_window<W: Send, T: Send>(
         Ok::<_, Box<dyn Error + Send + Sync>>(ordered)
     })?
     .into_iter();
-    Ok(std::iter::from_fn(move || {
-        (samples.len() != 0).then(|| samples.by_ref().take(batch_size).unzip())
-    })
-    .collect())
+    Ok(buffers
+        .into_iter()
+        .map(|pixels| {
+            let (samples, metadata) = samples.by_ref().take(batch_size).unzip();
+            HostBatch {
+                pixels,
+                samples,
+                metadata,
+            }
+        })
+        .collect())
 }
 
 struct HostClassificationBatch {
@@ -188,15 +227,16 @@ impl<'a> ClassificationBatchSource<'a> {
     fn refill(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let aug = &self.config.augmentation;
         if aug.classification_mean == [0.; 3] && aug.classification_std == [1.; 3] {
-            self.refill_with(|_, image| Ok(image.into_chw(false)))
+            self.refill_with(|_, image, out| image.write_chw(false, out))
         } else {
-            self.refill_with(ClassificationPipeline::normalized_chw)
+            self.refill_with(ClassificationPipeline::write_normalized_chw)
         }
     }
 
-    fn refill_with<T: Element>(
+    fn refill_with<T: Element + Default>(
         &mut self,
-        format: impl Fn(&ClassificationPipeline, ByteImage) -> Result<Vec<T>, AugmentationError> + Sync,
+        format: impl Fn(&ClassificationPipeline, ByteImage, &mut [T]) -> Result<(), AugmentationError>
+        + Sync,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if self.next_sample >= self.order.len() {
             return Ok(());
@@ -207,12 +247,14 @@ impl<'a> ClassificationBatchSource<'a> {
             .saturating_add(sample_count)
             .min(self.order.len());
         let workers = self.config.workers.min(end - self.next_sample);
+        let [channels, height, width] = self.pipeline.image_shape();
         let batches = prepare_window(
             std::iter::repeat_n((), workers),
             &self.order[self.next_sample..end],
             self.next_sample,
             self.config.batch_size,
-            |_, position, index| {
+            [channels, height, width],
+            |_, position, index, slot| {
                 let (image, class_id, metadata) =
                     load_classification_image(self.config, &self.labels, &self.images[index])?;
                 let key = SeedKey {
@@ -223,23 +265,22 @@ impl<'a> ClassificationBatchSource<'a> {
                     rank: 0,
                     path: &metadata.image_id,
                 };
-                let pixels = self
-                    .pipeline
-                    .apply_pixels(image, key, None, |image| format(&self.pipeline, image))?;
-                Ok(((pixels, class_id), metadata))
+                self.pipeline.apply_pixels(image, key, None, |image| {
+                    format(&self.pipeline, image, slot)?;
+                    Ok(slot)
+                })?;
+                Ok((class_id, metadata))
             },
         )?;
-        for (samples, metadata) in batches {
-            let [channels, height, width] = self.pipeline.image_shape();
-            let shape = [samples.len(), channels, height, width];
-            let mut images = Vec::with_capacity(shape.iter().product());
-            let mut classes = Vec::with_capacity(samples.len());
-            for (pixels, class_id) in samples {
-                images.extend_from_slice(&pixels);
-                classes.push(class_id);
-            }
+        for HostBatch {
+            pixels,
+            samples: classes,
+            metadata,
+        } in batches
+        {
+            let shape = [classes.len(), channels, height, width];
             self.pending.push_back(HostClassificationBatch {
-                images: TensorData::new(images, shape),
+                images: TensorData::new(pixels, shape),
                 classes,
                 metadata,
             });
@@ -553,7 +594,7 @@ struct VisionEpochFormatter<'a> {
     pending: VecDeque<FormattedVisionBatch>,
 }
 
-type FormattedVisionBatch = SampleBatch<FormattedDetectionSample>;
+type FormattedVisionBatch = HostBatch<u8, FormattedDetectionSample<()>>;
 
 impl<'a> VisionEpochFormatter<'a> {
     fn new(
@@ -639,26 +680,35 @@ impl<'a> VisionEpochFormatter<'a> {
         if self.next_sample == end {
             return Ok(());
         }
+        let side = if self.pipeline.is_some() {
+            self.config.augmentation.imgsz
+        } else {
+            self.config.model.input_size[0]
+        };
         let batches = prepare_window(
             self.pools.iter_mut(),
             &self.order[self.next_sample..end],
             self.next_sample,
             self.config.batch_size,
-            |pool, position, index| {
+            [3, side, side],
+            |pool, position, index, slot| {
                 let Some(pipeline) = &self.pipeline else {
-                    return prepare_yolox_validation_sample(
-                        pool.loader.load(index)?,
-                        self.config.model.input_size[0],
-                    );
+                    return prepare_yolox_validation_sample(pool.loader.load(index)?, side, slot);
                 };
+                let path = self.images[index].to_string_lossy();
                 prepare_vision_sample(
-                    self.config,
-                    self.images,
                     pipeline,
                     pool,
-                    self.epoch,
-                    position,
+                    SeedKey {
+                        run_seed: self.config.seed,
+                        epoch: self.epoch,
+                        logical_position: position as u64,
+                        sample_index: index as u64,
+                        rank: 0,
+                        path: &path,
+                    },
                     index,
+                    slot,
                 )
             },
         )?;
@@ -669,32 +719,21 @@ impl<'a> VisionEpochFormatter<'a> {
 }
 
 fn prepare_vision_sample(
-    config: &TrainingConfig,
-    images: &[PathBuf],
     pipeline: &AugmentationPipeline,
     pool: &mut LazyPartnerPool<'_>,
-    epoch: u64,
-    logical_position: usize,
+    key: SeedKey<'_>,
     index: usize,
-) -> Result<(FormattedDetectionSample, ImageMeta), Box<dyn Error + Send + Sync>> {
+    slot: &mut [u8],
+) -> Result<(FormattedDetectionSample<()>, ImageMeta), Box<dyn Error + Send + Sync>> {
     let primary = pool.load(index)?;
-    let path_text = images[index].to_string_lossy().into_owned();
-    let (sample, _) = pipeline.apply(
-        primary.sample,
-        pool,
-        SeedKey {
-            run_seed: config.seed,
-            epoch,
-            logical_position: logical_position as u64,
-            sample_index: index as u64,
-            rank: 0,
-            path: &path_text,
-        },
-    )?;
+    let path = key.path.to_owned();
+    let (sample, _) = pipeline.apply_with(primary.sample, pool, key, |image, bgr| {
+        image.write_chw(bgr, slot)
+    })?;
     let [_, canvas_height, canvas_width] = sample.image_shape;
     let geometry = &sample.geometry;
     let metadata = ImageMeta {
-        image_id: path_text,
+        image_id: path,
         source_size: [
             geometry.original_shape[1] as u32,
             geometry.original_shape[0] as u32,
@@ -765,7 +804,12 @@ impl PrepareBatch<DetectionBatch> for DetectionBatchSource<'_> {
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         self.formatter
             .next_formatted()?
-            .map(|(samples, metadata)| Ok((FormattedDetectionBatch::collate(&samples)?, metadata)))
+            .map(|batch| {
+                Ok((
+                    FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?,
+                    batch.metadata,
+                ))
+            })
             .transpose()
     }
 
@@ -822,8 +866,12 @@ impl PrepareBatch<SegmentationBatch> for SegmentationBatchSource<'_> {
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         self.formatter
             .next_formatted()?
-            .map(|(samples, metadata)| {
-                Ok((FormattedSegmentationBatch::collate(&samples)?, metadata))
+            .map(|batch| {
+                let detection = FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?;
+                Ok((
+                    FormattedSegmentationBatch::with_detection(&batch.samples, detection)?,
+                    batch.metadata,
+                ))
             })
             .transpose()
     }
@@ -1782,19 +1830,10 @@ where
             .ok_or("dry-run batch source produced no batches")?;
         let output = model.forward_loss(
             &batch,
-            crate::training::engine::LossContext {
-                yolox_l1: trainer.state.yolox_l1,
-                one_to_many: trainer
-                    .state
-                    .dual_loss
-                    .as_ref()
-                    .map_or(1.0, |value| value.one_to_many),
-                one_to_one: trainer
-                    .state
-                    .dual_loss
-                    .as_ref()
-                    .map_or(1.0, |value| value.one_to_one),
-            },
+            crate::training::engine::LossContext::from_state(
+                &trainer.state,
+                &mut Default::default(),
+            ),
         )?;
         let deferred_finite = !output.has_deferred_total()
             || crate::training::loss::common::scalar_value(output.total.clone()).is_finite();
@@ -2229,12 +2268,13 @@ fn load_classification_image(
 fn prepare_yolox_validation_sample(
     sample: crate::training::data::VisionSample,
     size: usize,
-) -> Result<(FormattedDetectionSample, ImageMeta), Box<dyn Error + Send + Sync>> {
+    slot: &mut [u8],
+) -> Result<(FormattedDetectionSample<()>, ImageMeta), Box<dyn Error + Send + Sync>> {
     let crowd = sample.targets.iter().map(|target| target.crowd).collect();
     let mut prepared = crate::data::LetterboxedImage::yolox(&sample.image, size);
     let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
     let rgb = prepared.take_image().into_rgb8();
-    let chw = ByteImage::new(size, size, 3, ColorOrder::Rgb, rgb.into_raw())?.into_chw(false);
+    ByteImage::new(size, size, 3, ColorOrder::Rgb, rgb.into_raw())?.write_chw(false, slot)?;
     let mut classes = Vec::with_capacity(sample.targets.len());
     let mut boxes = Vec::with_capacity(sample.targets.len());
     for target in sample.targets {
@@ -2252,7 +2292,7 @@ fn prepare_yolox_validation_sample(
     }
     Ok((
         FormattedDetectionSample {
-            image_chw_u8: chw,
+            image_chw_u8: (),
             image_shape: [3, size, size],
             classes,
             boxes_xywh_normalized: boxes,
@@ -3338,10 +3378,62 @@ mod tests {
     }
 
     #[test]
+    fn workers_write_into_the_final_batch_in_permutation_order() {
+        let indices = [5, 2, 1, 4, 6, 0, 3];
+        for workers in [1, 2, 5, 9] {
+            let batches = prepare_window(
+                std::iter::repeat_n((), workers),
+                &indices,
+                8,
+                3,
+                [3, 1, 2],
+                |_, position, index, slot| {
+                    let image = ByteImage::new(
+                        2,
+                        1,
+                        3,
+                        ColorOrder::Bgr,
+                        vec![1, 2, index as u8, 4, 5, position as u8],
+                    )?;
+                    image.write_chw(false, slot)?;
+                    Ok((
+                        (index, slot.as_ptr() as usize),
+                        ImageMeta {
+                            image_id: position.to_string(),
+                            source_size: [2, 1],
+                            canvas_size: [2, 1],
+                            scale: [1.; 2],
+                            pad: [0.; 2],
+                            crowd: Vec::new(),
+                        },
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(batches.len(), 3);
+            for (batch_index, batch) in batches.iter().enumerate() {
+                let start = 3 * batch_index;
+                assert_eq!(
+                    batch.samples.len(),
+                    indices.len().saturating_sub(start).min(3)
+                );
+                for (offset, pixels) in batch.pixels.chunks_exact(6).enumerate() {
+                    let index = indices[start + offset];
+                    let position = 8 + start + offset;
+                    assert_eq!(batch.samples[offset], (index, pixels.as_ptr() as usize));
+                    assert_eq!(batch.metadata[offset].image_id, position.to_string());
+                    assert_eq!(pixels, [index as u8, position as u8, 2, 5, 1, 4]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn yolox_validation_preserves_rgb_padding_boxes_and_crowd() {
         use crate::training::data::{DetectionTarget, VisionSample};
         use crate::training::geometry::BoxXyxy;
         let image = image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let mut pixels = [0; 12];
         let (sample, meta) = prepare_yolox_validation_sample(
             VisionSample {
                 image: image.into(),
@@ -3356,12 +3448,10 @@ mod tests {
                 source_size: [2, 1],
             },
             2,
+            &mut pixels,
         )
         .unwrap();
-        assert_eq!(
-            sample.image_chw_u8,
-            [1, 4, 114, 114, 2, 5, 114, 114, 3, 6, 114, 114]
-        );
+        assert_eq!(pixels, [1, 4, 114, 114, 2, 5, 114, 114, 3, 6, 114, 114]);
         assert_eq!(sample.classes, [3]);
         assert_eq!(sample.boxes_xywh_normalized, [[0.5, 0.25, 1.0, 0.5]]);
         assert_eq!(meta.crowd, [true]);

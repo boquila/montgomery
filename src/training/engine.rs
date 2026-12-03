@@ -50,19 +50,24 @@ pub trait EpochBatchSource<Batch> {
 
 /// Epoch-dependent criterion switches. Keeping this value outside model modules makes restart
 /// semantics explicit and lets the engine persist the exact loss recipe in [`TrainingState`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LossContext {
+#[derive(Debug)]
+pub struct LossContext<'a> {
+    pub anchors: &'a mut super::loss::ultralytics_detect::AnchorCache,
     pub yolox_l1: bool,
     pub one_to_many: f32,
     pub one_to_one: f32,
 }
 
-impl LossContext {
-    fn from_state(state: &TrainingState) -> Self {
+impl<'a> LossContext<'a> {
+    pub(crate) fn from_state(
+        state: &TrainingState,
+        anchors: &'a mut super::loss::ultralytics_detect::AnchorCache,
+    ) -> Self {
         let (one_to_many, one_to_one) = state.dual_loss.as_ref().map_or((1.0, 1.0), |schedule| {
             (schedule.one_to_many, schedule.one_to_one)
         });
         Self {
+            anchors,
             yolox_l1: state.yolox_l1,
             one_to_many,
             one_to_one,
@@ -181,6 +186,7 @@ impl Trainer {
         let mut deferred_totals =
             Vec::<DeferredDiagnostic>::with_capacity(self.config.accumulation.min(batch_count));
         let mut optimizer_steps = 0;
+        let mut anchors = Default::default();
         let mut group_start = 0;
         let profile = std::env::var_os("MONTGOMERY_PROFILE_TRAINING").is_some();
         let mut data_time = Duration::ZERO;
@@ -206,7 +212,7 @@ impl Trainer {
                 }
                 let forward_started = Instant::now();
                 let mut output = model
-                    .forward_loss(&batch, LossContext::from_state(&self.state))
+                    .forward_loss(&batch, LossContext::from_state(&self.state, &mut anchors))
                     .map_err(EngineError)?;
                 let device = output.total.device();
                 if profile {

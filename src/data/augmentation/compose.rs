@@ -194,11 +194,21 @@ impl AugmentationPipeline {
         provider: &mut dyn PartnerProvider,
         key: SeedKey<'_>,
     ) -> Result<(FormattedDetectionSample, Option<AugmentationTrace>), AugmentationError> {
+        self.apply_with(sample, provider, key, |image, bgr| Ok(image.into_chw(bgr)))
+    }
+
+    pub(crate) fn apply_with<P>(
+        &self,
+        sample: AugSample,
+        provider: &mut dyn PartnerProvider,
+        key: SeedKey<'_>,
+        format: impl FnOnce(super::ByteImage, bool) -> Result<P, AugmentationError>,
+    ) -> Result<(FormattedDetectionSample<P>, Option<AugmentationTrace>), AugmentationError> {
         let trace_enabled = self.resolved.config.trace != TraceMode::Off;
         let mut trace =
             trace_enabled.then(|| AugmentationTrace::new(sample.source.primary_id.clone()));
         let mut rng = AugRng::new(key.clone());
-        let result: Result<FormattedDetectionSample, AugmentationError> = (|| {
+        let result: Result<FormattedDetectionSample<P>, AugmentationError> = (|| {
             let mut current = sample;
             if self.resolved.training {
                 current = self.pre_transform(
@@ -445,6 +455,7 @@ impl AugmentationPipeline {
                 self.resolved.config.mask_overlap,
                 self.resolved.task == crate::training::TaskKind::Segment,
                 retain_bgr,
+                format,
             )?;
             record_event(
                 trace.as_mut(),
