@@ -13,23 +13,25 @@ use burn_wgpu::Wgpu;
 
 type Primitive = <Wgpu as BackendTypes>::FloatTensorPrimitive;
 
-/// Run Montgomery's FP32 spatial convolution with gradients on supported WGPU devices.
+/// Run FP32 convolutions with blocked filter gradients on supported WGPU devices.
 pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
-    if conv.kernel_size != [3, 3]
-        || conv.bias.is_some()
-        || conv.dilation != [1, 1]
-        || !matches!(conv.stride, [1, 1] | [2, 2])
-        || !matches!(conv.padding, PaddingConfig2d::Explicit(1, 1, 1, 1))
-        || input.dtype() != DType::F32
-    {
+    if conv.bias.is_some() || conv.dilation != [1, 1] || input.dtype() != DType::F32 {
         return None;
     }
+    let padding = match (&conv.padding, conv.kernel_size, conv.stride) {
+        (PaddingConfig2d::Explicit(1, 1, 1, 1), [3, 3], [1, 1] | [2, 2]) => 1,
+        (PaddingConfig2d::Explicit(0, 0, 0, 0), [1, 1], [1, 1]) if conv.groups == 1 => 0,
+        _ => return None,
+    };
     let weight = conv.weight.val();
-    let [outputs, inputs_per_group, _, _] = weight.dims();
+    let [outputs, inputs_per_group, kh, kw] = weight.dims();
+    if [kh, kw] != conv.kernel_size || input.device() != weight.device() {
+        return None;
+    }
     let channels = input.dims()[1];
     let dense = conv.groups == 1 && inputs_per_group == channels;
     let depthwise = conv.groups == channels && outputs == channels && inputs_per_group == 1;
-    if !(dense || depthwise) {
+    if channels == 0 || outputs == 0 || !(dense || depthwise) {
         return None;
     }
     let (x, x_node) = input
@@ -45,21 +47,22 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
     if !super::dense_conv::supported(&weight) {
         return None;
     }
-    let input = Tensor::from_primitive::<Wgpu>(x.clone());
-    let bias = Tensor::zeros([outputs], &input.device());
-    let output =
+    let options = ConvOptions::new(conv.stride, [padding; 2], conv.dilation, conv.groups);
+    let output = if padding == 0 {
+        Wgpu::conv2d(x.clone(), w.clone(), None, options.clone())
+    } else {
+        let input = Tensor::from_primitive::<Wgpu>(x.clone());
+        let bias = Tensor::zeros([outputs], &input.device());
         super::dense_conv::prepared_conv(&input, weight, bias, conv.stride[0], false, None)?
             .try_into_primitive::<Wgpu>()
-            .ok()?;
+            .ok()?
+    };
     let op = SpatialConv
         .prepare::<NoCheckpointing>([x_node, w_node])
         .compute_bound()
         .stateful();
     let output = match op {
-        OpsKind::Tracked(op) => {
-            let options = ConvOptions::new(conv.stride, [1; 2], conv.dilation, conv.groups);
-            op.finish((x, w, options), output)
-        }
+        OpsKind::Tracked(op) => op.finish((x, w, options), output),
         OpsKind::UnTracked(op) => op.finish(output),
     };
     Some(Tensor::from_primitive::<Autodiff<Wgpu>>(output))
@@ -80,44 +83,76 @@ impl Backward<Wgpu, 2> for SpatialConv {
             grads.register::<Wgpu>(node.id, dx);
         }
         if let Some(node) = weight {
-            let dw = if options.groups > 1 {
-                depthwise_weight_grad(&x, &grad, options.stride[0])
-            } else {
-                None
-            }
-            .unwrap_or_else(|| Wgpu::conv2d_weight_backward(x, w, grad, options));
+            let dw = weight_grad(&x, &grad, &options)
+                .unwrap_or_else(|| Wgpu::conv2d_weight_backward(x, w, grad, options));
             grads.register::<Wgpu>(node.id, dw);
         }
     }
 }
 
-fn depthwise_weight_grad(input: &Primitive, grad: &Primitive, stride: usize) -> Option<Primitive> {
+fn weight_grad(input: &Primitive, grad: &Primitive, options: &ConvOptions<2>) -> Option<Primitive> {
+    const MAX_FLOATS: usize = (128 << 20) / size_of::<f32>();
+    let input = Tensor::<4>::from_primitive::<Wgpu>(input.clone());
     let grad = Tensor::<4>::from_primitive::<Wgpu>(grad.clone());
-    let [batch, channels, height, width] = grad.dims();
+    let [batch, outputs, height, width] = grad.dims();
+    let inputs = input.dims()[1];
     let rows = batch * height * width;
-    // Sum each tap over blocks of output positions. Keep the nine-tap temporary
-    // under 128 MiB and leave small or uneven reductions to Burn.
-    const BLOCK: usize = 32;
-    if rows < 1024
-        || !rows.is_multiple_of(BLOCK)
-        || rows * channels > (128 << 20) / (9 * size_of::<f32>())
-    {
+    if rows < 1024 {
         return None;
     }
-    let input = Tensor::<4>::from_primitive::<Wgpu>(input.clone()).permute([0, 2, 3, 1]);
-    let windows = input
+    let stride = options.stride[0];
+    let weight = if options.groups > 1 {
+        const BLOCK: usize = 32;
+        if !rows.is_multiple_of(BLOCK) || rows * inputs > MAX_FLOATS / 9 {
+            return None;
+        }
+        let grad = grad
+            .permute([0, 2, 3, 1])
+            .reshape([batch, height, width, outputs, 1, 1]);
+        (windows(input, stride) * grad)
+            .reshape([rows / BLOCK, BLOCK, inputs * 9])
+            .sum_dim(1)
+            .sum_dim(0)
+            .reshape([outputs, 1, 3, 3])
+    } else {
+        // Each block computes its own [output, tap × input] matrix. Bound the
+        // unpacked inputs and partial matrices together before allocating either.
+        let block = [256, 128]
+            .into_iter()
+            .find(|&size| rows.is_multiple_of(size))?;
+        let blocks = rows / block;
+        let kernel = 2 * options.padding_begin()[0] + 1;
+        let columns = inputs.checked_mul(kernel * kernel)?;
+        let matrix_rows = rows.checked_add(blocks.checked_mul(outputs)?)?;
+        if matrix_rows > MAX_FLOATS / columns {
+            return None;
+        }
+        let input = if kernel == 1 {
+            input
+                .permute([0, 2, 3, 1])
+                .reshape([blocks, block, columns])
+        } else {
+            windows(input, stride)
+                .permute([0, 1, 2, 4, 5, 3])
+                .reshape([blocks, block, columns])
+        };
+        grad.permute([0, 2, 3, 1])
+            .reshape([blocks, block, outputs])
+            .transpose()
+            .matmul(input)
+            .sum_dim(0)
+            .reshape([outputs, kernel, kernel, inputs])
+            .permute([0, 3, 1, 2])
+    };
+    weight.try_into_primitive::<Wgpu>().ok()
+}
+
+fn windows(input: Tensor<4>, stride: usize) -> Tensor<6> {
+    input
+        .permute([0, 2, 3, 1])
         .pad([(0, 0), (1, 1), (1, 1), (0, 0)], 0.)
         .unfold::<5, _>(1, 3, stride)
-        .unfold::<6, _>(2, 3, stride);
-    let grad = grad
-        .permute([0, 2, 3, 1])
-        .reshape([batch, height, width, channels, 1, 1]);
-    let weight = (windows * grad)
-        .reshape([rows / BLOCK, BLOCK, channels * 9])
-        .sum_dim(1)
-        .sum_dim(0)
-        .reshape([channels, 1, 3, 3]);
-    weight.try_into_primitive::<Wgpu>().ok()
+        .unfold::<6, _>(2, 3, stride)
 }
 
 #[cfg(test)]
@@ -133,17 +168,20 @@ mod tests {
             return;
         }
         let device = device.autodiff();
-        for (inputs, outputs, groups, stride, height, width) in [
-            (3, 16, 1, 2, 9, 13),
-            (16, 8, 1, 1, 9, 13),
-            (7, 7, 7, 1, 35, 64),
-            (7, 7, 7, 2, 35, 63),
-            (7, 7, 7, 2, 9, 13),
+        for (inputs, outputs, kernel, groups, stride, height, width) in [
+            (3, 16, 3, 1, 2, 35, 63),
+            (16, 8, 3, 1, 1, 32, 32),
+            (7, 11, 1, 1, 1, 32, 16),
+            (16, 8, 3, 1, 1, 9, 13),
+            (7, 7, 3, 7, 1, 35, 64),
+            (7, 7, 3, 7, 2, 35, 63),
+            (7, 7, 3, 7, 2, 9, 13),
         ] {
-            let conv = Conv2dConfig::new([inputs, outputs], [3, 3])
+            let pad = kernel / 2;
+            let conv = Conv2dConfig::new([inputs, outputs], [kernel; 2])
                 .with_groups(groups)
                 .with_stride([stride; 2])
-                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
                 .with_bias(false)
                 .init(&device);
             let samples = |shape: [usize; 4]| {
