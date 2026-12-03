@@ -9,6 +9,7 @@ use burn::{
 };
 use itertools::multiunzip;
 
+use crate::models::conv::pointwise_predictions;
 use crate::models::decode::DecodeCache;
 
 use super::{
@@ -97,9 +98,9 @@ impl Head {
                 let classes = self.cls_convs[i].forward(stem.clone());
                 let boxes = self.reg_convs[i].forward(stem);
                 (
-                    self.reg_preds[i].forward(boxes.clone()).flatten(2, 3),
-                    self.obj_preds[i].forward(boxes).flatten(2, 3),
-                    self.cls_preds[i].forward(classes).flatten(2, 3),
+                    pointwise_predictions(&self.reg_preds[i], boxes.clone()),
+                    pointwise_predictions(&self.obj_preds[i], boxes),
+                    pointwise_predictions(&self.cls_preds[i], classes),
                 )
             }));
 

@@ -33,6 +33,25 @@ pub(super) fn batch_norm_silu(bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
     silu(bn.forward(input))
 }
 
+/// Apply an unpadded, stride-one 1x1 prediction layer to every spatial position.
+pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff() && input.dtype() == burn::tensor::DType::F32 {
+        let weight = conv.weight.val();
+        let [outputs, inputs, kh, kw] = weight.dims();
+        debug_assert_eq!([kh, kw], [1, 1]);
+        // Each image contributes its own filter gradient before autodiff sums across the batch.
+        let output = weight
+            .reshape([1, outputs, inputs])
+            .matmul(input.flatten(2, 3));
+        return match &conv.bias {
+            Some(bias) => output + bias.val().reshape([1, outputs, 1]),
+            None => output,
+        };
+    }
+    conv.forward(input).flatten(2, 3)
+}
+
 pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
     #[cfg(feature = "training")]
     if input.device().is_autodiff()
@@ -404,6 +423,52 @@ pub(crate) mod inference {
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "training")]
+    #[test]
+    fn pointwise_predictions_accumulate_filter_and_bias_gradients_across_images() {
+        use burn::{module::Param, tensor::TensorData};
+
+        let device = Device::flex().autodiff();
+        let mut conv = Conv2dConfig::new([2, 2], [1, 1]).init(&device);
+        conv.weight = Param::from_data(
+            TensorData::new(vec![2_f32, -1., 0.5, 3.], [2, 2, 1, 1]),
+            &device,
+        );
+        conv.bias = Some(Param::from_data([1_f32, -2.], &device));
+        let x = Tensor::from_data(
+            TensorData::new(vec![1_f32, 2., 3., 4., 5., 6., 7., 8.], [2, 2, 1, 2]),
+            &device,
+        )
+        .require_grad();
+        let dy = Tensor::from_data(
+            TensorData::new(vec![1_f32, 2., -1., 1., 2., 1., 0., -2.], [2, 2, 2]),
+            &device,
+        );
+        let prediction = pointwise_predictions(&conv, x.clone());
+        assert_eq!(prediction.dims(), [2, 2, 2]);
+        let grads = (prediction.clone() * dy).sum().backward();
+        for (tensor, expected) in [
+            (
+                prediction.inner().into_data(),
+                &[0., 1., 7.5, 11., 4., 5., 21.5, 25.][..],
+            ),
+            (
+                x.grad(&grads).unwrap().into_data(),
+                &[1.5, 4.5, -4., 1., 4., 1., -2., -7.],
+            ),
+            (
+                conv.weight.val().grad(&grads).unwrap().into_data(),
+                &[21., 33., -11., -15.],
+            ),
+            (
+                conv.bias.unwrap().val().grad(&grads).unwrap().into_data(),
+                &[6., -2.],
+            ),
+        ] {
+            assert_eq!(tensor.as_slice::<f32>().unwrap(), expected);
+        }
+    }
+
     #[test]
     fn native_burnpack_preserves_unfolded_output_for_extreme_batch_norm() {
         use burn::module::{Param, RunningState};

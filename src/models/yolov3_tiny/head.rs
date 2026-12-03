@@ -5,6 +5,7 @@ use burn::{
 };
 
 use super::body::{Conv, ConvConfig, Yolov3TinyFeatures};
+use crate::models::conv::pointwise_predictions;
 use crate::models::decode::DecodeCache;
 
 const DEFAULT_NUM_CLASSES: usize = 80;
@@ -34,21 +35,16 @@ struct DetectionBranch {
     cls_0: Conv,
     cls_1: Conv,
     cls_2: Conv2d,
-    num_classes: usize,
 }
 
 impl DetectionBranch {
     fn forward(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
-        let [batch, _, height, width] = input.dims();
-        let boxes = self
-            .box_2
-            .forward(self.box_1.forward(self.box_0.forward(input.clone())))
-            .reshape([batch, 4 * REG_MAX, height * width]);
-        let scores = self
-            .cls_2
-            .forward(self.cls_1.forward(self.cls_0.forward(input)))
-            .reshape([batch, self.num_classes, height * width]);
-        (boxes, scores)
+        let boxes = self.box_1.forward(self.box_0.forward(input.clone()));
+        let cls = self.cls_1.forward(self.cls_0.forward(input));
+        (
+            pointwise_predictions(&self.box_2, boxes),
+            pointwise_predictions(&self.cls_2, cls),
+        )
     }
 }
 
@@ -73,7 +69,6 @@ impl DetectionBranchConfig {
             cls_2: Conv2dConfig::new([class_channels, self.num_classes], [1, 1])
                 .with_bias(true)
                 .init(device),
-            num_classes: self.num_classes,
         }
     }
 }
