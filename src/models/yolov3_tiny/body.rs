@@ -1,11 +1,7 @@
 use burn::{
     module::Module,
     nn::pool::{MaxPool2d, MaxPool2dConfig},
-    tensor::{
-        Device, Tensor,
-        module::interpolate,
-        ops::{InterpolateMode, InterpolateOptions, PadMode},
-    },
+    tensor::{Device, Tensor, ops::PadMode},
 };
 
 pub use crate::models::conv::Conv;
@@ -66,12 +62,7 @@ impl Yolov3TinyBody {
         let p5 = self.model_15.forward(route_p5.clone());
 
         let x = self.model_16.forward(route_p5);
-        let [_, _, height, width] = x.dims();
-        let x = interpolate(
-            x,
-            InterpolateOptions::new(InterpolateMode::Nearest)
-                .with_output_size([height * 2, width * 2]),
-        );
+        let x = crate::models::resample::upsample_nearest_2x(x);
         let x = Tensor::cat(vec![x, route_p4], 1);
         let p4 = self.model_19.forward(x);
 

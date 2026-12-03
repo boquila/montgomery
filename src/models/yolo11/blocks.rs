@@ -4,16 +4,12 @@ use burn::{
         PaddingConfig2d,
         pool::{MaxPool2d, MaxPool2dConfig},
     },
-    tensor::{
-        Device, Tensor,
-        activation::softmax,
-        module::interpolate,
-        ops::{InterpolateMode, InterpolateOptions},
-    },
+    tensor::{Device, Tensor, activation::softmax},
 };
 
 pub use crate::models::conv::Conv;
 pub(super) use crate::models::conv::ConvConfig;
+pub(super) use crate::models::resample::upsample_nearest_2x;
 
 /// Ultralytics `Bottleneck` with two 3x3 convolutions and an explicit hidden width.
 ///
@@ -451,15 +447,6 @@ impl SppfConfig {
             pools: self.pools,
         }
     }
-}
-
-/// Nearest-neighbor 2x upsample used by the neck.
-pub(super) fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
-    let [_, _, height, width] = input.dims();
-    interpolate(
-        input,
-        InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([height * 2, width * 2]),
-    )
 }
 
 fold_children!(Bottleneck, Sppf => [cv1, cv2]);

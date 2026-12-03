@@ -144,6 +144,7 @@ macro_rules! fold_children {
 
 mod conv;
 mod decode;
+mod resample;
 #[cfg(feature = "pretrained")]
 pub(crate) use conv::inference::{KernelPolicy, PrepareForInference};
 pub mod yolo11;

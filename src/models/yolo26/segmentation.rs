@@ -68,9 +68,7 @@ impl Proto26 {
 
     fn fuse_features(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> Tensor<4> {
         let feat = p3 + super::blocks::upsample_nearest_2x(self.feat_refine_0.forward(p4));
-        feat + super::blocks::upsample_nearest_2x(super::blocks::upsample_nearest_2x(
-            self.feat_refine_1.forward(p5),
-        ))
+        feat + crate::models::resample::upsample_nearest(self.feat_refine_1.forward(p5), 4)
     }
 
     fn prototypes(&self, feat: Tensor<4>) -> Tensor<4> {
