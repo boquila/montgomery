@@ -103,11 +103,24 @@ pub fn warp(
 ) -> Result<ByteImage, AugmentationError> {
     let inv = invert(m).ok_or_else(|| AugmentationError::new("singular perspective matrix"))?;
     let mut out = ByteImage::filled(width, height, image.channels(), image.color(), fill);
-    for y in 0..height {
-        for x in 0..width {
+    if perspective {
+        warp_pixels::<true>(image, &mut out, inv);
+    } else {
+        warp_pixels::<false>(image, &mut out, inv);
+    }
+    Ok(out)
+}
+
+fn warp_pixels<const PERSPECTIVE: bool>(
+    image: &ByteImage,
+    out: &mut ByteImage,
+    inv: [[f32; 3]; 3],
+) {
+    for y in 0..out.height() {
+        for x in 0..out.width() {
             let px = x as f32;
             let py = y as f32;
-            let z = if perspective {
+            let z = if PERSPECTIVE {
                 inv[2][0] * px + inv[2][1] * py + inv[2][2]
             } else {
                 1.0
@@ -124,22 +137,31 @@ pub fn warp(
             {
                 continue;
             }
-            let x0 = sx.floor() as usize;
-            let y0 = sy.floor() as usize;
+            let x0 = sx as usize;
+            let y0 = sy as usize;
             let x1 = (x0 + 1).min(image.width() - 1);
             let y1 = (y0 + 1).min(image.height() - 1);
             let wx = sx - x0 as f32;
             let wy = sy - y0 as f32;
-            for c in 0..image.channels() {
-                let a =
-                    image.pixel(x0, y0)[c] as f32 * (1.0 - wx) + image.pixel(x1, y0)[c] as f32 * wx;
-                let b =
-                    image.pixel(x0, y1)[c] as f32 * (1.0 - wx) + image.pixel(x1, y1)[c] as f32 * wx;
-                out.pixel_mut(x, y)[c] = round_pixel(a * (1.0 - wy) + b * wy);
+            let top_left = image.pixel(x0, y0);
+            let top_right = image.pixel(x1, y0);
+            let bottom_left = image.pixel(x0, y1);
+            let bottom_right = image.pixel(x1, y1);
+            let sample = |c: usize| {
+                let a = f32::from(top_left[c]) * (1.0 - wx) + f32::from(top_right[c]) * wx;
+                let b = f32::from(bottom_left[c]) * (1.0 - wx) + f32::from(bottom_right[c]) * wx;
+                round_pixel(a * (1.0 - wy) + b * wy)
+            };
+            match out.pixel_mut(x, y) {
+                [a, b, c] => [*a, *b, *c] = [sample(0), sample(1), sample(2)],
+                pixel => {
+                    for (c, byte) in pixel.iter_mut().enumerate() {
+                        *byte = sample(c);
+                    }
+                }
             }
         }
     }
-    Ok(out)
 }
 
 fn invert(a: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
