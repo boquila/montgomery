@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use burn::tensor::{Device, Tensor, TensorData};
 use fast_image_resize as fir;
-use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, imageops};
+#[cfg(test)]
+use image::ImageBuffer;
+use image::{DynamicImage, Rgb, RgbImage, imageops};
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -115,16 +117,24 @@ fn resize_fir(
     height: u32,
     algorithm: fir::ResizeAlg,
 ) -> RgbImage {
+    let mut destination = RgbImage::new(width, height);
+    resize_fir_into(source, &mut destination, algorithm);
+    destination
+}
+
+fn resize_fir_into(
+    source: &DynamicImage,
+    destination: &mut impl fir::IntoImageViewMut,
+    algorithm: fir::ResizeAlg,
+) {
     let source = rgb8(source);
-    let mut destination = fir::images::Image::new(width, height, fir::PixelType::U8x3);
     let mut resizer = fir::Resizer::new();
     let options = fir::ResizeOptions::new()
         .resize_alg(algorithm)
         .use_alpha(false);
     resizer
-        .resize(source.as_ref(), &mut destination, &options)
+        .resize(source.as_ref(), destination, &options)
         .expect("fir resize of an rgb8 image into a matching buffer");
-    ImageBuffer::from_raw(width, height, destination.into_vec()).expect("fir destination buffer")
 }
 
 /// An image fitted into the model input canvas without changing its aspect ratio.
@@ -152,15 +162,16 @@ impl LetterboxedImage {
         let scale = (size as f32 / source_width as f32).min(size as f32 / source_height as f32);
         let resized_width = (source_width as f32 * scale) as u32;
         let resized_height = (source_height as f32 * scale) as u32;
-        let resized = resize_fir(
+        let side = size as u32;
+        let mut canvas = RgbImage::from_pixel(side, side, Rgb([114; 3]));
+        let mut content =
+            fir::images::CroppedImageMut::new(&mut canvas, 0, 0, resized_width, resized_height)
+                .expect("YOLOX content fits the letterbox");
+        resize_fir_into(
             source,
-            resized_width,
-            resized_height,
+            &mut content,
             fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
         );
-
-        let mut canvas = ImageBuffer::from_pixel(size as u32, size as u32, Rgb([114, 114, 114]));
-        imageops::replace(&mut canvas, &resized, 0, 0);
 
         Self {
             image: DynamicImage::ImageRgb8(canvas),
@@ -377,6 +388,28 @@ mod tests {
         assert_eq!(image.dimensions(), (640, 640));
         assert_eq!(*image.get_pixel(10, 10), Rgb([0, 0, 0]));
         assert_eq!(*image.get_pixel(10, 500), Rgb([114, 114, 114]));
+    }
+
+    #[test]
+    fn portrait_yolox_content_respects_the_canvas_row_stride() {
+        let source = DynamicImage::ImageRgb8(RgbImage::from_fn(7, 11, |x, y| {
+            Rgb([x as u8 * 19, y as u8 * 13, (x + y) as u8])
+        }));
+        // The existing FP32 scale for 7x11 in a 13px canvas truncates to 8x12.
+        let resized = resize_fir(
+            &source,
+            8,
+            12,
+            fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
+        );
+        let mut expected = RgbImage::from_pixel(13, 13, Rgb([114; 3]));
+        imageops::replace(&mut expected, &resized, 0, 0);
+        assert_eq!(
+            LetterboxedImage::yolox(&source, 13)
+                .take_image()
+                .into_rgb8(),
+            expected
+        );
     }
 
     #[test]
