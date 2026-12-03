@@ -104,11 +104,15 @@ impl Trainer {
             .checked_mul(config.epochs)
             .ok_or_else(|| EngineError("optimizer step count overflow".into()))?
             as u64;
+        let warmup_steps = match config.schedule {
+            crate::training::config::ScheduleKind::YoloxWarmCosine => config.warmup_steps,
+            _ => config.warmup_steps.min(total_steps.saturating_sub(1)),
+        };
         let scheduler = LrScheduler::new(
             config.schedule,
             config.initial_lr,
             config.final_lr_ratio,
-            config.warmup_steps.min(total_steps.saturating_sub(1)),
+            warmup_steps,
             total_steps,
         )
         .map_err(|error| EngineError(error.into()))?;

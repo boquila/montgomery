@@ -186,21 +186,26 @@ pub struct TrainingConfig {
 }
 
 impl TrainingConfig {
+    pub(super) fn yolox_initial_lr(batch_size: usize, accumulation: usize) -> f64 {
+        (0.01 / 64.0) * batch_size as f64 * accumulation as f64
+    }
+
     pub fn yolox(model: ModelSpec, data: PathBuf, run_root: PathBuf) -> Self {
         let imgsz = model.input_size[0];
+        let batch_size = 8;
         Self {
             model,
             data,
             run_root,
             epochs: 300,
-            batch_size: 8,
+            batch_size,
             accumulation: 1,
             workers: automatic_worker_count(),
             prefetch: 2,
             seed: 0,
             optimizer: OptimizerKind::Sgd,
             schedule: ScheduleKind::YoloxWarmCosine,
-            initial_lr: 0.01,
+            initial_lr: Self::yolox_initial_lr(batch_size, 1),
             final_lr_ratio: 0.05,
             momentum: 0.9,
             weight_decay: 5e-4,
@@ -218,18 +223,15 @@ impl TrainingConfig {
         }
     }
 
-    /// Resolve a new run's family warmup in optimizer updates, capped at 10% of the schedule.
+    /// Resolve a new run's warmup in optimizer updates. YOLOX ramps over five full epochs.
     pub(super) fn set_automatic_warmup(&mut self, batches_per_epoch: usize) {
         use crate::training::dispatch::{LossFamily, recipe_for};
         let steps_per_epoch = batches_per_epoch.div_ceil(self.accumulation) as u64;
-        let ramp_epochs = match recipe_for(self.model.architecture).loss {
-            LossFamily::YoloxSimOta => 5,
-            _ => 3,
-        };
         let total_steps = steps_per_epoch.saturating_mul(self.epochs as u64);
-        self.warmup_steps = steps_per_epoch
-            .saturating_mul(ramp_epochs)
-            .min(total_steps / 10);
+        self.warmup_steps = match recipe_for(self.model.architecture).loss {
+            LossFamily::YoloxSimOta => steps_per_epoch.saturating_mul(5),
+            _ => steps_per_epoch.saturating_mul(3).min(total_steps / 10),
+        };
     }
 
     pub(super) fn apply_run_overrides(
@@ -320,11 +322,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_warmup_uses_optimizer_updates_and_caps_short_runs() {
+    fn yolox_learning_rate_scales_with_images_per_optimizer_update() {
+        assert_eq!(TrainingConfig::yolox_initial_lr(64, 1), 0.01);
+        assert_eq!(TrainingConfig::yolox_initial_lr(16, 1), 0.0025);
+        assert_eq!(TrainingConfig::yolox_initial_lr(4, 4), 0.0025);
+    }
+
+    #[test]
+    fn automatic_warmup_uses_optimizer_updates_and_the_family_recipe() {
         for (model, epochs, expected_steps) in [
             (ModelId::YoloxNano, 100, 25),
             (ModelId::Yolo11N, 100, 15),
-            (ModelId::YoloxNano, 4, 2),
+            (ModelId::YoloxNano, 4, 25),
             (ModelId::Yolo11N, 1, 0),
         ] {
             let spec = ModelSpec::new(model, vec!["object".into()], None).unwrap();

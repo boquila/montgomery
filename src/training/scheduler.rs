@@ -5,6 +5,8 @@ use crate::training::config::ScheduleKind;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LrScheduler {
     pub kind: ScheduleKind,
+    #[serde(default)]
+    quadratic_warmup: bool,
     pub initial_lr: f64,
     pub final_lr_ratio: f64,
     pub warmup_steps: u64,
@@ -20,14 +22,16 @@ impl LrScheduler {
         warmup_steps: u64,
         total_steps: u64,
     ) -> Result<Self, &'static str> {
-        if total_steps == 0 || warmup_steps >= total_steps {
-            return Err("total_steps must be positive and greater than warmup_steps");
+        let quadratic_warmup = kind == ScheduleKind::YoloxWarmCosine;
+        if total_steps == 0 || (!quadratic_warmup && warmup_steps >= total_steps) {
+            return Err("invalid schedule length or warmup duration");
         }
         if !initial_lr.is_finite() || initial_lr <= 0.0 || !(0.0..=1.0).contains(&final_lr_ratio) {
             return Err("invalid learning-rate configuration");
         }
         Ok(Self {
             kind,
+            quadratic_warmup,
             initial_lr,
             final_lr_ratio,
             warmup_steps,
@@ -51,7 +55,7 @@ impl LrScheduler {
             .checked_mul(steps_per_epoch)
             .and_then(|remaining| completed_steps.checked_add(remaining as u64))
             .ok_or("optimizer step count overflow")?;
-        if total_steps < self.total_steps {
+        if total_steps < self.total_steps && !self.quadratic_warmup {
             // Decay needs two positions to reach both the initial and final rates.
             self.warmup_steps = self.warmup_steps.min(total_steps.saturating_sub(2));
         }
@@ -63,9 +67,15 @@ impl LrScheduler {
     /// LR for the next optimizer update. Calling this does not advance scheduler state.
     pub fn current_lr(&self) -> f64 {
         if self.warmup_steps > 0 && self.next_step < self.warmup_steps {
-            return self.initial_lr * self.next_step as f64 / self.warmup_steps as f64;
+            let fraction = self.next_step as f64 / self.warmup_steps as f64;
+            return self.initial_lr
+                * if self.quadratic_warmup {
+                    fraction * fraction
+                } else {
+                    fraction
+                };
         }
-        let regular_steps = (self.total_steps - self.warmup_steps).max(1);
+        let regular_steps = self.total_steps.saturating_sub(self.warmup_steps).max(1);
         let progress = self
             .next_step
             .saturating_sub(self.warmup_steps)
@@ -93,6 +103,25 @@ impl LrScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yolox_can_finish_and_resume_during_quadratic_warmup() {
+        let mut scheduler =
+            LrScheduler::new(ScheduleKind::YoloxWarmCosine, 1.0, 0.05, 8, 3).unwrap();
+        assert_eq!(scheduler.step(), 0.0);
+        assert_eq!(scheduler.step(), 1.0 / 64.0);
+        assert_eq!(scheduler.step(), 4.0 / 64.0);
+        let mut saved = serde_json::to_value(&scheduler).unwrap();
+        let mut restored: LrScheduler = serde_json::from_value(saved.clone()).unwrap();
+        restored.resume_for_epochs(3, 1..4, 3).unwrap();
+        assert_eq!(restored.step(), 9.0 / 64.0);
+        restored.next_step = 8;
+        assert_eq!(restored.step(), 1.0);
+
+        saved.as_object_mut().unwrap().remove("quadratic_warmup");
+        let previous: LrScheduler = serde_json::from_value(saved).unwrap();
+        assert_eq!(previous.current_lr(), 3.0 / 8.0);
+    }
 
     #[test]
     fn resume_has_no_off_by_one() {

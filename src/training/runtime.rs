@@ -1248,7 +1248,8 @@ fn train_inner(
         ) {
             config.optimizer = OptimizerKind::Sgd;
             config.schedule = ScheduleKind::YoloxWarmCosine;
-            config.initial_lr = 0.01;
+            config.initial_lr =
+                TrainingConfig::yolox_initial_lr(config.batch_size, config.accumulation);
         } else {
             config.optimizer = OptimizerKind::AdamW;
             config.schedule = ScheduleKind::Cosine;
