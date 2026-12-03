@@ -11,6 +11,21 @@ import plot_training_comparison
 
 
 class PerformanceReportTests(unittest.TestCase):
+    def test_larger_dataset_table_matches_recorded_trials(self):
+        docs = benchmark.ROOT / "docs"
+        raw = json.loads((docs / "performance-comparison-large.json").read_text(encoding="utf-8"))
+        self.assertEqual({row["task"] for row in raw["workloads"]}, {"classify", "detect", "segment"})
+        for row in raw["workloads"]:
+            for framework in ("montgomery", "ultralytics"):
+                trials = row["trials"][framework]
+                self.assertTrue(trials)
+                for trial in trials:
+                    times = trial["epoch_2_3_seconds"]
+                    self.assertEqual(len(times), 2)
+                    self.assertTrue(all(0 < t for t in times))
+                    self.assertGreater(trial["wall_seconds"], sum(times))
+        self.assertIn(benchmark.larger_training_section(raw), (docs / "performance-comparison.MD").read_text(encoding="utf-8"))
+
     def test_published_samples_and_rejected_mismatches(self):
         raw = json.loads((benchmark.ROOT / "docs/performance-comparison.json").read_text(encoding="utf-8"))
         train, infer = raw["training"], raw["inference"]

@@ -1,8 +1,22 @@
 # Montgomery vs Ultralytics
 
-Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. Both ran with FP32 tensors on NVIDIA GeForce RTX 5080 (Windows).
+Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The batch-2 and inference benchmarks ran on NVIDIA GeForce RTX 5080 (Windows).
 
 ## Training
+
+### Larger datasets
+
+Both frameworks trained on the same images with four workers on NVIDIA GeForce RTX 5080 (Windows). Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints for all three epochs. Times are medians across runs.
+
+| Task · model | Training images | Input / batch | Montgomery warm epoch | Ultralytics warm epoch | Montgomery total | Ultralytics total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | 4.64 s | 5.09 s | 17.81 s | 29.49 s |
+| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | 15.23 s | 10.25 s | 50.98 s | 41.59 s |
+| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | 6.67 s | 5.43 s | 31.60 s | 27.02 s |
+
+[Larger-dataset trials and measured revisions](performance-comparison-large.json)
+
+### Batch 2 on small datasets
 
 Three epochs at batch 2 with four workers, including startup and resumable checkpoints. Each epoch uses 48 classification images or 32 detection/segmentation images, including repeats. The table averages the two-run median for each workload.
 
@@ -26,6 +40,6 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 
-[Raw measurements (JSON)](performance-comparison.json) · [Montgomery `bc239ec`](https://github.com/boquila/montgomery/commit/bc239ec2b275efa3bf98a59b2bd57b8b9d78b496) · [Ultralytics `8.4.117`](https://github.com/ultralytics/ultralytics/commit/461196cf09175b64c9b9bd8babebf081c0540520)
+[Batch-2 training and inference measurements](performance-comparison.json) · [Montgomery `bc239ec`](https://github.com/boquila/montgomery/commit/bc239ec2b275efa3bf98a59b2bd57b8b9d78b496) · [Ultralytics `8.4.117`](https://github.com/ultralytics/ultralytics/commit/461196cf09175b64c9b9bd8babebf081c0540520)
 
-`uv run --locked --project tools tools/benchmark_performance.py`
+Rerun batch-2 training and inference with `uv run --locked --project tools tools/benchmark_performance.py`.

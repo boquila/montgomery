@@ -1,4 +1,4 @@
-"""Rebuild the Montgomery vs Ultralytics report with one sequential GPU benchmark run.
+"""Measure batch-2 training and inference, then publish with the recorded larger-dataset trials.
 
     uv run --locked --project tools tools/benchmark_performance.py
 
@@ -143,6 +143,33 @@ def validate(train, infer):
     return count_differences
 
 
+def larger_training_section(measurements):
+    host = measurements["hardware"]
+    lines = [
+        "### Larger datasets",
+        "",
+        f"Both frameworks trained on the same images with four workers on {host['gpu']} ({host['os']}). "
+        "Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints for all three epochs. "
+        "Times are medians across runs.",
+        "",
+        "| Task · model | Training images | Input / batch | Montgomery warm epoch | Ultralytics warm epoch | Montgomery total | Ultralytics total |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    tasks = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation"}
+    for row in measurements["workloads"]:
+        cells = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
+                 f"{row['input_px']} px / {row['batch']}"]
+        warm, total = [], []
+        for framework in ("montgomery", "ultralytics"):
+            trials = row["trials"][framework]
+            warm.append(statistics.median(statistics.mean(t["epoch_2_3_seconds"]) for t in trials))
+            total.append(statistics.median(t["wall_seconds"] for t in trials))
+        cells.extend(f"{seconds:.2f} s" for seconds in (*warm, *total))
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.extend(["", "[Larger-dataset trials and measured revisions](performance-comparison-large.json)"])
+    return "\n".join(lines)
+
+
 def publish(directory):
     train = json.loads((directory / "training.json").read_text(encoding="utf-8"))
     infer = json.loads((directory / "inference.json").read_text(encoding="utf-8"))
@@ -176,11 +203,16 @@ def publish(directory):
     p95 = sum(r["native"]["p95"] < r["ultralytics"]["p95"] for r in infer_rows)
     counted = len(infer["inputs"]) * sum(m["task"] in {"detect", "segment"} for m in models)
     matched = counted - len(infer["object_count_differences"])
+    larger = json.loads((ROOT / "docs/performance-comparison-large.json").read_text(encoding="utf-8"))
     report = f"""# Montgomery vs Ultralytics
 
-Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. Both ran with FP32 tensors on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
+Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The batch-2 and inference benchmarks ran on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
 
 ## Training
+
+{larger_training_section(larger)}
+
+### Batch 2 on small datasets
 
 Three epochs at batch 2 with four workers, including startup and resumable checkpoints. Each epoch uses 48 classification images or 32 detection/segmentation images, including repeats. The table averages the two-run median for each workload.
 
@@ -202,9 +234,9 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 
-[Raw measurements (JSON)](performance-comparison.json) · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
+[Batch-2 training and inference measurements](performance-comparison.json) · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
-`uv run --locked --project tools tools/benchmark_performance.py`
+Rerun batch-2 training and inference with `uv run --locked --project tools tools/benchmark_performance.py`.
 """
     tags = subprocess.check_output(["git", "tag", "--points-at", revision], cwd=ROOT, text=True).splitlines()
     train["host"]["gpu"] = infer["host"].get("gpu")
