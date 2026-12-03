@@ -199,6 +199,11 @@ impl AugmentationPipeline {
     pub fn phase(&self) -> PipelinePhase {
         self.phase
     }
+
+    pub(crate) fn mixed_images_enabled(&self) -> bool {
+        self.resolved.training && self.phase == PipelinePhase::Open && !self.resolved.config.rect
+    }
+
     pub fn apply(
         &self,
         sample: AugSample,
@@ -219,7 +224,7 @@ impl AugmentationPipeline {
                     &mut trace,
                     key.logical_position as usize,
                 )?;
-                let mixed_enabled = self.phase == PipelinePhase::Open && !self.resolved.config.rect;
+                let mixed_enabled = self.mixed_images_enabled();
                 let copy_paste_mixup = self.resolved.config.copy_paste_mode == CopyPasteMode::Mixup
                     && mixed_enabled
                     && rng.gate(self.resolved.config.copy_paste);
@@ -507,7 +512,7 @@ impl AugmentationPipeline {
         trace: &mut Option<AugmentationTrace>,
         position: usize,
     ) -> Result<AugSample, AugmentationError> {
-        let mixed = self.phase == PipelinePhase::Open && !self.resolved.config.rect;
+        let mixed = self.mixed_images_enabled();
         let mosaic_applied = mixed && rng.gate(self.resolved.config.mosaic);
         if mosaic_applied {
             let count = match self.resolved.config.mosaic_grid {

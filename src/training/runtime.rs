@@ -456,7 +456,7 @@ impl<T: Clone> BoundedLru<T> {
 
 struct LazyPartnerPool<'a> {
     loader: VisionSampleLoader<'a>,
-    cache: BoundedLru<CachedAugSample>,
+    cache: Option<BoundedLru<CachedAugSample>>,
     imgsz: usize,
 }
 
@@ -464,7 +464,7 @@ impl<'a> LazyPartnerPool<'a> {
     fn new(loader: VisionSampleLoader<'a>, capacity: usize, imgsz: usize) -> Self {
         Self {
             loader,
-            cache: BoundedLru::new(capacity),
+            cache: (capacity > 0).then(|| BoundedLru::new(capacity)),
             imgsz,
         }
     }
@@ -473,7 +473,7 @@ impl<'a> LazyPartnerPool<'a> {
         &mut self,
         index: usize,
     ) -> Result<CachedAugSample, crate::data::augmentation::AugmentationError> {
-        if let Some(entry) = self.cache.get(index) {
+        if let Some(entry) = self.cache.as_mut().and_then(|cache| cache.get(index)) {
             return Ok(entry);
         }
         let vision = self.loader.load(index).map_err(|error| {
@@ -482,7 +482,9 @@ impl<'a> LazyPartnerPool<'a> {
         let crowd = vision.targets.iter().map(|target| target.crowd).collect();
         let sample = AugSample::from_vision(vision, index, self.imgsz, false)?;
         let entry = CachedAugSample { sample, crowd };
-        self.cache.insert(index, entry.clone());
+        if let Some(cache) = &mut self.cache {
+            cache.insert(index, entry.clone());
+        }
         Ok(entry)
     }
 }
@@ -512,7 +514,8 @@ impl crate::data::augmentation::PartnerProvider for LazyPartnerPool<'_> {
 struct VisionEpochFormatter<'a> {
     config: &'a TrainingConfig,
     images: &'a [PathBuf],
-    pipeline: AugmentationPipeline,
+    // YOLOX validation uses its inference letterbox in manifest order.
+    pipeline: Option<AugmentationPipeline>,
     pools: Vec<LazyPartnerPool<'a>>,
     order: Vec<usize>,
     epoch: u64,
@@ -532,10 +535,33 @@ impl<'a> VisionEpochFormatter<'a> {
         training: bool,
         shuffle: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let yolox_validation = !training
+            && crate::training::dispatch::recipe_for(config.model.architecture).loss
+                == crate::training::dispatch::LossFamily::YoloxSimOta;
+        if yolox_validation && config.model.input_size[0] != config.model.input_size[1] {
+            return Err("YOLOX validation currently requires a square input".into());
+        }
+        let pipeline = if yolox_validation {
+            None
+        } else {
+            Some(AugmentationPipeline::for_epoch(
+                config.augmentation.resolve(task, training)?,
+                epoch as usize,
+                config.epochs,
+            )?)
+        };
         let capacity = prefetch_sample_capacity(config.batch_size, config.prefetch);
         let worker_count = config.workers.max(1).min(capacity);
-        let capacity_per_worker = capacity / worker_count;
-        let capacity_remainder = capacity % worker_count;
+        let cached_samples = if pipeline
+            .as_ref()
+            .is_some_and(AugmentationPipeline::mixed_images_enabled)
+        {
+            capacity
+        } else {
+            0
+        };
+        let capacity_per_worker = cached_samples / worker_count;
+        let capacity_remainder = cached_samples % worker_count;
         let pools = (0..worker_count)
             .map(|worker| {
                 LazyPartnerPool::new(
@@ -548,13 +574,9 @@ impl<'a> VisionEpochFormatter<'a> {
         Ok(Self {
             config,
             images,
-            pipeline: AugmentationPipeline::for_epoch(
-                config.augmentation.resolve(task, training)?,
-                epoch as usize,
-                config.epochs,
-            )?,
+            pipeline,
             pools,
-            order: if shuffle {
+            order: if shuffle && !yolox_validation {
                 crate::training::data::loader::epoch_permutation(images.len(), config.seed, epoch)
             } else {
                 (0..images.len()).collect()
@@ -593,10 +615,16 @@ impl<'a> VisionEpochFormatter<'a> {
             self.next_sample,
             self.config.batch_size,
             |pool, position, index| {
+                let Some(pipeline) = &self.pipeline else {
+                    return prepare_yolox_validation_sample(
+                        pool.loader.load(index)?,
+                        self.config.model.input_size[0],
+                    );
+                };
                 prepare_vision_sample(
                     self.config,
                     self.images,
-                    &self.pipeline,
+                    pipeline,
                     pool,
                     self.epoch,
                     position,
@@ -655,6 +683,17 @@ struct DetectionBatchSource<'a> {
 }
 
 impl<'a> DetectionBatchSource<'a> {
+    fn validation(
+        config: &'a TrainingConfig,
+        dataset: &'a crate::training::data::ResolvedDataset,
+        device: &'a Device,
+        epoch: u64,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let images = &dataset.val_images;
+        let loader = VisionSampleLoader::new(dataset, images, VisionDatasetSplit::Validation)?;
+        Self::new(config, images, device, epoch, loader, false)
+    }
+
     fn new(
         config: &'a TrainingConfig,
         images: &'a [PathBuf],
@@ -1320,45 +1359,12 @@ fn train_inner(
                     )
                 },
                 |model| {
-                    if matches!(
+                    validate_detection_loaded(
+                        model,
+                        DetectionBatchSource::validation(&config, &dataset, &validation_device, 0)?,
                         model_id,
-                        ModelId::YoloxNano
-                            | ModelId::YoloxTiny
-                            | ModelId::YoloxS
-                            | ModelId::YoloxM
-                            | ModelId::YoloxL
-                            | ModelId::YoloxX
-                    ) {
-                        validate_detection_loaded(
-                            model,
-                            VecDeque::from(build_yolox_validation_batches(
-                                &config,
-                                &dataset,
-                                &dataset.val_images,
-                                &validation_device,
-                            )?),
-                            model_id,
-                            &config.validation,
-                        )
-                    } else {
-                        validate_detection_loaded(
-                            model,
-                            DetectionBatchSource::new(
-                                &config,
-                                &dataset.val_images,
-                                &validation_device,
-                                0,
-                                VisionSampleLoader::new(
-                                    &dataset,
-                                    &dataset.val_images,
-                                    VisionDatasetSplit::Validation,
-                                )?,
-                                false,
-                            )?,
-                            model_id,
-                            &config.validation,
-                        )
-                    }
+                        &config.validation,
+                    )
                 },
                 RunTaskOptions {
                     dry_run: request.dry_run,
@@ -2211,50 +2217,34 @@ fn prepare_classification_sample(
     Ok((sample, metadata))
 }
 
-fn build_yolox_validation_batches(
-    config: &TrainingConfig,
-    dataset: &crate::training::data::ResolvedDataset,
-    images: &[PathBuf],
-    device: &burn::tensor::Device,
-) -> Result<Vec<DetectionBatch>, Box<dyn Error + Send + Sync>> {
-    let [height, width] = config.model.input_size;
-    if height != width {
-        return Err("YOLOX validation currently requires a square input".into());
+fn prepare_yolox_validation_sample(
+    sample: crate::training::data::VisionSample,
+    size: usize,
+) -> Result<(FormattedDetectionSample, ImageMeta), Box<dyn Error + Send + Sync>> {
+    let crowd = sample.targets.iter().map(|target| target.crowd).collect();
+    let mut prepared = crate::data::LetterboxedImage::yolox(&sample.image, size);
+    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
+    let rgb = prepared.take_image().into_rgb8();
+    let chw = ByteImage::new(size, size, 3, ColorOrder::Rgb, rgb.into_raw())?.into_chw(false);
+    let mut classes = Vec::with_capacity(sample.targets.len());
+    let mut boxes = Vec::with_capacity(sample.targets.len());
+    for target in sample.targets {
+        let xmin = target.bbox.xmin * scale + pad_x;
+        let ymin = target.bbox.ymin * scale + pad_y;
+        let xmax = target.bbox.xmax * scale + pad_x;
+        let ymax = target.bbox.ymax * scale + pad_y;
+        classes.push(u32::try_from(target.class_id)?);
+        boxes.push([
+            (xmin + xmax) * 0.5 / size as f32,
+            (ymin + ymax) * 0.5 / size as f32,
+            (xmax - xmin) / size as f32,
+            (ymax - ymin) / size as f32,
+        ]);
     }
-    let mut formatted = Vec::with_capacity(images.len());
-    let mut metadata = Vec::with_capacity(images.len());
-    for sample in load_vision_samples(dataset, images, false)? {
-        let crowd = sample.targets.iter().map(|target| target.crowd).collect();
-        let prepared = crate::data::LetterboxedImage::yolox(&sample.image, width);
-        let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-        let rgb = prepared.image().to_rgb8();
-        let mut chw = vec![0_u8; 3 * height * width];
-        for y in 0..height {
-            for x in 0..width {
-                let pixel = rgb.get_pixel(x as u32, y as u32).0;
-                for channel in 0..3 {
-                    chw[(channel * height + y) * width + x] = pixel[channel];
-                }
-            }
-        }
-        let mut classes = Vec::with_capacity(sample.targets.len());
-        let mut boxes = Vec::with_capacity(sample.targets.len());
-        for target in sample.targets {
-            let xmin = target.bbox.xmin * scale + pad_x;
-            let ymin = target.bbox.ymin * scale + pad_y;
-            let xmax = target.bbox.xmax * scale + pad_x;
-            let ymax = target.bbox.ymax * scale + pad_y;
-            classes.push(u32::try_from(target.class_id)?);
-            boxes.push([
-                (xmin + xmax) * 0.5 / width as f32,
-                (ymin + ymax) * 0.5 / height as f32,
-                (xmax - xmin) / width as f32,
-                (ymax - ymin) / height as f32,
-            ]);
-        }
-        formatted.push(FormattedDetectionSample {
+    Ok((
+        FormattedDetectionSample {
             image_chw_u8: chw,
-            image_shape: [3, height, width],
+            image_shape: [3, size, size],
             classes,
             boxes_xywh_normalized: boxes,
             masks: None,
@@ -2263,88 +2253,21 @@ fn build_yolox_validation_batches(
                     sample.source_size[1] as usize,
                     sample.source_size[0] as usize,
                 ],
-                current_shape: [height, width],
+                current_shape: [size, size],
                 ratio: [scale, scale],
                 pad: [pad_x, pad_y],
                 reversible: true,
             },
-        });
-        metadata.push(ImageMeta {
+        },
+        ImageMeta {
             image_id: sample.image_id,
             source_size: sample.source_size,
-            canvas_size: [width as u32, height as u32],
+            canvas_size: [size as u32; 2],
             scale: [scale, scale],
             pad: [pad_x, pad_y],
             crowd,
-        });
-    }
-    let mut batches = Vec::new();
-    for start in (0..formatted.len()).step_by(config.batch_size) {
-        let end = (start + config.batch_size).min(formatted.len());
-        batches.push(
-            FormattedDetectionBatch::collate(&formatted[start..end])?
-                .into_device(metadata[start..end].to_vec(), device)?,
-        );
-    }
-    Ok(batches)
-}
-
-fn load_vision_samples(
-    dataset: &crate::training::data::ResolvedDataset,
-    images: &[PathBuf],
-    training: bool,
-) -> Result<Vec<crate::training::data::VisionSample>, Box<dyn Error + Send + Sync>> {
-    match dataset.format {
-        DatasetFormat::Yolo => images
-            .iter()
-            .map(|path| {
-                crate::training::data::loader::load_yolo_sample(dataset, path)
-                    .map_err(|error| -> Box<dyn Error + Send + Sync> { Box::new(error) })
-            })
-            .collect(),
-        DatasetFormat::Coco => {
-            let annotation = if images == dataset.train_images {
-                dataset.train_annotations.as_ref()
-            } else if images == dataset.val_images {
-                dataset.val_annotations.as_ref()
-            } else if images == dataset.test_images {
-                dataset.test_annotations.as_ref()
-            } else {
-                None
-            }
-            .ok_or("COCO split has no resolved annotation file")?;
-            let images_root = images
-                .first()
-                .and_then(|path| path.parent())
-                .ok_or("COCO split contains no image root")?;
-            let loaded = crate::training::data::coco::load(annotation, images_root)?;
-            if loaded.class_names != dataset.class_names {
-                return Err("COCO category table differs from dataset names".into());
-            }
-            let mut by_path = loaded
-                .sample_paths
-                .into_iter()
-                .zip(loaded.samples)
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let mut selected = Vec::with_capacity(images.len());
-            for path in images {
-                let mut sample = by_path.remove(path).ok_or_else(|| {
-                    format!(
-                        "COCO annotations have no image record for {}",
-                        path.display()
-                    )
-                })?;
-                if training {
-                    sample.targets.retain(|target| !target.crowd);
-                }
-                selected.push(sample);
-            }
-            Ok(selected)
-        }
-        DatasetFormat::ClassificationFolders => {
-            Err("classification folders cannot feed a detector loader".into())
-        }
-    }
+        },
+    ))
 }
 
 pub fn inspect_checkpoint(
@@ -2469,35 +2392,7 @@ fn validate_resolved(
     eprintln!("Validation adapter: {adapter}");
     let classes = config.model.num_classes;
     if config.model.task == crate::training::TaskKind::Detect {
-        let batches: Box<dyn EpochBatchSource<DetectionBatch> + '_> = if matches!(
-            config.model.architecture,
-            ModelId::YoloxNano
-                | ModelId::YoloxTiny
-                | ModelId::YoloxS
-                | ModelId::YoloxM
-                | ModelId::YoloxL
-                | ModelId::YoloxX
-        ) {
-            Box::new(VecDeque::from(build_yolox_validation_batches(
-                &config,
-                &dataset,
-                &dataset.val_images,
-                &device,
-            )?))
-        } else {
-            Box::new(DetectionBatchSource::new(
-                &config,
-                &dataset.val_images,
-                &device,
-                epoch,
-                VisionSampleLoader::new(
-                    &dataset,
-                    &dataset.val_images,
-                    VisionDatasetSplit::Validation,
-                )?,
-                false,
-            )?)
-        };
+        let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
         macro_rules! run_detect {
             ($model:expr) => {{
                 let model = load_validation_model($model, weights, &device)?;
@@ -3457,6 +3352,39 @@ mod tests {
         assert_eq!(cache.peak, 4);
         assert_eq!(prefetch_sample_capacity(8, 2), 16);
         assert_eq!(prefetch_sample_capacity(usize::MAX, 2), usize::MAX);
+    }
+
+    #[test]
+    fn yolox_validation_preserves_rgb_padding_boxes_and_crowd() {
+        use crate::training::data::{DetectionTarget, VisionSample};
+        use crate::training::geometry::BoxXyxy;
+        let image = image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let (sample, meta) = prepare_yolox_validation_sample(
+            VisionSample {
+                image: image.into(),
+                targets: vec![DetectionTarget {
+                    class_id: 3,
+                    bbox: BoxXyxy::new([0., 0., 2., 1.]).unwrap(),
+                    segmentation: None,
+                    crowd: true,
+                    source_annotation_id: None,
+                }],
+                image_id: "example".into(),
+                source_size: [2, 1],
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            sample.image_chw_u8,
+            [1, 4, 114, 114, 2, 5, 114, 114, 3, 6, 114, 114]
+        );
+        assert_eq!(sample.classes, [3]);
+        assert_eq!(sample.boxes_xywh_normalized, [[0.5, 0.25, 1.0, 0.5]]);
+        assert_eq!(meta.crowd, [true]);
+        assert_eq!(meta.image_id, "example");
+        assert_eq!(meta.source_size, [2, 1]);
+        assert_eq!(meta.pad, [0.0; 2]);
     }
 
     #[test]

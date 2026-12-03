@@ -293,7 +293,7 @@ impl LetterboxedImage {
         )
     }
 
-    #[cfg(any(test, feature = "training"))]
+    #[cfg(test)]
     pub(crate) fn image(&self) -> &DynamicImage {
         &self.image
     }

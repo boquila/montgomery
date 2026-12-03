@@ -82,7 +82,7 @@ pub fn apply(
     let boxes = sample.instances.boxes().iter().map(|b| b.0).collect();
     let c = sample.image.channels();
     Ok(FormattedDetectionSample {
-        image_chw_u8: into_chw(sample.image, retain_bgr),
+        image_chw_u8: sample.image.into_chw(retain_bgr),
         image_shape: [c, h, w],
         classes: sample.classes,
         boxes_xywh_normalized: boxes,
@@ -91,28 +91,30 @@ pub fn apply(
     })
 }
 
-fn into_chw(image: super::ByteImage, retain_bgr: bool) -> Vec<u8> {
-    let channels = image.channels();
-    if channels == 1 {
-        return image.into_data();
-    }
-    let mut chw = Vec::with_capacity(image.data().len());
-    if channels == 3 {
-        let order = if !retain_bgr && image.color() == ColorOrder::Bgr {
-            [2, 1, 0]
+impl super::ByteImage {
+    pub(crate) fn into_chw(self, retain_bgr: bool) -> Vec<u8> {
+        let channels = self.channels();
+        if channels == 1 {
+            return self.into_data();
+        }
+        let mut chw = Vec::with_capacity(self.data().len());
+        if channels == 3 {
+            let order = if !retain_bgr && self.color() == ColorOrder::Bgr {
+                [2, 1, 0]
+            } else {
+                [0, 1, 2]
+            };
+            let pixels = self.data().as_chunks::<3>().0;
+            for channel in order {
+                chw.extend(pixels.iter().map(|pixel| pixel[channel]));
+            }
         } else {
-            [0, 1, 2]
-        };
-        let pixels = image.data().as_chunks::<3>().0;
-        for channel in order {
-            chw.extend(pixels.iter().map(|pixel| pixel[channel]));
+            for channel in 0..channels {
+                chw.extend(self.data()[channel..].iter().step_by(channels).copied());
+            }
         }
-    } else {
-        for channel in 0..channels {
-            chw.extend(image.data()[channel..].iter().step_by(channels).copied());
-        }
+        chw
     }
-    chw
 }
 
 #[cfg(test)]
@@ -136,7 +138,7 @@ mod tests {
             ),
         ] {
             let image = ByteImage::new(2, 1, c, color, (0..2 * c as u8).collect()).unwrap();
-            assert_eq!(into_chw(image, retain), expected);
+            assert_eq!(image.into_chw(retain), expected);
         }
     }
 
