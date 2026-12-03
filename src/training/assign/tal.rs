@@ -1,4 +1,4 @@
-use crate::training::geometry::{AnchorPoint, BoxXyxy, iou::ciou};
+use crate::training::geometry::{AnchorPoint, BoxXyxy, iou::CiouTarget};
 
 #[derive(Debug, Clone)]
 pub struct TalGroundTruth {
@@ -121,7 +121,7 @@ pub(crate) fn assign_one_to_one(
 }
 
 struct TargetRegion {
-    bbox: BoxXyxy,
+    truth: CiouTarget,
     region: BoxXyxy,
     score_offset: usize,
     score_stride: usize,
@@ -180,7 +180,7 @@ fn assign_inner(
             region.height = small_extent;
         }
         let target = TargetRegion {
-            bbox: gt.bbox,
+            truth: CiouTarget::new(gt.bbox),
             region: region.to_xyxy(),
             score_offset,
             score_stride,
@@ -194,7 +194,7 @@ fn assign_inner(
                 continue;
             }
             let overlap = if inside {
-                ciou(gt.bbox, predictions.bbox(anchor_index)).max(0.0)
+                target.truth.ciou(predictions.bbox(anchor_index)).max(0.0)
             } else {
                 0.0
             };
@@ -234,7 +234,7 @@ fn assign_inner(
             let mut best = (0, 0.0);
             for (gt_index, target) in regions.iter().enumerate() {
                 if target.contains(anchors[index]) {
-                    let overlap = ciou(target.bbox, predictions.bbox(index)).max(0.0);
+                    let overlap = target.truth.ciou(predictions.bbox(index)).max(0.0);
                     if overlap > best.1 {
                         best = (gt_index, overlap);
                     }
