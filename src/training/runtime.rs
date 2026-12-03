@@ -223,9 +223,9 @@ impl<'a> ClassificationBatchSource<'a> {
                     rank: 0,
                     path: &metadata.image_id,
                 };
-                let (pixels, _) = self
+                let pixels = self
                     .pipeline
-                    .apply_pixels(image, class_id, key, |image| format(&self.pipeline, image))?;
+                    .apply_pixels(image, key, None, |image| format(&self.pipeline, image))?;
                 Ok(((pixels, class_id), metadata))
             },
         )?;

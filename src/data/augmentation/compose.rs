@@ -13,6 +13,7 @@ use super::{
     perspective::{self, PerspectiveParams, PerspectiveRanges},
     photometric,
     sample::AugmentationError,
+    trace::record_event,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,23 +81,6 @@ pub struct AugmentationCounters {
     pub skipped: BTreeMap<String, u64>,
     pub samples: u64,
     pub surviving_instances: u64,
-}
-
-fn record_event(
-    trace: &mut Option<AugmentationTrace>,
-    path: &str,
-    transform: &str,
-    applied: bool,
-    before: usize,
-    after: usize,
-    params: impl IntoIterator<Item = (String, TraceValue)>,
-) {
-    if let Some(trace) = trace {
-        let mut event = TraceEvent::new(path, transform, applied, before);
-        event.after_instances = after;
-        event.params.extend(params);
-        trace.events.push(event);
-    }
 }
 
 impl AugmentationCounters {
@@ -240,16 +224,17 @@ impl AugmentationPipeline {
                     current = copy_paste::mixup(current, partner, self.resolved.config.copy_paste)?;
                 }
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "mixed/copy-paste",
                     "copy-paste-mixup",
                     copy_paste_mixup,
-                    before,
-                    current.instances.len(),
-                    [(
-                        "fraction".into(),
-                        TraceValue::Float(self.resolved.config.copy_paste as f64),
-                    )],
+                    [before, current.instances.len()],
+                    || {
+                        [(
+                            "fraction".into(),
+                            TraceValue::Float(self.resolved.config.copy_paste as f64),
+                        )]
+                    },
                 );
                 let mixup_applied = mixed_enabled && rng.gate(self.resolved.config.mixup);
                 let before = current.instances.len();
@@ -267,15 +252,16 @@ impl AugmentationPipeline {
                     current = mixup::apply(current, partner, ratio)?;
                 }
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "mixed/mixup",
                     "mixup",
                     mixup_applied,
-                    before,
-                    current.instances.len(),
-                    mixup_ratio
-                        .into_iter()
-                        .map(|ratio| ("ratio".into(), TraceValue::Float(ratio as f64))),
+                    [before, current.instances.len()],
+                    || {
+                        mixup_ratio
+                            .into_iter()
+                            .map(|ratio| ("ratio".into(), TraceValue::Float(ratio as f64)))
+                    },
                 );
                 let cutmix_applied = mixed_enabled && rng.gate(self.resolved.config.cutmix);
                 let before = current.instances.len();
@@ -314,31 +300,31 @@ impl AugmentationPipeline {
                     }
                 }
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "mixed/cutmix",
                     "cutmix",
                     cutmix_applied,
-                    before,
-                    current.instances.len(),
-                    cutmix_rect.into_iter().map(|rect| {
-                        (
-                            "rectangle".into(),
-                            TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
-                        )
-                    }),
+                    [before, current.instances.len()],
+                    || {
+                        cutmix_rect.into_iter().map(|rect| {
+                            (
+                                "rectangle".into(),
+                                TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
+                            )
+                        })
+                    },
                 );
                 for transform in &self.resolved.config.photometric {
                     let applied = rng.gate(transform.probability());
                     let before = current.instances.len();
                     if !applied {
                         record_event(
-                            &mut trace,
+                            trace.as_mut(),
                             "photometric",
-                            &format!("{transform:?}"),
+                            format_args!("{transform:?}"),
                             false,
-                            before,
-                            before,
-                            [],
+                            [before, before],
+                            || [],
                         );
                         continue;
                     }
@@ -376,13 +362,12 @@ impl AugmentationPipeline {
                         }
                     };
                     record_event(
-                        &mut trace,
+                        trace.as_mut(),
                         "photometric",
-                        &format!("{transform:?}"),
+                        format_args!("{transform:?}"),
                         true,
-                        before,
-                        current.instances.len(),
-                        [],
+                        [before, current.instances.len()],
+                        || [],
                     );
                 }
                 let gains = [
@@ -394,16 +379,17 @@ impl AugmentationPipeline {
                     current = hsv::apply(current, gains)?;
                 }
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "color/hsv",
                     "random-hsv",
                     gains != [0.; 3],
-                    current.instances.len(),
-                    current.instances.len(),
-                    [(
-                        "gains".into(),
-                        TraceValue::Floats(gains.into_iter().map(|v| v as f64).collect()),
-                    )],
+                    [current.instances.len(), current.instances.len()],
+                    || {
+                        [(
+                            "gains".into(),
+                            TraceValue::Floats(gains.into_iter().map(|v| v as f64).collect()),
+                        )]
+                    },
                 );
                 let flip_vertical = rng.gate(self.resolved.config.flipud);
                 let before = current.instances.len();
@@ -411,13 +397,12 @@ impl AugmentationPipeline {
                     current = flip::vertical(current)?;
                 }
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "flip/vertical",
                     "flip-vertical",
                     flip_vertical,
-                    before,
-                    current.instances.len(),
-                    [],
+                    [before, current.instances.len()],
+                    || [],
                 );
                 let flip_horizontal = rng.gate(self.resolved.config.fliplr);
                 let before = current.instances.len();
@@ -425,13 +410,12 @@ impl AugmentationPipeline {
                     current = flip::horizontal(current)?;
                 }
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "flip/horizontal",
                     "flip-horizontal",
                     flip_horizontal,
-                    before,
-                    current.instances.len(),
-                    [],
+                    [before, current.instances.len()],
+                    || [],
                 );
             } else {
                 let before = current.instances.len();
@@ -440,16 +424,17 @@ impl AugmentationPipeline {
                     LetterBoxParams::validation(self.resolved.config.imgsz),
                 )?;
                 record_event(
-                    &mut trace,
+                    trace.as_mut(),
                     "validation/letterbox",
                     "letterbox",
                     true,
-                    before,
-                    current.instances.len(),
-                    [(
-                        "shape".into(),
-                        TraceValue::Integers(vec![self.resolved.config.imgsz as i64; 2]),
-                    )],
+                    [before, current.instances.len()],
+                    || {
+                        [(
+                            "shape".into(),
+                            TraceValue::Integers(vec![self.resolved.config.imgsz as i64; 2]),
+                        )]
+                    },
                 );
             }
             let retain_bgr = rng.unit() < self.resolved.config.bgr;
@@ -462,13 +447,12 @@ impl AugmentationPipeline {
                 retain_bgr,
             )?;
             record_event(
-                &mut trace,
+                trace.as_mut(),
                 "format",
                 "format",
                 true,
-                before,
-                formatted.classes.len(),
-                [("retain_bgr".into(), TraceValue::Bool(retain_bgr))],
+                [before, formatted.classes.len()],
+                || [("retain_bgr".into(), TraceValue::Bool(retain_bgr))],
             );
             Ok(formatted)
         })();
@@ -520,12 +504,13 @@ impl AugmentationPipeline {
                 MosaicGrid::Nine => 8,
             };
             let mut partners = Vec::with_capacity(count);
-            let mut indexes = Vec::new();
             for draw in 0..count {
-                let p = self.partner(provider, position, draw + 1)?;
-                indexes.push(p.source.primary_index);
-                partners.push(p);
+                partners.push(self.partner(provider, position, draw + 1)?);
             }
+            let indexes = trace
+                .as_ref()
+                .map(|_| partners.iter().map(|p| p.source.primary_index).collect())
+                .unwrap_or_default();
             let center = [
                 rng.uniform_inclusive_i32(
                     (self.resolved.config.imgsz / 2) as i32,
@@ -556,16 +541,17 @@ impl AugmentationPipeline {
             }
         } else {
             record_event(
-                trace,
+                trace.as_mut(),
                 "pre/mosaic",
                 "mosaic",
                 false,
-                current.instances.len(),
-                current.instances.len(),
-                [(
-                    "probability".into(),
-                    TraceValue::Float(self.resolved.config.mosaic as f64),
-                )],
+                [current.instances.len(), current.instances.len()],
+                || {
+                    [(
+                        "probability".into(),
+                        TraceValue::Float(self.resolved.config.mosaic as f64),
+                    )]
+                },
             );
         }
         if self.resolved.config.copy_paste_mode == CopyPasteMode::Flip
@@ -574,22 +560,24 @@ impl AugmentationPipeline {
             let before = current.instances.len();
             current = copy_paste::flip(current, self.resolved.config.copy_paste)?;
             record_event(
-                trace,
+                trace.as_mut(),
                 "pre/copy-paste",
                 "copy-paste-flip",
                 self.resolved.config.copy_paste > 0.0,
-                before,
-                current.instances.len(),
-                [(
-                    "fraction".into(),
-                    TraceValue::Float(self.resolved.config.copy_paste as f64),
-                )],
+                [before, current.instances.len()],
+                || {
+                    [(
+                        "fraction".into(),
+                        TraceValue::Float(self.resolved.config.copy_paste as f64),
+                    )]
+                },
             );
         }
         let output = [self.resolved.config.imgsz; 2];
+        let input = [current.image.height(), current.image.width()];
         let params = PerspectiveParams::sample(
             rng,
-            [current.image.height(), current.image.width()],
+            input,
             output,
             PerspectiveRanges {
                 degrees: self.resolved.config.degrees,
@@ -600,9 +588,9 @@ impl AugmentationPipeline {
             },
         );
         let before = current.instances.len();
-        let matrix = perspective::matrix([current.image.height(), current.image.width()], params);
         current = perspective::apply(current, params)?;
         if let Some(trace) = trace {
+            let matrix = perspective::matrix(input, params);
             let mut event =
                 TraceEvent::new("pre/random-perspective", "random-perspective", true, before);
             event.after_instances = current.instances.len();

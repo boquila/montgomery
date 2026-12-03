@@ -4,11 +4,12 @@
 
 use super::{
     AugRng, AugmentationTrace, AutoAugmentPolicy, ByteImage, ColorOrder, Interpolation,
-    ResolvedAugmentationConfig, SeedKey, TraceEvent, TraceValue,
+    ResolvedAugmentationConfig, SeedKey, TraceValue,
     photometric::map_intensities,
     resize::{mat_mul, resize, resize_region, warp},
     round_pixel,
     sample::AugmentationError,
+    trace::record_event,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +38,7 @@ impl ClassificationPipeline {
         class_id: u32,
         key: SeedKey<'_>,
     ) -> Result<FormattedClassificationSample, AugmentationError> {
-        self.apply_traced(image, class_id, key).map(|value| value.0)
+        self.apply_formatted(image, class_id, key, None)
     }
 
     pub fn apply_traced(
@@ -46,16 +47,24 @@ impl ClassificationPipeline {
         class_id: u32,
         key: SeedKey<'_>,
     ) -> Result<(FormattedClassificationSample, AugmentationTrace), AugmentationError> {
-        let (image_chw_f32, trace) =
-            self.apply_pixels(image, class_id, key, |image| self.normalized_chw(image))?;
-        Ok((
-            FormattedClassificationSample {
-                image_chw_f32,
-                image_shape: self.image_shape(),
-                class_id,
-            },
-            trace,
-        ))
+        let mut trace = AugmentationTrace::new(format!("class-{class_id}"));
+        let sample = self.apply_formatted(image, class_id, key, Some(&mut trace))?;
+        Ok((sample, trace))
+    }
+
+    fn apply_formatted(
+        &self,
+        image: ByteImage,
+        class_id: u32,
+        key: SeedKey<'_>,
+        trace: Option<&mut AugmentationTrace>,
+    ) -> Result<FormattedClassificationSample, AugmentationError> {
+        Ok(FormattedClassificationSample {
+            image_chw_f32: self
+                .apply_pixels(image, key, trace, |image| self.normalized_chw(image))?,
+            image_shape: self.image_shape(),
+            class_id,
+        })
     }
 
     pub(crate) fn image_shape(&self) -> [usize; 3] {
@@ -86,10 +95,10 @@ impl ClassificationPipeline {
     pub(crate) fn apply_pixels<T: Copy + Default>(
         &self,
         mut image: ByteImage,
-        class_id: u32,
         key: SeedKey<'_>,
+        mut trace: Option<&mut AugmentationTrace>,
         format: impl FnOnce(ByteImage) -> Result<Vec<T>, AugmentationError>,
-    ) -> Result<(Vec<T>, AugmentationTrace), AugmentationError> {
+    ) -> Result<Vec<T>, AugmentationError> {
         if image.channels() != 3 {
             return Err(AugmentationError::new(
                 "classification requires a three-channel image",
@@ -101,7 +110,6 @@ impl ClassificationPipeline {
             }
             image.set_color(ColorOrder::Rgb);
         }
-        let mut trace = AugmentationTrace::new(format!("class-{class_id}"));
         let mut rng = AugRng::new(key);
         let side = self.config.config.imgsz;
         if self.config.training {
@@ -112,53 +120,64 @@ impl ClassificationPipeline {
                 self.config.config.classification_crop_scale,
                 self.config.config.classification_crop_ratio,
             );
-            let mut crop_event = TraceEvent::new("classify/crop", "random-resized-crop", true, 1);
-            crop_event.params.insert(
-                "rectangle".into(),
-                TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
+            record_event(
+                trace.as_deref_mut(),
+                "classify/crop",
+                "random-resized-crop",
+                true,
+                [1, 1],
+                || {
+                    [(
+                        "rectangle".into(),
+                        TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
+                    )]
+                },
             );
-            trace.events.push(crop_event);
             image = resize_region(&image, rect, [side, side], Interpolation::Bilinear)?;
             let horizontal = rng.gate(0.5);
             if horizontal {
                 image.flip_horizontal();
             }
-            trace.events.push(TraceEvent::new(
+            record_event(
+                trace.as_deref_mut(),
                 "classify/hflip",
                 "horizontal-flip",
                 horizontal,
-                1,
-            ));
+                [1, 1],
+                || [],
+            );
             let vertical = self.config.config.flipud > 0. && rng.gate(self.config.config.flipud);
             if vertical {
                 image.flip_vertical();
             }
-            trace.events.push(TraceEvent::new(
+            record_event(
+                trace.as_deref_mut(),
                 "classify/vflip",
                 "vertical-flip",
                 vertical,
-                1,
-            ));
+                [1, 1],
+                || [],
+            );
             if self.config.config.auto_augment == AutoAugmentPolicy::Randaugment {
                 randaugment(&mut image, &mut rng, 2, 9, 31)?;
             }
-            let mut policy = TraceEvent::new(
+            record_event(
+                trace.as_deref_mut(),
                 "classify/policy",
                 "auto-augment",
                 self.config.config.auto_augment != AutoAugmentPolicy::None,
-                1,
+                [1, 1],
+                || {
+                    [
+                        (
+                            "policy".into(),
+                            TraceValue::Text(format!("{:?}", self.config.config.auto_augment)),
+                        ),
+                        ("num_ops".into(), TraceValue::Integer(2)),
+                        ("magnitude".into(), TraceValue::Integer(9)),
+                    ]
+                },
             );
-            policy.params.insert(
-                "policy".into(),
-                TraceValue::Text(format!("{:?}", self.config.config.auto_augment)),
-            );
-            policy
-                .params
-                .insert("num_ops".into(), TraceValue::Integer(2));
-            policy
-                .params
-                .insert("magnitude".into(), TraceValue::Integer(9));
-            trace.events.push(policy);
             if self.config.config.auto_augment == AutoAugmentPolicy::None
                 || self.config.config.classification_force_color_jitter
             {
@@ -186,17 +205,24 @@ impl ClassificationPipeline {
                 [side, side],
                 Interpolation::Bilinear,
             )?;
-            let mut event = TraceEvent::new("classify/validation", "resize-center-crop", true, 1);
-            event.params.insert(
-                "crop".into(),
-                TraceValue::Integers(vec![
-                    left as i64,
-                    top as i64,
-                    (left + side) as i64,
-                    (top + side) as i64,
-                ]),
+            record_event(
+                trace.as_deref_mut(),
+                "classify/validation",
+                "resize-center-crop",
+                true,
+                [1, 1],
+                || {
+                    [(
+                        "crop".into(),
+                        TraceValue::Integers(vec![
+                            left as i64,
+                            top as i64,
+                            (left + side) as i64,
+                            (top + side) as i64,
+                        ]),
+                    )]
+                },
             );
-            trace.events.push(event);
         }
         let mut chw = format(image)?;
         let erase_gate = self.config.training && rng.gate(self.config.config.erasing);
@@ -212,12 +238,15 @@ impl ClassificationPipeline {
         } else {
             false
         };
-        let mut erase_event = TraceEvent::new("classify/erase", "random-erasing", erased, 1);
-        erase_event
-            .params
-            .insert("gate".into(), TraceValue::Bool(erase_gate));
-        trace.events.push(erase_event);
-        Ok((chw, trace))
+        record_event(
+            trace,
+            "classify/erase",
+            "random-erasing",
+            erased,
+            [1, 1],
+            || [("gate".into(), TraceValue::Bool(erase_gate))],
+        );
+        Ok(chw)
     }
 }
 
@@ -614,8 +643,15 @@ mod tests {
         let (expected, trace) = pipeline
             .apply_traced(image.clone(), 2, key.clone())
             .unwrap();
-        let (bytes, actual_trace) = pipeline
-            .apply_pixels(image, 2, key, |image| Ok(image.into_chw(false)))
+        let mut actual_trace = AugmentationTrace::new("class-2");
+        assert_eq!(
+            expected,
+            pipeline.apply(image.clone(), 2, key.clone()).unwrap()
+        );
+        let bytes = pipeline
+            .apply_pixels(image, key, Some(&mut actual_trace), |image| {
+                Ok(image.into_chw(false))
+            })
             .unwrap();
         assert!(trace.events.last().unwrap().applied);
         assert_eq!(trace, actual_trace);

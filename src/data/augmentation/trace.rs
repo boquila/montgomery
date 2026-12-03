@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use super::{TRACE_SCHEMA_VERSION, ULTRALYTICS_SOURCE_COMMIT, sample::AugmentationError};
 
@@ -43,6 +43,22 @@ impl TraceEvent {
             partners: vec![],
             children: vec![],
         }
+    }
+}
+
+pub(super) fn record_event<P: IntoIterator<Item = (String, TraceValue)>>(
+    trace: Option<&mut AugmentationTrace>,
+    path: &str,
+    transform: impl fmt::Display,
+    applied: bool,
+    [before, after]: [usize; 2],
+    params: impl FnOnce() -> P,
+) {
+    if let Some(trace) = trace {
+        let mut event = TraceEvent::new(path, transform.to_string(), applied, before);
+        event.after_instances = after;
+        event.params.extend(params());
+        trace.events.push(event);
     }
 }
 
