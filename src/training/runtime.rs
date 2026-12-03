@@ -2702,24 +2702,21 @@ where
         .next_batch()
         .map_err(Box::<dyn Error + Send + Sync>::from)?
     {
-        let logits_data = model.classification_logits(batch.images).into_data();
-        let classes_data = batch.classes.into_data();
+        let [logits_data, classes_data]: [_; 2] = burn::tensor::Transaction::default()
+            .register(model.classification_logits(batch.images))
+            .register(batch.classes)
+            .execute()
+            .try_into()
+            .expect("registered logits and labels");
         let [batch_size, class_count] = logits_data.shape().dims::<2>();
         let values = logits_data.as_slice::<f32>()?;
-        let labels = classes_data
-            .as_slice::<i32>()?
-            .iter()
-            .map(|value| i64::from(*value))
-            .collect::<Vec<_>>();
-        let rows = values
-            .chunks_exact(class_count)
-            .map(Vec::from)
-            .collect::<Vec<_>>();
-        let labels = labels
-            .into_iter()
-            .map(usize::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let metrics = crate::training::loss::classification::classification_loss(&rows, &labels)?;
+        if class_count == 0 {
+            return Err("classifier returned zero classes".into());
+        }
+        let metrics = crate::training::loss::classification::classification_metrics(
+            values.chunks_exact(class_count),
+            classes_data.as_slice::<i32>()?.iter().copied(),
+        )?;
         loss += f64::from(metrics.mean_loss) * batch_size as f64;
         top1 += metrics.top1_correct;
         top5 += metrics.top5_correct;

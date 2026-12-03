@@ -19,37 +19,41 @@ pub fn classification_loss(
     logits: &[Vec<f32>],
     classes: &[usize],
 ) -> Result<ClassificationMetrics, &'static str> {
-    if logits.len() != classes.len() {
+    classification_metrics(logits.iter().map(Vec::as_slice), classes.iter().copied())
+}
+
+pub(crate) fn classification_metrics<'a, T: TryInto<usize>>(
+    logits: impl ExactSizeIterator<Item = &'a [f32]>,
+    classes: impl ExactSizeIterator<Item = T>,
+) -> Result<ClassificationMetrics, &'static str> {
+    let count = logits.len();
+    if count != classes.len() {
         return Err("logit and target batch sizes differ");
-    }
-    if logits.is_empty() {
-        return Ok(ClassificationMetrics {
-            mean_loss: 0.0,
-            top1_correct: 0,
-            top5_correct: 0,
-            count: 0,
-        });
     }
     let mut loss = 0.0;
     let mut top1 = 0;
     let mut top5 = 0;
-    for (row, class) in logits.iter().zip(classes) {
-        loss += cross_entropy(row, *class)?;
-        let mut order: Vec<usize> = (0..row.len()).collect();
-        order.sort_by(|a, b| row[*b].total_cmp(&row[*a]).then_with(|| a.cmp(b)));
-        top1 += usize::from(order.first() == Some(class));
-        top5 += usize::from(
-            order
-                .iter()
-                .take(5.min(row.len()))
-                .any(|item| item == class),
-        );
+    for (row, class) in logits.zip(classes) {
+        let class = class.try_into().map_err(|_| "class index outside logits")?;
+        loss += cross_entropy(row, class)?;
+        // Equal scores rank the lower class index first.
+        let ahead = (0..row.len())
+            .filter(|&i| {
+                row[i]
+                    .total_cmp(&row[class])
+                    .then_with(|| class.cmp(&i))
+                    .is_gt()
+            })
+            .take(5)
+            .count();
+        top1 += usize::from(ahead == 0);
+        top5 += usize::from(ahead < 5);
     }
     Ok(ClassificationMetrics {
-        mean_loss: loss / logits.len() as f32,
+        mean_loss: loss / count.max(1) as f32,
         top1_correct: top1,
         top5_correct: top5,
-        count: logits.len(),
+        count,
     })
 }
 
@@ -152,5 +156,27 @@ mod tests {
         let metrics = classification_loss(&[vec![0.0, 2.0, 1.0]], &[2]).unwrap();
         assert_eq!(metrics.top1_correct, 0);
         assert_eq!(metrics.top5_correct, 1);
+    }
+
+    #[test]
+    fn topk_matches_sorted_scores_at_ties_and_rank_boundaries() {
+        let row = vec![
+            2.,
+            2.,
+            -0.,
+            0.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.,
+            f32::NAN,
+        ];
+        let mut order: Vec<_> = (0..row.len()).collect();
+        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
+        for (rank, class) in order.into_iter().enumerate() {
+            let metrics = classification_loss(std::slice::from_ref(&row), &[class]).unwrap();
+            assert_eq!(metrics.top1_correct, usize::from(rank == 0));
+            assert_eq!(metrics.top5_correct, usize::from(rank < 5));
+        }
+        assert_eq!(classification_loss(&[], &[]).unwrap().mean_loss, 0.);
     }
 }
