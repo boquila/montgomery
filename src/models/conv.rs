@@ -11,6 +11,18 @@ use burn::{
 mod dense_activation;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_conv;
+#[cfg(feature = "training")]
+mod training;
+
+pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff()
+        && let Some(output) = training::forward(conv, &input)
+    {
+        return output;
+    }
+    conv.forward(input)
+}
 
 /// Ultralytics `Conv` module: convolution, batch normalization, and optional SiLU activation.
 ///
@@ -47,7 +59,7 @@ impl Conv {
         {
             return output;
         }
-        let x = self.conv.forward(input);
+        let x = spatial_conv(&self.conv, input);
         if self.folded {
             // The prepared FP32 inference graph can express SiLU directly, avoiding
             // the extra log and exp used by Burn's general sigmoid implementation.

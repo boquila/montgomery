@@ -3951,6 +3951,7 @@ name = "montgomery"
 version = "0.2.0"
 dependencies = [
  "burn",
+ "burn-autodiff",
  "burn-flex",
  "burn-fusion",
  "burn-pack",

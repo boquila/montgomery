@@ -81,7 +81,7 @@ pub struct BaseConv {
 
 impl BaseConv {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let x = self.conv.forward(x);
+        let x = crate::models::conv::spatial_conv(&self.conv, x);
         let x = self.bn.forward(x);
 
         silu(x)
