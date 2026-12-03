@@ -11,14 +11,40 @@ pub fn resize(
     height: usize,
     method: Interpolation,
 ) -> Result<ByteImage, AugmentationError> {
-    if width == 0 || height == 0 {
-        return Err(AugmentationError::new("resize output must be positive"));
-    }
     if width == image.width() && height == image.height() {
         return Ok(image.clone());
     }
+    resize_region(
+        image,
+        [0, 0, image.width(), image.height()],
+        [width, height],
+        method,
+    )
+}
+
+/// Sample directly from a source rectangle, clamping interpolation at its edges.
+pub(super) fn resize_region(
+    image: &ByteImage,
+    [left, top, right, bottom]: [usize; 4],
+    [width, height]: [usize; 2],
+    method: Interpolation,
+) -> Result<ByteImage, AugmentationError> {
+    if width == 0 || height == 0 {
+        return Err(AugmentationError::new("resize output must be positive"));
+    }
+    if right <= left || bottom <= top || right > image.width() || bottom > image.height() {
+        return Err(AugmentationError::new("crop rectangle outside image"));
+    }
+    let input_width = right - left;
+    let input_height = bottom - top;
     let channels = image.channels();
     let mut out = ByteImage::filled(width, height, channels, image.color(), 0);
+    if input_width == width && input_height == height {
+        out.copy_rect_from(image, [left, top], [0, 0], [width, height]);
+        return Ok(out);
+    }
+    let source = &image.data()[image.offset(left, top, 0)..];
+    let stride = image.width() * channels;
     let center =
         |i: usize, src: usize, dst: usize| (i as f32 + 0.5) * src as f32 / dst as f32 - 0.5;
     let rows = out.data_mut().chunks_exact_mut(width * channels);
@@ -27,13 +53,13 @@ pub fn resize(
             let nearest =
                 |i, src, dst| center(i, src, dst).round().clamp(0.0, (src - 1) as f32) as usize;
             let columns: Vec<_> = (0..width)
-                .map(|x| nearest(x, image.width(), width) * channels)
+                .map(|x| nearest(x, input_width, width) * channels)
                 .collect();
             for (y, row) in rows.enumerate() {
-                let start = nearest(y, image.height(), height) * image.width() * channels;
-                let source = &image.data()[start..];
+                let start = nearest(y, input_height, height) * stride;
+                let source_row = &source[start..];
                 for (pixel, &x) in row.chunks_exact_mut(channels).zip(&columns) {
-                    pixel.copy_from_slice(&source[x..x + channels]);
+                    pixel.copy_from_slice(&source_row[x..x + channels]);
                 }
             }
         }
@@ -45,15 +71,14 @@ pub fn resize(
             };
             let columns: Vec<_> = (0..width)
                 .map(|x| {
-                    let (lo, hi, w) = span(x, image.width(), width);
+                    let (lo, hi, w) = span(x, input_width, width);
                     (lo * channels, hi * channels, w)
                 })
                 .collect();
-            let stride = image.width() * channels;
             for (y, row) in rows.enumerate() {
-                let (y0, y1, wy) = span(y, image.height(), height);
-                let top = &image.data()[y0 * stride..(y0 + 1) * stride];
-                let bottom = &image.data()[y1 * stride..(y1 + 1) * stride];
+                let (y0, y1, wy) = span(y, input_height, height);
+                let top = &source[y0 * stride..][..input_width * channels];
+                let bottom = &source[y1 * stride..][..input_width * channels];
                 for (pixel, &(x0, x1, wx)) in row.chunks_exact_mut(channels).zip(&columns) {
                     for (c, byte) in pixel.iter_mut().enumerate() {
                         let a = f32::from(top[x0 + c]) * (1.0 - wx) + f32::from(top[x1 + c]) * wx;
@@ -176,6 +201,25 @@ mod tests {
             i
         );
     }
+    #[test]
+    fn resizing_a_crop_matches_copying_it_first() {
+        let source = ByteImage::new(8, 6, 3, ColorOrder::Rgb, (0..144).collect()).unwrap();
+        for rect in [[2, 1, 7, 5], [5, 2, 8, 6], [7, 5, 8, 6]] {
+            let [x, y, right, bottom] = rect;
+            let size = [right - x, bottom - y];
+            let mut crop = ByteImage::filled(size[0], size[1], 3, ColorOrder::Rgb, 0);
+            crop.copy_rect_from(&source, [x, y], [0, 0], size);
+            for [w, h] in [size, [1, 1], [6, 7]] {
+                for method in [Interpolation::Nearest, Interpolation::Bilinear] {
+                    assert_eq!(
+                        resize_region(&source, rect, [w, h], method).unwrap(),
+                        resize(&crop, w, h, method).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn resize_keeps_shape() {
         let i = ByteImage::filled(3, 4, 3, ColorOrder::Bgr, 7);

@@ -5,7 +5,7 @@
 use super::{
     AugRng, AugmentationTrace, AutoAugmentPolicy, ByteImage, ColorOrder, Interpolation,
     ResolvedAugmentationConfig, SeedKey, TraceEvent, TraceValue,
-    resize::{mat_mul, resize, warp},
+    resize::{mat_mul, resize, resize_region, warp},
     sample::AugmentationError,
 };
 
@@ -72,8 +72,7 @@ impl ClassificationPipeline {
                 TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
             );
             trace.events.push(crop_event);
-            image = crop(&image, rect)?;
-            image = resize(&image, side, side, Interpolation::Bilinear)?;
+            image = resize_region(&image, rect, [side, side], Interpolation::Bilinear)?;
             let horizontal = rng.gate(0.5);
             if horizontal {
                 image.flip_horizontal();
@@ -135,7 +134,12 @@ impl ClassificationPipeline {
             )?;
             let left = (image.width() - side) / 2;
             let top = (image.height() - side) / 2;
-            image = crop(&image, [left, top, left + side, top + side])?;
+            image = resize_region(
+                &image,
+                [left, top, left + side, top + side],
+                [side, side],
+                Interpolation::Bilinear,
+            )?;
             let mut event = TraceEvent::new("classify/validation", "resize-center-crop", true, 1);
             event.params.insert(
                 "crop".into(),
@@ -221,15 +225,6 @@ pub fn random_resized_crop_rect(
         (width + w) / 2,
         (height + h) / 2,
     ]
-}
-
-fn crop(image: &ByteImage, r: [usize; 4]) -> Result<ByteImage, AugmentationError> {
-    if r[2] <= r[0] || r[3] <= r[1] || r[2] > image.width() || r[3] > image.height() {
-        return Err(AugmentationError::new("crop rectangle outside image"));
-    }
-    let mut out = ByteImage::filled(r[2] - r[0], r[3] - r[1], image.channels(), image.color(), 0);
-    out.copy_rect_from(image, [r[0], r[1]], [0, 0], [out.width(), out.height()]);
-    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy)]
