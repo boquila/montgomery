@@ -25,7 +25,16 @@ mod tests {
 
     #[test]
     fn fourfold_resize_matches_two_doublings_and_their_gradients() {
-        let device = Device::flex().autodiff();
+        check_fourfold_resize(Device::flex().autodiff());
+    }
+
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_fourfold_resize_matches_two_doublings_and_their_gradients() {
+        check_fourfold_resize(crate::default_wgpu_device().0.autodiff());
+    }
+
+    fn check_fourfold_resize(device: Device) {
         let x = Tensor::<4>::from_data(
             TensorData::new((0..30).map(|i| i as f32 - 7.).collect(), [1, 3, 5, 2]),
             &device,
