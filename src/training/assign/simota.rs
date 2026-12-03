@@ -1,6 +1,6 @@
 use crate::training::{
     geometry::{BoxXywh, BoxXyxy, iou::iou},
-    loss::common::{bce_with_logits, sigmoid},
+    loss::common::sigmoid,
 };
 
 #[derive(Debug, Clone)]
@@ -82,9 +82,8 @@ pub(crate) fn assign_candidates<'a>(
             let probability = (sigmoid(*logit) * objectness)
                 .sqrt()
                 .clamp(1e-7, 1.0 - 1e-7);
-            let logit = (probability / (1.0 - probability)).ln();
-            let negative = bce_with_logits(logit, 0.0);
-            let positive = bce_with_logits(logit, 1.0);
+            let negative = -(-probability).ln_1p();
+            let positive = -probability.ln();
             for (sum, &class) in row.iter_mut().zip(&classes) {
                 *sum += if class == c { positive } else { negative };
             }
