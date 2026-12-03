@@ -3952,6 +3952,7 @@ version = "0.2.0"
 dependencies = [
  "burn",
  "burn-autodiff",
+ "burn-cubecl",
  "burn-flex",
  "burn-fusion",
  "burn-pack",

@@ -21,6 +21,8 @@ training = [
     "gpu",
     "burn/autodiff",
     "dep:burn-autodiff",
+    "dep:burn-cubecl",
+    "cubek/reduce",
     "burn/optim",
     # Burn's optimizer requires std.
     "burn/std",
@@ -38,6 +40,7 @@ cpu-simd = ["burn-flex/simd", "burn-flex/x86-v4"]
 burn = { version = "=0.23.0-pre.1", default-features = false, features = ["flex"] }
 burn-flex = "=0.23.0-pre.1"
 burn-autodiff = { version = "=0.23.0-pre.1", default-features = false, optional = true }
+burn-cubecl = { version = "=0.23.0-pre.1", default-features = false, optional = true }
 burn-store = { version = "=0.23.0-pre.1", default-features = false, features = ["std", "pytorch", "memmap"], optional = true }
 burn-pack = { version = "=0.23.0-pre.1", default-features = false, features = ["std"], optional = true }
 burn-wgpu = { version = "=0.23.0-pre.1", optional = true }

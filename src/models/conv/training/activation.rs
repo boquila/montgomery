@@ -10,7 +10,12 @@ use burn_autodiff::{
     grads::Gradients,
     ops::{Backward, Ops, OpsKind},
 };
-use burn_wgpu::Wgpu;
+use burn_cubecl::kernel::reduce::reduce_dims;
+use burn_fusion::custom::{
+    CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
+};
+use burn_wgpu::{CubeBackend, Wgpu};
+use cubek::reduce::components::instructions::ReduceOperationConfig;
 mod channel_grad;
 
 fn sigmoid(x: Primitive) -> Primitive {
@@ -73,6 +78,32 @@ struct BatchStats {
     epsilon: f64,
 }
 
+/// Keep the channel axis and let Burn fold the batch and spatial axes in storage order.
+fn channel_mean(x: Primitive) -> Primitive {
+    let client = x.client.clone();
+    let id = client.create_empty_handle();
+    let out = TensorIr::uninit(id, [1, x.shape[1], 1, 1].into(), x.dtype);
+    let x = x.into_ir();
+    let op = CustomOpIr::new("montgomery::channel_mean", std::slice::from_ref(&x), &[out]);
+    let run = OperationFn(move |handles: &mut HandleContainer<_>| {
+        let x = handles.get_float_tensor::<CubeBackend>(&x);
+        let mean = reduce_dims(
+            burn_cubecl::kernel::untile(x),
+            None,
+            &[0, 2, 3],
+            Default::default(),
+            ReduceOperationConfig::Mean,
+        )
+        .expect("channel mean reduction");
+        handles.register_float_tensor::<CubeBackend>(&id, mean);
+        Ok(())
+    });
+    client
+        .register(StreamId::current(), OperationIr::Custom(op), run)
+        .pop()
+        .expect("channel mean has one output")
+}
+
 pub(in crate::models::conv) fn batch_norm_silu(
     bn: &BatchNorm,
     input: &Tensor<4>,
@@ -101,18 +132,30 @@ pub(in crate::models::conv) fn batch_norm_silu(
         .try_into_primitive::<Autodiff<Wgpu>>()
         .ok()?
         .into_parts();
-    let batch = Wgpu::batch_norm_train(x.clone(), gamma.clone(), beta.clone(), bn.epsilon);
+    let mean = channel_mean(x.clone());
+    let centered = Wgpu::float_sub(x.clone(), mean.clone());
+    let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
+    let mean = Wgpu::float_reshape(mean, gamma.shape.clone());
+    let variance = Wgpu::float_reshape(variance, gamma.shape.clone());
+    let normalized = Wgpu::batch_norm(
+        x.clone(),
+        gamma.clone(),
+        beta.clone(),
+        mean.clone(),
+        variance.clone(),
+        bn.epsilon,
+    );
     let device = input.device();
     let update = |running: Tensor<1>, observed: Primitive| {
         let observed = Tensor::<1>::from_primitive::<Wgpu>(observed).autodiff();
         (running.to_device(&device) * (1.0 - bn.momentum) + observed * bn.momentum).detach()
     };
     bn.running_mean
-        .update(update(bn.running_mean.value_sync(), batch.mean.clone()));
+        .update(update(bn.running_mean.value_sync(), mean.clone()));
     bn.running_var
-        .update(update(bn.running_var.value_sync(), batch.variance.clone()));
+        .update(update(bn.running_var.value_sync(), variance.clone()));
 
-    let y = silu_value(batch.output);
+    let y = silu_value(normalized);
     let op = BatchNormSilu
         .prepare::<NoCheckpointing>([x_node, gamma_node, beta_node])
         .compute_bound()
@@ -123,8 +166,8 @@ pub(in crate::models::conv) fn batch_norm_silu(
                 input: x,
                 gamma,
                 beta,
-                mean: batch.mean,
-                variance: batch.variance,
+                mean,
+                variance,
                 epsilon: bn.epsilon,
             },
             y,
@@ -143,32 +186,36 @@ impl Backward<Wgpu, 3> for BatchNormSilu {
     fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _: &mut Checkpointer) {
         let upstream = grads.consume::<Wgpu>(&ops.node);
         let gradients = channel_grad::backward(&ops.state, &upstream).unwrap_or_else(|| {
-            let BatchStats {
-                input,
-                gamma,
-                beta,
-                mean,
-                variance,
-                epsilon,
-            } = ops.state;
-            // Recreate the SiLU input from the statistics already needed by batch norm backward.
-            let z = Wgpu::batch_norm(
-                input.clone(),
-                gamma.clone(),
-                beta,
-                mean.clone(),
-                variance.clone(),
-                epsilon,
+            let stats = ops.state;
+            let channels = stats.gamma.shape.clone();
+            let broadcast = |t| Wgpu::float_reshape(t, [1, channels[0], 1, 1].into());
+            let inv = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
+                stats.variance,
+                stats.epsilon.into(),
+            )));
+            let xhat = Wgpu::float_mul(
+                Wgpu::float_sub(stats.input, broadcast(stats.mean)),
+                broadcast(inv.clone()),
             );
-            let grad = Wgpu::batch_norm_train_backward(
-                input,
-                gamma,
-                mean,
-                variance,
-                epsilon,
-                silu_grad(z, upstream),
+            let z = Wgpu::float_add(
+                Wgpu::float_mul(xhat.clone(), broadcast(stats.gamma.clone())),
+                broadcast(stats.beta),
             );
-            [grad.x_grad, grad.gamma_grad, grad.beta_grad]
+            let dz = silu_grad(z, upstream);
+            let dz_xhat = Wgpu::float_mul(dz.clone(), xhat.clone());
+            let sum =
+                |x| Wgpu::float_reshape(Wgpu::float_sum_dims(x, &[0, 2, 3]), channels.clone());
+            let db = sum(dz.clone());
+            let dg = sum(dz_xhat.clone());
+            // A finite mean may have an overflowing sum. Reduce the means independently.
+            let mean_dz = channel_mean(dz.clone());
+            let mean_dz_xhat = channel_mean(dz_xhat);
+            let centered = Wgpu::float_sub(
+                Wgpu::float_sub(dz, mean_dz),
+                Wgpu::float_mul(xhat, mean_dz_xhat),
+            );
+            let dx = Wgpu::float_mul(broadcast(Wgpu::float_mul(stats.gamma, inv)), centered);
+            [dx, dg, db]
         });
         for (parent, grad) in ops.parents.into_iter().zip(gradients) {
             if let Some(node) = parent {
@@ -206,7 +253,11 @@ mod tests {
         let input =
             Tensor::<4>::from_data(TensorData::new(data, shape), &device).permute([0, 3, 2, 1]);
         let tolerance = Tolerance::rel_abs(1e-4, 1e-4);
-        for shift in [4.0, -1.0] {
+        // The small crop exercises the backward path also used on devices without FP64.
+        for (shift, input) in [
+            (4.0, input.clone()),
+            (-1.0, input.clone().slice_dim(2, 1..6)),
+        ] {
             let x = (input.clone() + shift).require_grad();
             let x_ref = x.clone().detach().require_grad();
             let y = super::batch_norm_silu(&actual, &x).unwrap();
