@@ -56,10 +56,10 @@ pub fn instance_mask_loss(
         .max(1);
     let slot_count = batch * matches_per_batch;
     let mut coefficient_indices = vec![0_i64; slot_count];
-    let mut target_indices = vec![0_i64; slot_count];
+    let mut target_indices = Vec::with_capacity(matched_count);
     let mut valid_indices = Vec::with_capacity(matched_count);
-    let mut crop_x = vec![0_f32; slot_count * width];
-    let mut crop_y = vec![0_f32; slot_count * height];
+    let mut crop_x = vec![0_f32; matched_count * width];
+    let mut crop_y = vec![0_f32; matched_count * height];
     let mut normalizers = Vec::with_capacity(matched_count);
     for (b, image_matches) in matches_by_batch.into_iter().enumerate() {
         for (slot, matched) in image_matches.into_iter().enumerate() {
@@ -83,10 +83,11 @@ pub fn instance_mask_loss(
             if normalized_area <= 0.0 || !normalized_area.is_finite() {
                 return Err("segmentation match has an invalid normalized box");
             }
-            crop_x[flat_slot * width + xmin..flat_slot * width + xmax].fill(1.0);
-            crop_y[flat_slot * height + ymin..flat_slot * height + ymax].fill(1.0);
+            let i = target_indices.len();
+            crop_x[i * width + xmin..i * width + xmax].fill(1.0);
+            crop_y[i * height + ymin..i * height + ymax].fill(1.0);
             coefficient_indices[flat_slot] = (b * anchors + a) as i64;
-            target_indices[flat_slot] = (b * target_count + t) as i64;
+            target_indices.push((b * target_count + t) as i64);
             valid_indices.push(flat_slot as i64);
             normalizers.push((1.0 / ((height * width) as f64 * normalized_area as f64)) as f32);
         }
@@ -94,12 +95,12 @@ pub fn instance_mask_loss(
 
     // Pad only the positive coefficients per image, then multiply each image's coefficient matrix
     // by its prototype matrix once. This mirrors Ultralytics' per-image einsum without duplicating
-    // a full `[masks, height, width]` prototype for every positive anchor. Padded slots are removed
-    // before the final reduction and therefore contribute neither loss nor gradient.
+    // a full `[masks, height, width]` prototype for every positive anchor. Only real matches
+    // need target masks, crop coordinates and a pixelwise loss.
     let coefficient_indices =
         Tensor::<1, Int>::from_data(TensorData::new(coefficient_indices, [slot_count]), &device);
     let target_indices =
-        Tensor::<1, Int>::from_data(TensorData::new(target_indices, [slot_count]), &device);
+        Tensor::<1, Int>::from_data(TensorData::new(target_indices, [matched_count]), &device);
     let coefficients = coefficients
         .swap_dims(1, 2)
         .reshape([batch * anchors, masks])
@@ -109,23 +110,31 @@ pub fn instance_mask_loss(
     let logits = coefficients
         .matmul(prototypes)
         .reshape([slot_count, 1, height, width]);
+    let logits = if slot_count == matched_count {
+        logits
+    } else {
+        logits.select(
+            0,
+            Tensor::from_data(TensorData::new(valid_indices, [matched_count]), &device),
+        )
+    };
     let targets = target_masks
         .reshape([batch * target_count, height, width])
         .select(0, target_indices)
         .unsqueeze_dim::<4>(1);
-    let crop_x =
-        Tensor::<4>::from_data(TensorData::new(crop_x, [slot_count, 1, 1, width]), &device);
-    let crop_y =
-        Tensor::<4>::from_data(TensorData::new(crop_y, [slot_count, 1, height, 1]), &device);
+    let crop_x = Tensor::<4>::from_data(
+        TensorData::new(crop_x, [matched_count, 1, 1, width]),
+        &device,
+    );
+    let crop_y = Tensor::<4>::from_data(
+        TensorData::new(crop_y, [matched_count, 1, height, 1]),
+        &device,
+    );
     let normalizers =
         Tensor::<2>::from_data(TensorData::new(normalizers, [matched_count, 1]), &device);
     let per_match = (bce_with_logits_tensor(logits, targets) * crop_x * crop_y)
-        .reshape([slot_count, height * width])
-        .sum_dim(1)
-        .select(
-            0,
-            Tensor::<1, Int>::from_data(TensorData::new(valid_indices, [matched_count]), &device),
-        );
+        .reshape([matched_count, height * width])
+        .sum_dim(1);
     Ok((per_match * normalizers).mean())
 }
 
