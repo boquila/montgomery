@@ -21,33 +21,74 @@ pub(super) fn map_intensities(image: &mut ByteImage, curve: impl Fn(f32) -> f32)
     }
 }
 
-/// Apply a pixel transform using the mean of a 3x3 neighborhood with replicated edges.
-/// Three rows of horizontal sums let us update the image in place.
-pub(super) fn box_filter_3x3(image: &mut ByteImage, filter: impl Fn(u8, f32) -> u8) {
+/// Keep three rows of horizontal results so the vertical pass can overwrite the input.
+fn filter_3x3<T: Copy + Default>(
+    image: &mut ByteImage,
+    horizontal: impl Fn(u8, u8, u8) -> T,
+    vertical: impl Fn(u8, T, T, T) -> u8,
+) {
     let channels = image.channels();
     let stride = image.width() * channels;
-    let horizontal = |row: &[u8], sums: &mut [u16]| {
+    let prepare = |row: &[u8], output: &mut [T]| {
         let last = stride - channels;
-        let left = row[..channels].iter().chain(&row[..last]);
-        let right = row[channels..].iter().chain(&row[last..]);
-        for (((sum, &middle), &left), &right) in sums.iter_mut().zip(row).zip(left).zip(right) {
-            *sum = u16::from(left) + u16::from(middle) + u16::from(right);
+        // Replicate the two edge pixels, then filter the contiguous interior.
+        let neighbor = channels.min(last);
+        for c in 0..channels {
+            output[c] = horizontal(row[c], row[c], row[neighbor + c]);
+            output[last + c] = horizontal(row[last - neighbor + c], row[last + c], row[last + c]);
+        }
+        let middle = row.iter().skip(channels);
+        let right = row.iter().skip(2 * channels);
+        for (((out, &a), &b), &c) in output
+            .iter_mut()
+            .skip(channels)
+            .zip(row)
+            .zip(middle)
+            .zip(right)
+        {
+            *out = horizontal(a, b, c);
         }
     };
-    let mut current = vec![0; stride];
-    horizontal(&image.data()[..stride], &mut current);
+    let mut current = vec![T::default(); stride];
+    prepare(&image.data()[..stride], &mut current);
     let mut previous = current.clone();
-    let mut next = vec![0; stride];
+    let mut next = vec![T::default(); stride];
     for y in 0..image.height() {
         let below = (y + 1).min(image.height() - 1) * stride;
-        horizontal(&image.data()[below..below + stride], &mut next);
+        prepare(&image.data()[below..below + stride], &mut next);
         let row = &mut image.data_mut()[y * stride..(y + 1) * stride];
         for (((byte, &a), &b), &c) in row.iter_mut().zip(&previous).zip(&current).zip(&next) {
-            *byte = filter(*byte, f32::from(a + b + c) / 9.0);
+            *byte = vertical(*byte, a, b, c);
         }
         std::mem::swap(&mut previous, &mut current);
         std::mem::swap(&mut current, &mut next);
     }
+}
+
+/// Apply a transform to each byte and the mean of its 3×3 neighborhood.
+pub(super) fn box_filter_3x3(image: &mut ByteImage, filter: impl Fn(u8, f32) -> u8) {
+    filter_3x3(
+        image,
+        |a, b, c| u16::from(a) + u16::from(b) + u16::from(c),
+        |byte, a, b, c| filter(byte, f32::from(a + b + c) / 9.0),
+    );
+}
+
+fn median_filter_3x3(image: &mut ByteImage) {
+    fn median(a: u8, b: u8, c: u8) -> u8 {
+        a.min(b).max(a.max(b).min(c))
+    }
+    filter_3x3(
+        image,
+        |a, b, c| [a.min(b).min(c), median(a, b, c), a.max(b).max(c)],
+        |_, top, mid, bottom| {
+            // Each row is sorted. The fifth of nine is the median of these three candidates.
+            let low = top[0].max(mid[0]).max(bottom[0]);
+            let middle = median(top[1], mid[1], bottom[1]);
+            let high = top[2].min(mid[2]).min(bottom[2]);
+            median(low, middle, high)
+        },
+    );
 }
 
 pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, AugmentationError> {
@@ -86,6 +127,10 @@ pub fn median_blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Au
         return Err(AugmentationError::new(
             "median blur kernel must be positive and odd",
         ));
+    }
+    if kernel == 3 {
+        median_filter_3x3(&mut sample.image);
+        return Ok(sample);
     }
     let source = sample.image.clone();
     let r = (kernel / 2) as isize;
@@ -219,6 +264,16 @@ pub fn clahe(sample: AugSample, clip_limit: f32) -> Result<AugSample, Augmentati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_median_selects_the_middle_of_every_binary_neighborhood() {
+        for mask in 0..512u16 {
+            let pixels = (0..9).map(|i| ((mask >> i) & 1) as u8).collect();
+            let mut image = ByteImage::new(3, 3, 1, ColorOrder::Gray, pixels).unwrap();
+            median_filter_3x3(&mut image);
+            assert_eq!(image.pixel(1, 1)[0], u8::from(mask.count_ones() >= 5));
+        }
+    }
 
     #[test]
     fn rolling_box_filter_matches_replicated_edges() {
