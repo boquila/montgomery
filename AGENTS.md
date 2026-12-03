@@ -6,6 +6,8 @@ Store local worktrees, datasets, fixtures, benchmark results, and review drafts 
 `cargo clean` in the gitignored `.montgomery-local/` directory. User-facing Burnpacks use the
 short `<model>.bpk` name in the repository root and are gitignored.
 
+For ongoing performance work in this checkout, start with `.montgomery-local/HANDOFF.md` when present.
+
 For a new family, scale, or task, follow [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) end to end.
 
 ## Repository map
