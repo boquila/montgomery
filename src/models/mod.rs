@@ -1,5 +1,28 @@
 //! Native model implementations owned and versioned by Montgomery.
 
+use burn::tensor::Tensor;
+
+/// C2f and C3k2 keep both channel halves of the projection. Only the second half
+/// enters the chain, so the concatenation can retain the original projection directly.
+fn c2f_features<M>(
+    projected: Tensor<4>,
+    blocks: &[M],
+    forward: impl Fn(&M, Tensor<4>) -> Tensor<4>,
+) -> Tensor<4> {
+    if blocks.is_empty() {
+        return projected;
+    }
+    let channels = projected.dims()[1];
+    let mut hidden = projected.clone().slice_dim(1, channels / 2..channels);
+    let mut outputs = Vec::with_capacity(blocks.len() + 1);
+    outputs.push(projected);
+    for block in blocks {
+        hidden = forward(block, hidden);
+        outputs.push(hidden.clone());
+    }
+    Tensor::cat(outputs, 1)
+}
+
 /// Define one concrete Ultralytics classification scale without repeating the shared wrapper,
 /// checkpoint I/O, and head construction. Body configs remain explicit because they encode the
 /// checkpoint graph; this macro only captures the behavior that is identical for every scale.
@@ -130,3 +153,37 @@ pub mod yolov10;
 pub mod yolov3_tiny;
 pub mod yolov8;
 pub mod yolox;
+
+#[cfg(all(test, feature = "training"))]
+mod tests {
+    use super::*;
+    use burn::tensor::{Device, TensorData};
+
+    #[test]
+    fn c2f_keeps_split_feature_order_and_backward_paths() {
+        let device = Device::flex().autodiff();
+        let input = Tensor::<4>::from_data(
+            TensorData::new((0..24).map(|i| i as f32 - 10.).collect(), [1, 4, 2, 3]),
+            &device,
+        );
+        for blocks in [&[][..], &[2., -3.][..]] {
+            let x = input.clone().require_grad();
+            let reference = input.clone().require_grad();
+            let output = c2f_features(x.clone(), blocks, |factor, x| x * *factor);
+            let mut hidden = reference.clone().slice_dim(1, 2..4);
+            let mut pieces = vec![reference.clone().slice_dim(1, 0..2), hidden.clone()];
+            for factor in blocks {
+                hidden = hidden * *factor;
+                pieces.push(hidden.clone());
+            }
+            let expected = Tensor::cat(pieces, 1);
+            assert_eq!(output.to_data(), expected.to_data());
+            let actual_grad = output.square().sum().backward();
+            let expected_grad = expected.square().sum().backward();
+            assert_eq!(
+                x.grad(&actual_grad).unwrap().to_data(),
+                reference.grad(&expected_grad).unwrap().to_data()
+            );
+        }
+    }
+}
