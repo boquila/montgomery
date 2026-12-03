@@ -188,17 +188,17 @@ Three epochs at batch 2 with four workers, including startup and resumable check
 | --- | ---: | ---: | ---: |
 {chr(10).join(table)}
 
-![Median three-epoch training time in seconds. Paired bars compare the frameworks for each workload. Whiskers span the two runs.](assets/trial-repeatability.png)
+![Montgomery vs Ultralytics training the same model on the same dataset and GPU at matching input and batch sizes. Bars show median seconds for three epochs. Whiskers span two runs.](assets/trial-repeatability.png)
 
-![Peak RAM and dedicated VRAM in GiB for 21 training workloads.](assets/training-memory.png)
+![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics across 21 matched training workloads on the same GPU.](assets/training-memory.png)
 
 ## Inference
 
 Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14. Object counts matched on {matched}/{counted} detection and instance segmentation model/image pairs.
 
-![Median and p95 prediction latency in milliseconds, and model load plus first prediction in seconds.](assets/inference-latency.png)
+![Montgomery vs Ultralytics predicting on the same images, one at a time, with matching models, input sizes and GPU. Median and p95 latency in milliseconds, load plus first prediction in seconds.](assets/inference-latency.png)
 
-![Peak RAM and dedicated VRAM in GiB for 14 inference workloads.](assets/inference-memory.png)
+![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
 
 Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
 

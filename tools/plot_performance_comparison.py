@@ -39,13 +39,14 @@ def chart_rows(entries):
     return rows, groups
 
 
-def canvas(rows, groups, titles, title):
-    height = 1.15 + 0.40 * (rows[-1][0] + 1)
+def canvas(rows, groups, titles, title, subtitle):
+    height = 1.43 + 0.40 * (rows[-1][0] + 1)
     fig, axes = plt.subplots(1, len(titles), figsize=(10.5, height), sharey=True, squeeze=False)
     axes = list(axes[0])
-    fig.subplots_adjust(left=0.235, right=0.98, top=1 - 0.96 / height, bottom=0.36 / height, wspace=0.17)
+    fig.subplots_adjust(left=0.235, right=0.98, top=1 - 1.24 / height, bottom=0.36 / height, wspace=0.17)
     fig.patch.set_facecolor("white")
     fig.text(0.012, 1 - 0.12 / height, title, fontsize=16, fontweight="bold", va="top", color="#172633")
+    fig.text(0.012, 1 - 0.48 / height, subtitle, fontsize=11, va="top", color="#354659")
     fig.legend(handles=[Patch(color=color, label=name) for name, color in FRAMEWORKS.values()],
                loc="upper right", ncol=2, frameon=False, bbox_to_anchor=(0.99, 1 - 0.08 / height))
     for axis, heading in zip(axes, titles):
@@ -77,9 +78,9 @@ def save(fig, path):
     plt.close(fig)
 
 
-def paired_metrics(entries, columns, path, title, *, show_range=False):
+def paired_metrics(entries, columns, path, title, subtitle, *, show_range=False):
     rows, groups = chart_rows(entries)
-    fig, axes = canvas(rows, groups, [heading for _, heading in columns], title)
+    fig, axes = canvas(rows, groups, [heading for _, heading in columns], title, subtitle)
     for axis, (metric, _) in zip(axes, columns):
         maximum = 0
         for y, row in rows:
@@ -126,10 +127,11 @@ def training_charts(training, output):
         train_rows.append(row)
         if any(row[key][metric] is not None for key in FRAMEWORKS for metric, _ in MEMORY):
             memory_rows.append(row)
+    subtitle = "Montgomery vs Ultralytics (1:1) · Same model, dataset, input size, batch size, epoch count and GPU"
     paired_metrics(train_rows, [("seconds", "Median wall time · seconds (whiskers show min–max)")], output / "trial-repeatability.png",
-                   "Training time", show_range=True)
+                   "Training time", subtitle, show_range=True)
     if memory_rows:
-        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory")
+        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory", subtitle)
 
 
 def comparison_charts(training, inference, output):
@@ -147,8 +149,9 @@ def comparison_charts(training, inference, output):
                         "vram": gib(resources["gpu"]["peak_dedicated_bytes"])}
         infer_rows.append(row)
     latency = [("median", "Median · ms"), ("p95", "95th percentile · ms"), ("first", "Load + first image · s")]
-    paired_metrics(infer_rows, latency, output / "inference-latency.png", "Inference latency")
-    paired_metrics(infer_rows, MEMORY, output / "inference-memory.png", "Inference memory")
+    subtitle = "Montgomery vs Ultralytics (1:1) · Same model, images, input size and GPU, one image at a time"
+    paired_metrics(infer_rows, latency, output / "inference-latency.png", "Inference latency", subtitle)
+    paired_metrics(infer_rows, MEMORY, output / "inference-memory.png", "Inference memory", subtitle)
     return infer_rows
 
 
