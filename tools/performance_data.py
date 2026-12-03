@@ -73,7 +73,7 @@ def plot_rows(data):
 
     gpu = scaling["hardware"]["gpu"]
     for trial in scaling["training_trials"]:
-        yield dict(trial, gpu=gpu, operation="training", measurement="timing")
+        yield dict(trial, gpu=gpu, operation="training", measurement=trial.get("measurement", "timing"))
     for trial in scaling["inference_trials"]:
         yield dict(trial, gpu=gpu, operation="inference", measurement="timing", **latency(trial))
     for trial in scaling["inference_memory_trials"]:

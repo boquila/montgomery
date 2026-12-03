@@ -12,6 +12,24 @@ import plot_training_comparison
 
 
 class PerformanceReportTests(unittest.TestCase):
+    def test_larger_dataset_table_uses_separate_memory_runs(self):
+        workload = dict(model="yolo26n", dataset="COCO", training_images=2048, input_px=640, batch=32, task="detect")
+        common = dict(comparison="larger-datasets", model="yolo26n", dataset="COCO", images=2048, input_px=640, batch=32)
+        measurements = dict(hardware={"gpu": "RTX 5080", "os": "Windows"}, featured_workloads=[workload],
+                            training_trials=[
+                                dict(common, framework="montgomery", warm_epoch_seconds=15, wall_seconds=51),
+                                dict(common, framework="montgomery", measurement="memory", wall_seconds=75,
+                                     peak_rss_bytes=2**29, peak_dedicated_vram_bytes=4 * 2**30),
+                                dict(common, framework="ultralytics", warm_epoch_seconds=10, wall_seconds=42,
+                                     peak_rss_bytes=6 * 2**30, peak_dedicated_vram_bytes=8 * 2**30),
+                            ])
+        section = benchmark.larger_training_section(measurements)
+        self.assertIn("| Montgomery | 15.00 s | 51.00 s | 0.50 GiB | 4.00 GiB |", section)
+        self.assertIn("| Ultralytics | 10.00 s | 42.00 s | 6.00 GiB | 8.00 GiB |", section)
+        measurements["training_trials"][1]["peak_dedicated_vram_bytes"] = None
+        with self.assertRaisesRegex(ValueError, "peak_dedicated_vram_bytes"):
+            benchmark.larger_training_section(measurements)
+
     def test_larger_dataset_table_matches_recorded_trials(self):
         docs = benchmark.ROOT / "docs"
         raw = json.loads((docs / "performance-comparison.json").read_bytes())

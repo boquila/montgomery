@@ -150,25 +150,30 @@ def larger_training_section(measurements):
         "### Larger datasets",
         "",
         f"Both frameworks trained on the same images with four workers on {host['gpu']} ({host['os']}). "
-        "Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints for all three epochs. "
-        "Times are medians across runs.",
+        "Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. "
+        "Each column shows the median across runs. Memory was sampled every 120 ms, with separate Montgomery "
+        "memory runs for classification and detection. RAM sums process working sets. VRAM is dedicated GPU memory.",
         "",
-        "| Task · model | Training images | Input / batch | Montgomery warm epoch | Ultralytics warm epoch | Montgomery total | Ultralytics total |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Task · model | Training images | Input / batch | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
     ]
     tasks = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation"}
     for row in measurements["featured_workloads"]:
-        cells = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
-                 f"{row['input_px']} px / {row['batch']}"]
-        warm, total = [], []
-        for framework in ("montgomery", "ultralytics"):
+        workload = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
+                    f"{row['input_px']} px / {row['batch']}"]
+        for framework, label in (("montgomery", "Montgomery"), ("ultralytics", "Ultralytics")):
             trials = [t for t in measurements["training_trials"] if t["comparison"] == "larger-datasets"
                       and (t["framework"], t["model"], t["images"], t["batch"], t["input_px"], t["dataset"]) ==
                       (framework, row["model"], row["training_images"], row["batch"], row["input_px"], row["dataset"])]
-            warm.append(statistics.median(t["warm_epoch_seconds"] for t in trials))
-            total.append(statistics.median(t["wall_seconds"] for t in trials))
-        cells.extend(f"{seconds:.2f} s" for seconds in (*warm, *total))
-        lines.append("| " + " | ".join(cells) + " |")
+            timing = [t for t in trials if t.get("measurement", "timing") == "timing"]
+            values = [f"{statistics.median(t[key] for t in timing):.2f} s"
+                      for key in ("warm_epoch_seconds", "wall_seconds")]
+            for key in ("peak_rss_bytes", "peak_dedicated_vram_bytes"):
+                samples = [t[key] for t in trials if t.get(key) is not None]
+                if not samples or not all(peak > 0 for peak in samples):
+                    raise ValueError(f"missing or invalid {key} for {label} {row['model']}")
+                values.append(f"{statistics.median(samples) / 2**30:.2f} GiB")
+            lines.append("| " + " | ".join([*workload, label, *values]) + " |")
     return "\n".join(lines)
 
 
@@ -236,7 +241,7 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 ![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
 
-Memory peaks come from separate runs sampled every 100 ms. RAM sums process working sets, so shared pages can count more than once.
+Batch-2 training and inference memory peaks come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
 
 Batch-2 and inference builds · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
