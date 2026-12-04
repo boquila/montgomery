@@ -83,6 +83,13 @@ impl Backward<Wgpu, 2> for SpatialConv {
         let [input, weight] = ops.parents;
         let (x, w, options) = ops.state;
         let grad = grads.consume::<Wgpu>(&ops.node);
+        if let (Some(input), Some(weight)) = (&input, &weight)
+            && let Some([dx, dw]) = depthwise::paired_gradients(&x, &w, &grad, &options)
+        {
+            grads.register::<Wgpu>(input.id, dx);
+            grads.register::<Wgpu>(weight.id, dw);
+            return;
+        }
         if let Some(node) = input {
             let dx = Wgpu::conv2d_x_backward(x.clone(), w.clone(), grad.clone(), options.clone());
             grads.register::<Wgpu>(node.id, dx);

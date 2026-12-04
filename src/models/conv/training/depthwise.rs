@@ -1,3 +1,4 @@
+mod paired;
 use super::{super::dense_conv::nhwc_binding, Primitive};
 use burn::{
     backend::ops::ModuleOps,
@@ -11,6 +12,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubek::convolution::{
     ConvolutionArgs, DepthwiseWeightBackwardTensors, launch_depthwise_weight_backward,
 };
+pub(super) use paired::gradients as paired_gradients;
 
 /// Accumulate the nine filter gradients per channel directly from the input and upstream gradient.
 pub(super) fn weight_grad(

@@ -1,3 +1,5 @@
+mod clipped;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use burn::{
@@ -108,6 +110,7 @@ pub fn apply_selective_weight_decay<M: Module>(model: M, learning_rate: f64, pen
 /// decay to every parameter, while Ultralytics excludes rank-one normalization and bias tensors.
 #[derive(Clone)]
 pub struct SelectiveAdamW {
+    clip: Option<f32>,
     weight_decay: f32,
     beta_1: f32,
     beta_2: f32,
@@ -129,6 +132,17 @@ impl Optimizer for SelectiveAdamW {
         grad: Tensor<D>,
         state: Option<Self::State<D>>,
     ) -> (Tensor<D>, Option<Self::State<D>>) {
+        let grad = if let Some(limit) = self.clip {
+            if let Some(state) = state.as_ref()
+                && let Some((weight, momentum)) =
+                    clipped::step(self, limit, learning_rate, &tensor, &grad, &state.momentum)
+            {
+                return (weight, Some(SelectiveAdamWState { momentum }));
+            }
+            burn::grad_clipping::GradientClipping::Norm(limit).clip_gradient(grad)
+        } else {
+            grad
+        };
         let factor_1 = 1.0 - self.beta_1;
         let factor_2 = 1.0 - self.beta_2;
         let momentum = if let Some(mut state) = state.map(|state| state.momentum) {
@@ -168,13 +182,24 @@ impl Optimizer for SelectiveAdamW {
 pub fn selective_adamw(weight_decay: f32, gradient_clip: f32) -> ModuleOptimizer {
     use burn::grad_clipping::GradientClipping;
 
-    ModuleOptimizer::from(SelectiveAdamW {
+    ModuleOptimizer::from(adamw_parameters(weight_decay, None))
+        .with_grad_clipping(GradientClipping::Norm(gradient_clip))
+}
+
+// The trainer owns its clipping policy. Keep clipping on the outer optimizer in the
+// public builder so a caller can still replace it with ModuleOptimizer::with_grad_clipping.
+pub(crate) fn training_adamw(weight_decay: f32, gradient_clip: f32) -> ModuleOptimizer {
+    ModuleOptimizer::from(adamw_parameters(weight_decay, Some(gradient_clip)))
+}
+
+fn adamw_parameters(weight_decay: f32, clip: Option<f32>) -> SelectiveAdamW {
+    SelectiveAdamW {
+        clip,
         weight_decay,
         beta_1: 0.9,
         beta_2: 0.999,
         epsilon: 1e-8,
-    })
-    .with_grad_clipping(GradientClipping::Norm(gradient_clip))
+    }
 }
 
 #[cfg(test)]
@@ -278,9 +303,53 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_clipped_adamw_matches_weights_and_resume_state() {
+        use burn::{
+            grad_clipping::GradientClipping,
+            tensor::{TensorData, Tolerance},
+        };
+
+        let device = crate::default_wgpu_device().0;
+        let limit = 0.7;
+        let fused = adamw_parameters(0.25, Some(limit));
+        let reference = adamw_parameters(0.25, None);
+        for rows in [9, 129, 20_173] {
+            let shape = [rows, 13];
+            let values = (0..rows * 13).map(|i| (i % 19) as f32 - 9.).collect();
+            let samples = Tensor::<2>::from_data(TensorData::new(values, shape), &device);
+            let mut weight = samples.clone().transpose();
+            let mut expected = weight.clone();
+            let (mut state, mut reference_state) = (None, None);
+            for scale in [0.002, 2., 0., -0.001] {
+                let grad = (samples.clone() * scale).transpose();
+                (expected, reference_state) = reference.step(
+                    0.01,
+                    expected,
+                    GradientClipping::Norm(limit).clip_gradient(grad.clone()),
+                    reference_state,
+                );
+                (weight, state) = fused.step(0.01, weight, grad, state);
+                let got = &state.as_ref().unwrap().momentum;
+                let want = &reference_state.as_ref().unwrap().momentum;
+                assert_eq!(got.time, want.time);
+                for (a, b) in [
+                    (&weight, &expected),
+                    (&got.moment_1, &want.moment_1),
+                    (&got.moment_2, &want.moment_2),
+                ] {
+                    a.to_data()
+                        .assert_approx_eq::<f32>(&b.to_data(), Tolerance::rel_abs(2e-5, 2e-6));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selective_adamw_decays_matrices_but_not_vectors() {
         let device = burn::tensor::Device::flex();
         let optimizer = SelectiveAdamW {
+            clip: None,
             weight_decay: 0.5,
             beta_1: 0.9,
             beta_2: 0.999,

@@ -1,3 +1,6 @@
+mod ciou;
+mod sparse_bce;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction, activation};
@@ -599,18 +602,21 @@ fn sparse_classification_loss(
 ) -> Tensor<1> {
     let [batch, classes, anchors] = raw_scores.dims();
     let logits = raw_scores.reshape([batch * classes * anchors]);
-    let zero_target_loss = (logits.clone() - activation::log_sigmoid(logits.clone())).sum();
-    if positive_indices.is_empty() {
-        return zero_target_loss / normalization;
-    }
     debug_assert_eq!(positive_indices.len(), positive_scores.len());
     let count = positive_indices.len();
-    let indices = Tensor::<1, Int>::from_data(TensorData::new(positive_indices, [count]), device);
-    let scores = Tensor::<1>::from_data(TensorData::new(positive_scores, [count]), device);
-    (zero_target_loss - (logits.select(0, indices) * scores).sum()) / normalization
+    let positives = (count != 0).then(|| {
+        (
+            Tensor::<1, Int>::from_data(TensorData::new(positive_indices, [count]), device),
+            Tensor::<1>::from_data(TensorData::new(positive_scores, [count]), device),
+        )
+    });
+    sparse_bce::loss(logits, positives, normalization)
 }
 
 fn ciou_tensor(predicted: Tensor<3>, target: Tensor<3>) -> Tensor<3> {
+    if let Some(value) = ciou::matched(&predicted, &target) {
+        return value;
+    }
     let [batch, anchors, _] = predicted.dims();
     let pred_lt = predicted.clone().slice([0..batch, 0..anchors, 0..2]);
     let pred_rb = predicted.clone().slice([0..batch, 0..anchors, 2..4]);
@@ -1053,7 +1059,10 @@ mod tests {
 
     #[test]
     fn ciou_gradients_match_ultralytics_including_coincident_edges() {
-        let device = Device::flex().autodiff();
+        check_ciou_gradients(Device::flex().autodiff());
+    }
+
+    fn check_ciou_gradients(device: Device) {
         let cases = [
             (
                 [1., 2., 8., 8.],
@@ -1089,6 +1098,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_matched_ciou_and_sparse_bce_gradients_match_reference() {
+        let device = crate::default_wgpu_device().0.autodiff();
+        check_ciou_gradients(device.clone());
+        check_degenerate_ciou(device.clone());
+        check_sparse_gradients(device.clone());
+        // A tracked target requests both gradients and uses the tensor formulation.
+        // Transposing makes each XYXY tuple strided in storage.
+        let boxes = Tensor::<3>::from_floats(
+            [[[1., 9., 7.], [2., 4., 3.], [8., 14., 4.], [8., 7., 13.]]],
+            &device,
+        )
+        .swap_dims(1, 2)
+        .require_grad();
+        let truth = Tensor::<3>::from_floats([[[0., 3., 5., 12.]; 3]], &device);
+        let overlap = ciou::matched(&boxes, &truth).unwrap();
+        let expected = ciou_tensor(boxes.clone(), truth.require_grad());
+        let tolerance = burn::tensor::Tolerance::rel_abs(2e-5, 2e-6);
+        overlap
+            .to_data()
+            .assert_approx_eq::<f32>(&expected.to_data(), tolerance);
+        let weights = Tensor::<3>::from_floats([[[0.5], [-2.], [0.]]], &device);
+        let gradient = boxes
+            .grad(&(overlap * weights.clone()).sum().backward())
+            .unwrap();
+        let reference = boxes.grad(&(expected * weights).sum().backward()).unwrap();
+        gradient
+            .to_data()
+            .assert_approx_eq::<f32>(&reference.to_data(), tolerance);
+
+        let logits = Tensor::<3>::from_floats([[[0.0, 0.0]]], &device).require_grad();
+        let loss = sparse_classification_loss(logits.clone(), vec![], vec![], 2.0, &device) * 3.0;
+        assert_eq!(
+            logits
+                .grad(&loss.backward())
+                .unwrap()
+                .into_data()
+                .as_slice::<f32>()
+                .unwrap(),
+            &[0.75; 2]
+        );
+    }
+
+    #[test]
     fn sparse_classification_matches_dense_bce() {
         use burn::tensor::Tensor;
 
@@ -1119,12 +1172,14 @@ mod tests {
 
     #[test]
     fn sparse_classification_matches_dense_bce_gradients_at_detection_shape() {
-        use burn::tensor::{Device, Tensor};
+        check_sparse_gradients(Device::flex().autodiff());
+    }
+
+    fn check_sparse_gradients(device: Device) {
         const BATCH: usize = 2;
         const CLASSES: usize = 80;
         const ANCHORS: usize = 840;
 
-        let device = Device::flex().autodiff();
         let count = BATCH * CLASSES * ANCHORS;
         let logits = (0..count)
             .map(|index| ((index * 37 % 101) as f32 - 50.0) / 17.0)
@@ -1229,7 +1284,10 @@ mod tests {
 
     #[test]
     fn ciou_backward_is_finite_for_degenerate_and_zero_weight_boxes() {
-        let device = Device::flex().autodiff();
+        check_degenerate_ciou(Device::flex().autodiff());
+    }
+
+    fn check_degenerate_ciou(device: Device) {
         let boxes = [
             [1., 2., 7., 6.], // Valid, non-perfect match with a nonzero gradient.
             [4., 4., 4., 4.], // Point.

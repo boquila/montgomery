@@ -1,6 +1,9 @@
 use super::{
     BatchStats, Primitive,
-    channel_stats::{LANES, empty, pixel, spatial_offset, workgroup_sum},
+    channel_stats::{
+        LANES, Quad, WideQuad, empty, packed_channels, packed_parameter, pixel, spatial_offset,
+        workgroup_sum,
+    },
 };
 use burn::tensor::{DType, Tensor as BurnTensor};
 use burn_fusion::custom::{
@@ -68,20 +71,41 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
             .iter()
             .all(|t| t.meta.strides()[2] == width * t.meta.strides()[3]);
         let dim = CubeDim::new_1d(LANES as u32);
-        channel_partials::launch(
-            client,
-            cubecl::calculate_cube_count_elemwise(client, lanes, dim),
-            dim,
-            x.clone().into_tensor_arg(),
-            dy.into_tensor_arg(),
-            mean.clone().into_tensor_arg(),
-            inv.clone().into_tensor_arg(),
-            gamma.clone().into_tensor_arg(),
-            beta.into_tensor_arg(),
-            partials.clone().into_tensor_arg(),
-            dz.clone().into_tensor_arg(),
-            linear,
-        );
+        if spatial.is_multiple_of(TILE)
+            && packed_channels(&x)
+            && packed_channels(&dy)
+            && packed_parameter(&gamma)
+            && packed_parameter(&beta)
+        {
+            packed_partials::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, lanes / 4, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                dy.into_tensor_arg(),
+                mean.clone().into_tensor_arg(),
+                inv.clone().into_tensor_arg(),
+                gamma.clone().into_tensor_arg(),
+                beta.into_tensor_arg(),
+                partials.clone().into_tensor_arg(),
+                dz.clone().into_tensor_arg(),
+            );
+        } else {
+            channel_partials::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, lanes, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                dy.into_tensor_arg(),
+                mean.clone().into_tensor_arg(),
+                inv.clone().into_tensor_arg(),
+                gamma.clone().into_tensor_arg(),
+                beta.into_tensor_arg(),
+                partials.clone().into_tensor_arg(),
+                dz.clone().into_tensor_arg(),
+                linear,
+            );
+        }
         let means = empty(&x, [2, channels], DType::F32);
         let dg = empty(&x, [channels], DType::F32);
         let db = empty(&x, [channels], DType::F32);
@@ -95,17 +119,31 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
             db.clone().into_tensor_arg(),
             samples as f64,
         );
-        input_grad::launch(
-            client,
-            cubecl::calculate_cube_count_elemwise(client, samples * channels, dim),
-            dim,
-            x.clone().into_tensor_arg(),
-            mean.into_tensor_arg(),
-            inv.into_tensor_arg(),
-            gamma.into_tensor_arg(),
-            means.into_tensor_arg(),
-            dz.clone().into_tensor_arg(),
-        );
+        if packed_channels(&x) && packed_parameter(&gamma) {
+            input_packed::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, samples * channels / 4, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                mean.into_tensor_arg(),
+                inv.into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                means.into_tensor_arg(),
+                dz.clone().into_tensor_arg(),
+            );
+        } else {
+            input_grad::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, samples * channels, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                mean.into_tensor_arg(),
+                inv.into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                means.into_tensor_arg(),
+                dz.clone().into_tensor_arg(),
+            );
+        }
         let dx = burn_cubecl::ops::permute(dz, &[0, 3, 1, 2]);
         for (id, value) in ids.iter().zip([dx, dg, db]) {
             handles.register_float_tensor::<CubeBackend>(id, value);
@@ -149,6 +187,26 @@ fn finish_partials(
         dg[c] = f32::cast_from(scale);
         db[c] = f32::cast_from(bias);
     }
+}
+
+#[cube(launch)]
+fn input_packed(
+    x: &Tensor<Quad>,
+    mean: &Tensor<Quad>,
+    inv: &Tensor<Quad>,
+    gamma: &Tensor<Quad>,
+    means: &Tensor<Quad>,
+    dz: &mut Tensor<Quad>,
+) {
+    let p = ABSOLUTE_POS;
+    if p >= dz.len() {
+        terminate!();
+    }
+    let channels = mean.len();
+    let c = p % channels;
+    let scale = inv[c];
+    let norm = (x[p] - mean[c]) * scale;
+    dz[p] = (gamma[c] * scale) * (dz[p] - means[c] - norm * means[channels + c]);
 }
 
 #[cube(launch)]
@@ -217,4 +275,48 @@ fn channel_partials(
     let out = channel * groups + group;
     partials[out] = db;
     partials[lanes + out] = dg;
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn packed_partials(
+    x: &Tensor<Quad>,
+    dy: &Tensor<Quad>,
+    mean: &Tensor<Quad>,
+    inv: &Tensor<Quad>,
+    gamma: &Tensor<Quad>,
+    beta: &Tensor<Quad>,
+    partials: &mut Tensor<f64>,
+    dz: &mut Tensor<Quad>,
+) {
+    let idx = ABSOLUTE_POS;
+    let channels = mean.len();
+    let groups = partials.shape(2);
+    if idx >= channels * groups {
+        terminate!();
+    }
+    let c = idx % channels;
+    let group = idx / channels;
+    let spatial = x.shape(2) * x.shape(3);
+    let per_image = spatial / TILE;
+    let start = (group / per_image * spatial + group % per_image) * channels + c;
+    let mut db = WideQuad::new(0.0);
+    let mut dg = WideQuad::new(0.0);
+    #[unroll]
+    for i in 0..TILE {
+        let p = start + i * per_image * channels;
+        let norm = (x[p] - mean[c]) * inv[c];
+        let z = norm * gamma[c] + beta[c];
+        let gate = Quad::one() / (Quad::one() + Quad::exp(-z));
+        let grad = dy[p] * (gate + (z * gate) * (Quad::one() - gate));
+        dz[p] = grad;
+        db += WideQuad::cast_from(grad);
+        dg += WideQuad::cast_from(norm) * WideQuad::cast_from(grad);
+    }
+    #[unroll]
+    for lane in 0..4usize {
+        let base = (4 * c + lane) * groups + group;
+        partials[base] = db.extract(lane);
+        partials[4 * channels * groups + base] = dg.extract(lane);
+    }
 }

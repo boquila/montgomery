@@ -870,10 +870,10 @@ impl EpochBatchSource<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
     }
 }
 
-impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
-    type Host = (FormattedSegmentationBatch, Vec<ImageMeta>);
-
-    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
+impl SegmentationBatchSource<'_> {
+    fn formatted(
+        &mut self,
+    ) -> Result<Option<(FormattedSegmentationBatch, Vec<ImageMeta>)>, String> {
         self.formatter
             .next_formatted()?
             .map(|batch| {
@@ -889,12 +889,23 @@ impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
             })
             .transpose()
     }
+}
 
-    fn upload(
-        (batch, metadata): Self::Host,
-        device: &Device,
-    ) -> Result<PackedSegmentationBatch, String> {
-        batch.into_packed_device(metadata, device)
+impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
+    type Host = PackedSegmentationBatch;
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
+        self.formatted()?
+            .map(|(batch, metadata)| {
+                let ready = batch.into_packed_device(metadata, self.device)?;
+                self.device.flush().map_err(|error| error.to_string())?;
+                Ok(ready)
+            })
+            .transpose()
+    }
+
+    fn upload(batch: Self::Host, _: &Device) -> Result<PackedSegmentationBatch, String> {
+        Ok(batch)
     }
 }
 
@@ -1870,7 +1881,7 @@ where
     match trainer.config.optimizer {
         OptimizerKind::AdamW => {
             let optimizer = (
-                crate::training::optimizer::selective_adamw(weight_decay, gradient_clip),
+                crate::training::optimizer::training_adamw(weight_decay, gradient_clip),
                 false,
             );
             if options.probe_only {
@@ -2890,7 +2901,7 @@ where
     let mut mask_evaluator =
         crate::training::metrics::segmentation::SegmentationEvaluator::default();
     let mut image_count = 0;
-    while let Some((batch, metadata)) = batches.prepare()? {
+    while let Some((batch, metadata)) = batches.formatted()? {
         let detection = batch.detection.into_device(
             metadata,
             batches.device,

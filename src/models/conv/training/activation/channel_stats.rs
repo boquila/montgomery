@@ -60,16 +60,27 @@ pub(super) fn forward(
         let client = &x.client;
         let partials = empty(&x, shape, DType::F64);
         let dim = CubeDim::new_1d(LANES as u32);
-        tile_moments::launch(
-            client,
-            cubecl::calculate_cube_count_elemwise(client, groups * channels, dim),
-            dim,
-            x.clone().into_tensor_arg(),
-            partials.clone().into_tensor_arg(),
-            tile,
-            x.meta.strides()[1] == 1,
-            x.meta.strides()[2] == width * x.meta.strides()[3],
-        );
+        if packed_channels(&x) {
+            packed_moments::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, channels * groups / 4, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                partials.clone().into_tensor_arg(),
+                tile,
+            );
+        } else {
+            tile_moments::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, groups * channels, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                partials.clone().into_tensor_arg(),
+                tile,
+                x.meta.strides()[1] == 1,
+                x.meta.strides()[2] == width * x.meta.strides()[3],
+            );
+        }
         let [mean, variance, inv] = std::array::from_fn(|_| empty(&x, [channels], DType::F32));
         finish_moments::launch(
             client,
@@ -91,18 +102,33 @@ pub(super) fn forward(
             },
             DType::F32,
         );
-        normalize_silu::launch(
-            client,
-            cubecl::calculate_cube_count_elemwise(client, elements, dim),
-            dim,
-            x.clone().into_tensor_arg(),
-            mean.clone().into_tensor_arg(),
-            inv.clone().into_tensor_arg(),
-            gamma.into_tensor_arg(),
-            beta.into_tensor_arg(),
-            y.clone().into_tensor_arg(),
-            channels_last,
-        );
+        let packed = packed_channels(&x) && packed_parameter(&gamma) && packed_parameter(&beta);
+        if packed {
+            normalize_packed::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, elements / 4, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                mean.clone().into_tensor_arg(),
+                inv.clone().into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                beta.into_tensor_arg(),
+                y.clone().into_tensor_arg(),
+            );
+        } else {
+            normalize_silu::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, elements, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                mean.clone().into_tensor_arg(),
+                inv.clone().into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                beta.into_tensor_arg(),
+                y.clone().into_tensor_arg(),
+                channels_last,
+            );
+        }
         let y = if channels_last {
             burn_cubecl::ops::permute_nhwc_to_nchw(y)
         } else {
@@ -117,6 +143,46 @@ pub(super) fn forward(
         .register(StreamId::current(), OperationIr::Custom(op), run)
         .try_into()
         .ok()
+}
+
+pub(super) fn packed_channels(x: &CubeTensor) -> bool {
+    let [_, channels, height, width] = x.meta.shape().dims();
+    channels.is_multiple_of(4)
+        && quad_aligned(x)
+        && **x.meta.strides() == [height * width * channels, 1, width * channels, channels]
+}
+
+fn quad_aligned(tensor: &CubeTensor) -> bool {
+    tensor
+        .handle
+        .offset_start
+        .unwrap_or(0)
+        .is_multiple_of(4 * size_of::<f32>() as u64)
+}
+
+pub(super) fn packed_parameter(tensor: &CubeTensor) -> bool {
+    tensor.is_contiguous() && quad_aligned(tensor)
+}
+
+pub(super) type WideQuad = Vector<f64, Const<4>>;
+pub(super) type Quad = Vector<f32, Const<4>>;
+
+#[cube(launch)]
+fn normalize_packed(
+    x: &Tensor<Quad>,
+    mean: &Tensor<Quad>,
+    inv: &Tensor<Quad>,
+    gamma: &Tensor<Quad>,
+    beta: &Tensor<Quad>,
+    y: &mut Tensor<Quad>,
+) {
+    let p = ABSOLUTE_POS;
+    if p >= y.len() {
+        terminate!();
+    }
+    let c = p % mean.len();
+    let z = (x[p] - mean[c]) * inv[c] * gamma[c] + beta[c];
+    y[p] = z * (Quad::one() / (Quad::one() + Quad::exp(-z)));
 }
 
 pub(super) fn empty<const D: usize>(x: &CubeTensor, shape: [usize; D], dtype: DType) -> CubeTensor {
@@ -238,6 +304,40 @@ fn finish_moments(
         mean[channel] = center;
         variance[channel] = var;
         inv[channel] = 1.0 / f32::sqrt(var + epsilon);
+    }
+}
+
+// Four adjacent channels share one vector load at each spatial position.
+#[cube(launch)]
+fn packed_moments(x: &Tensor<Quad>, output: &mut Tensor<f64>, #[comptime] tile: usize) {
+    let pos = ABSOLUTE_POS;
+    let channels = output.shape(1) / 4;
+    let groups = output.shape(2);
+    if pos >= groups * channels {
+        terminate!();
+    }
+    let c = pos % channels;
+    let group = pos / channels;
+    let spatial = x.shape(2) * x.shape(3);
+    let per_image = spatial / tile;
+    let start = (group / per_image * spatial + group % per_image) * channels + c;
+    let origin = WideQuad::cast_from(x[start]);
+    let mut sum = WideQuad::new(0.0);
+    let mut squares = WideQuad::new(0.0);
+    #[unroll]
+    for i in 1..tile {
+        let delta = WideQuad::cast_from(x[start + i * per_image * channels]) - origin;
+        sum += delta;
+        squares += delta * delta;
+    }
+    let shift = sum / WideQuad::new(tile as f64);
+    let center = origin + shift;
+    let variance = squares / WideQuad::new(tile as f64) - shift * shift;
+    #[unroll]
+    for lane in 0..4usize {
+        let base = (4 * c + lane) * groups + group;
+        output[base] = center.extract(lane);
+        output[4 * channels * groups + base] = variance.extract(lane);
     }
 }
 
