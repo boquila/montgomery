@@ -10,6 +10,13 @@ For ongoing performance work in this checkout, start with `.montgomery-local/HAN
 
 For a new family, scale, or task, follow [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) end to end.
 
+## Code reuse
+
+Before fixing a bug or optimizing an operation, trace its callers across model families, scales,
+and tasks. Make the change in the shared implementation. If several callers duplicate the affected
+logic, route them through one implementation so they all receive the fix. Keep family-specific
+math explicit where the architecture or checkpoint requires it.
+
 ## Repository map
 
 - `src/models/yolox/`: stable YOLOX nano/tiny/s/m/l/x implementation and tensor-state import.
