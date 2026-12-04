@@ -1,14 +1,23 @@
 //! Benchmark predecoded images through the public GPU predictor, including host output.
 use std::{env, fs, path::PathBuf, time::Instant};
 
-use montgomery::{Prediction, Predictor};
+use montgomery::{ModelTask, Prediction, Predictor};
 
 #[cfg(windows)]
 #[path = "../src/windows_allocator.rs"]
 mod windows_allocator;
 
 fn main() -> montgomery::Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    let batch = if args.next_if(|arg| arg == "--batch").is_some() {
+        Some(
+            args.next()
+                .and_then(|n| n.to_str()?.parse::<std::num::NonZeroUsize>().ok())
+                .ok_or("--batch requires a positive integer")?,
+        )
+    } else {
+        None
+    };
     let weights = PathBuf::from(args.next().ok_or("expected Burnpack")?);
     let output = PathBuf::from(args.next().ok_or("expected output directory or -")?);
     let images = args.map(image::open).collect::<Result<Vec<_>, _>>()?;
@@ -20,6 +29,20 @@ fn main() -> montgomery::Result<()> {
     eprintln!("load_ms {}", loading.elapsed().as_secs_f64() * 1000.0);
     eprintln!("imgsz {}", predictor.input_size());
     let save = output != std::path::Path::new("-");
+    if let Some(batch) = batch {
+        if save {
+            return Err("--batch requires - for the output directory".into());
+        }
+        return match predictor.task() {
+            ModelTask::Detection => batch_times(&images, batch.get(), |chunk| {
+                Ok(predictor.predict_batch(chunk))
+            }),
+            ModelTask::Segmentation => batch_times(&images, batch.get(), |chunk| {
+                predictor.predict_segmentation_batch(chunk)
+            }),
+            _ => Err("--batch requires a detector or instance segmenter".into()),
+        };
+    }
     if save {
         fs::create_dir_all(&output)?;
     }
@@ -69,5 +92,35 @@ fn main() -> montgomery::Result<()> {
     eprintln!("priming_ms {}", serde_json::to_string(&priming)?);
     eprintln!("output_counts {}", serde_json::to_string(&output_counts)?);
     println!("{}", serde_json::to_string(&times)?);
+    Ok(())
+}
+
+fn batch_times<T>(
+    images: &[image::DynamicImage],
+    batch: usize,
+    predict: impl Fn(&[image::DynamicImage]) -> montgomery::Result<Vec<Vec<T>>>,
+) -> montgomery::Result<()> {
+    let mut passes = [0.0; 4];
+    let mut counts = Vec::new();
+    for (index, pass) in passes.iter_mut().enumerate() {
+        for chunk in images.chunks(batch) {
+            let start = Instant::now();
+            let output = predict(chunk)?;
+            *pass += start.elapsed().as_secs_f64() * 1000.0;
+            if index == 0 {
+                counts.extend(output.iter().map(Vec::len));
+            }
+        }
+    }
+    let [warmup, measured @ ..] = passes;
+    let mut sorted = measured;
+    sorted.sort_by(f64::total_cmp);
+    println!(
+        "{}",
+        serde_json::json!({
+            "batch": batch, "images": images.len(), "output_counts": counts, "warmup_ms": warmup, "pass_ms": measured,
+            "images_per_second": images.len() as f64 * 1000.0 / sorted[1],
+        })
+    );
     Ok(())
 }
