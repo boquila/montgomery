@@ -376,16 +376,19 @@ mod tests {
         for rows in [9, 129, 20_173] {
             let shape = [rows, 13];
             let values = (0..rows * 13).map(|i| (i % 19) as f32 - 9.).collect();
-            let samples = Tensor::<2>::from_data(TensorData::new(values, shape), &device);
+            let data = TensorData::new(values, shape);
+            let reference_samples = Tensor::<2>::from_data(data.clone(), &Device::flex());
+            let samples = Tensor::<2>::from_data(data, &device);
             let mut weight = samples.clone().transpose();
-            let mut expected = weight.clone();
+            let mut expected = reference_samples.clone().transpose();
             let (mut state, mut reference_state) = (None, None);
             for scale in [0.002, 2., 0., -0.001] {
                 let grad = (samples.clone() * scale).transpose();
                 (expected, reference_state) = reference.step(
                     0.01,
                     expected,
-                    GradientClipping::Norm(limit).clip_gradient(grad.clone()),
+                    GradientClipping::Norm(limit)
+                        .clip_gradient((reference_samples.clone() * scale).transpose()),
                     reference_state,
                 );
                 (weight, state) = fused.step(0.01, weight, grad, state);
