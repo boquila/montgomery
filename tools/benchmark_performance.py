@@ -23,7 +23,7 @@ from urllib.request import urlretrieve
 from PIL import Image
 
 from bench_training_matrix import ROOT, selected_scenarios, sha256, training_weight_hashes
-from performance_data import write_csv, write_measurements
+from performance_data import larger_training_rows, write_csv, write_measurements
 from prepare_training_benchmark_data import link_or_copy, main as prepare_data
 
 TOOLS = ROOT / "tools"
@@ -158,24 +158,22 @@ def larger_training_section(measurements):
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
     ]
     tasks = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation"}
-    for row in measurements["featured_workloads"]:
+    for row in larger_training_rows(measurements):
         workload = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
                     f"{row['input_px']} px / {row['batch']}"]
-        for framework, label in (("montgomery", "Montgomery"), ("ultralytics", "Ultralytics")):
-            revision = measurements.get("featured_software", {}).get(framework, {}).get("revision")
-            trials = [t for t in measurements["training_trials"] if t["comparison"] == "larger-datasets"
-                      and (revision is None or t.get("training_revision", t.get("revision")) == revision)
-                      and (t["framework"], t["model"], t["images"], t["batch"], t["input_px"], t["dataset"]) ==
-                      (framework, row["model"], row["training_images"], row["batch"], row["input_px"], row["dataset"])]
-            timing = [t for t in trials if t.get("measurement", "timing") == "timing"]
-            values = [f"{statistics.median(t[key] for t in timing):.2f} s"
-                      for key in ("warm_epoch_seconds", "wall_seconds")]
-            for key in ("peak_rss_bytes", "peak_dedicated_vram_bytes"):
-                samples = [t[key] for t in trials if t.get(key) is not None]
-                if not samples or not all(peak > 0 for peak in samples):
-                    raise ValueError(f"missing or invalid {key} for {label} {row['model']}")
-                values.append(f"{statistics.median(samples) / 2**30:.2f} GiB")
+        for key, label in (("native", "Montgomery"), ("ultralytics", "Ultralytics")):
+            metrics = row[key]
+            values = [f"{metrics['warm_epoch_seconds']:.2f} s", f"{metrics['wall_seconds']:.2f} s",
+                      f"{metrics['ram']:.2f} GiB", f"{metrics['vram']:.2f} GiB"]
             lines.append("| " + " | ".join([*workload, label, *values]) + " |")
+    lines.extend([
+        "",
+        "![Warm epoch and three-epoch training times for Montgomery and Ultralytics on matched Imagenette and COCO "
+        "workloads.](assets/larger-training-time.png)",
+        "",
+        "![Peak RAM and dedicated VRAM for Montgomery and Ultralytics on the same larger training "
+        "workloads.](assets/larger-training-memory.png)",
+    ])
     return "\n".join(lines)
 
 
@@ -229,7 +227,8 @@ def publish(directory):
     rows, models = train["scenarios"], infer["models"]
     stage = directory / "report"
     assets = stage / "assets"
-    infer_rows = comparison_charts(rows, models, assets)
+    scaling = json.loads((ROOT / "docs/performance-comparison.json").read_text(encoding="utf-8"))["scaling"]
+    infer_rows = comparison_charts(rows, models, assets, scaling=scaling)
     table = []
     for size, name in ((224, "classification"), (640, "detection / instance segmentation"),
                        (1280, "detection / instance segmentation")):
@@ -251,7 +250,6 @@ def publish(directory):
     p95 = sum(r["native"]["p95"] < r["ultralytics"]["p95"] for r in infer_rows)
     counted = len(infer["inputs"]) * sum(m["task"] in {"detect", "segment"} for m in models)
     matched = counted - len(infer["object_count_differences"])
-    scaling = json.loads((ROOT / "docs/performance-comparison.json").read_text(encoding="utf-8"))["scaling"]
     report = f"""# Montgomery vs Ultralytics
 
 On GPU, Montgomery uses Burn with WGPU and Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The GPU charts use {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
@@ -284,7 +282,7 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 ![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
 
-Memory peaks in the charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
+Memory peaks in the batch-2 training and single-image GPU charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
 
 {cpu_latency_section(scaling)}Batch-2 training and batch-1 chart builds · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
@@ -310,7 +308,8 @@ Rerun batch-2 training and inference with `uv run --locked --project tools tools
     write_csv(csv, data)
     document = stage / "performance-comparison.MD"
     document.write_text(report, encoding="utf-8")
-    charts = ("trial-repeatability.png", "training-memory.png", "inference-latency.png", "inference-memory.png")
+    charts = ("larger-training-time.png", "larger-training-memory.png", "trial-repeatability.png",
+              "training-memory.png", "inference-latency.png", "inference-memory.png")
     outputs = [raw, csv, *(assets / name for name in charts)]
     if not all(path.is_file() for path in outputs):
         raise ValueError("the report is missing a measured chart or results file")

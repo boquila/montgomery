@@ -1,5 +1,6 @@
 import csv
 import json
+import re
 import statistics
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchmark_performance as benchmark
+import plot_performance_comparison
 import plot_training_comparison
 
 
@@ -63,6 +65,18 @@ class PerformanceReportTests(unittest.TestCase):
                 self.assertAlmostEqual(trial["warm_images_per_second"], 2 * trial["images"] / sum(times))
         report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
         self.assertIn(benchmark.larger_training_section(scaling), report)
+
+    def test_published_archive_redraws_every_linked_chart(self):
+        docs = benchmark.ROOT / "docs"
+        report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
+        linked = set(re.findall(r"!\[[^\]]*\]\(assets/([^)]*\.png)\)", report))
+        self.assertTrue({"larger-training-time.png", "larger-training-memory.png"} <= linked)
+        with tempfile.TemporaryDirectory() as output:
+            argv = ["plot_performance_comparison", str(docs / "performance-comparison.json"), output]
+            with patch.object(sys, "argv", argv):
+                plot_performance_comparison.main()
+            self.assertEqual({p.name for p in Path(output).glob("*.png")}, linked)
+        self.assertTrue(all((docs / "assets" / name).is_file() for name in linked))
 
     def test_csv_reproduces_the_published_data(self):
         docs = benchmark.ROOT / "docs"

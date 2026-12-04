@@ -42,6 +42,27 @@ def latency(trial):
     }
 
 
+def larger_training_rows(scaling):
+    """Summarize the featured builds for both the training table and charts."""
+    for workload in scaling["featured_workloads"]:
+        row = dict(workload)
+        for framework, key in (("montgomery", "native"), ("ultralytics", "ultralytics")):
+            revision = scaling.get("featured_software", {}).get(framework, {}).get("revision")
+            trials = [t for t in scaling["training_trials"] if t["comparison"] == "larger-datasets"
+                      and (revision is None or t.get("training_revision", t.get("revision")) == revision)
+                      and (t["framework"], t["model"], t["images"], t["batch"], t["input_px"], t["dataset"]) ==
+                      (framework, row["model"], row["training_images"], row["batch"], row["input_px"], row["dataset"])]
+            timing = [t for t in trials if t.get("measurement", "timing") == "timing"]
+            metrics = {name: statistics.median(t[name] for t in timing) for name in ("warm_epoch_seconds", "wall_seconds")}
+            for name, field in (("ram", "peak_rss_bytes"), ("vram", "peak_dedicated_vram_bytes")):
+                peaks = [t[field] for t in trials if t.get(field) is not None]
+                if not peaks or not all(peak > 0 for peak in peaks):
+                    raise ValueError(f"missing or invalid {field} for {framework} {row['model']}")
+                metrics[name] = statistics.median(peaks) / 2**30
+            row[key] = metrics
+        yield row
+
+
 def plot_rows(data):
     train, infer, scaling = data["training"], data["inference"], data["scaling"]
     source = infer["source"]

@@ -19,6 +19,10 @@ Both frameworks trained on the same images with four workers on NVIDIA GeForce R
 | Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 5.81 s | 27.16 s | 0.68 GiB | 6.11 GiB |
 | Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Ultralytics | 5.43 s | 27.02 s | 5.73 GiB | 6.63 GiB |
 
+![Warm epoch and three-epoch training times for Montgomery and Ultralytics on matched Imagenette and COCO workloads.](assets/larger-training-time.png)
+
+![Peak RAM and dedicated VRAM for Montgomery and Ultralytics on the same larger training workloads.](assets/larger-training-memory.png)
+
 ### Batch 2 on small datasets
 
 Three epochs at batch 2 with four workers, including startup and resumable checkpoints. Each epoch uses 48 classification images or 32 detection/segmentation images, including repeats. The table averages the two-run median for each workload.
@@ -54,7 +58,7 @@ Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions pe
 
 ![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
 
-Memory peaks in the charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
+Memory peaks in the batch-2 training and single-image GPU charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
 
 ### CPU inference
 
