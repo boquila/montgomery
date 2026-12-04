@@ -442,21 +442,22 @@ def correctness_section(checks):
     return "\n".join(lines)
 
 
-def pr_performance(scaling, inference, training_summary, correctness):
-    rows = list(larger_training_rows(scaling))
-    lines = [f"### Training on {scaling['hardware']['gpu']}", "",
-             "FP32, four workers, and a resumable checkpoint every epoch. Values are median images/s over epochs "
-             "2–3 from three runs per framework.", "",
-             "| Model | Images | Batch | Montgomery img/s | Ultralytics img/s |",
-             "| --- | ---: | ---: | ---: | ---: |"]
+def pr_performance(scaling):
+    precision = scaling["featured_software"]["ultralytics"]["cudnn_conv_fp32_precision"]
+    lines = [f"## YOLO26 training on {scaling['hardware']['gpu']}", "",
+             "Both trainers used FP32 tensors, four data workers and a resumable checkpoint each epoch. "
+             f"Ultralytics ran with AMP off and cuDNN convolution precision set to `{precision}`. "
+             "Throughput uses the median across three runs per framework, timing epochs 2–3.", "",
+             "| Model | Training images | Batch | Montgomery img/s | Ultralytics img/s | Throughput change |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
     if note := scaling["hardware"].get("load_note"):
         lines[2] += f" {note}"
-    for r in rows:
-        rates = [r["training_images"] / r[k]["warm_epoch_seconds"] for k in ("native", "ultralytics")]
-        lines.append(f"| `{r['model']}` | {r['training_images']:,} | {r['batch']} | {rates[0]:,.1f} | {rates[1]:,.1f} |")
-    lines += ["", classifier_accuracy_section(scaling), "", extended_training_section(scaling).strip(), "", paired_accuracy_section(scaling).strip(), "",
-              "### Small-batch training", "", "| Three epochs, batch 2 | Montgomery | Ultralytics | Montgomery faster |",
-              "| --- | ---: | ---: | ---: |", *training_summary, "",
+    for r in larger_training_rows(scaling):
+        native, ultra = (r["training_images"] / r[k]["warm_epoch_seconds"] for k in ("native", "ultralytics"))
+        difference = (native / ultra - 1) * 100
+        lines.append(f"| `{r['model']}` | {r['training_images']:,} | {r['batch']} | "
+                     f"{native:,.1f} | {ultra:,.1f} | {difference:+.1f}% |")
+    lines += ["", classifier_accuracy_section(scaling), "", fine_tuning_section(scaling).strip(), "",
               "<details><summary>Training at the other published batch sizes</summary>", "",
               "Images/s averaged over epochs 2–3 of one run per framework.", "",
               "| Model | Images | Batch | Montgomery img/s | Ultralytics img/s |", "| --- | ---: | ---: | ---: | ---: |"]
@@ -465,15 +466,7 @@ def pr_performance(scaling, inference, training_summary, correctness):
     for _, model, n, batch in benchmark_scaling.SCALING:
         rates = [trials[model, n, batch, k]["warm_images_per_second"] for k in benchmark_scaling.ENGINES]
         lines.append(f"| `{model}` | {n:,} | {batch} | {rates[0]:,.1f} | {rates[1]:,.1f} |")
-    lines += ["", "</details>", "", "<details><summary>Single-image GPU inference</summary>", "",
-              "Two timed passes over eight photos in each of two fresh processes per framework.", "",
-              "| Model | Montgomery median | Ultralytics median |",
-              "| --- | ---: | ---: |"]
-    for m in inference["models"]:
-        rates = [statistics.median(v for t in m["trials"][k] for v in t["measured_ms"]) for k in ("native", "ultralytics")]
-        lines.append(f"| `{m['model']}` | {rates[0]:.2f} ms | {rates[1]:.2f} ms |")
-    lines += ["", "</details>", "", batch_inference_section(scaling).strip(), "", correctness_section(correctness)]
-    return fine_tuning_section(scaling) + "\n".join(lines) + "\n"
+    return "\n".join([*lines, "", "</details>", ""])
 
 
 def batch_inference_section(scaling):
@@ -564,11 +557,11 @@ Montgomery uses Burn/WGPU and Ultralytics {ultra} uses PyTorch {infer["source"][
 
 ## Training
 
-{fine_tuning_section(scaling)}{larger_training_section(scaling)}
+{larger_training_section(scaling)}
 
 {classifier_accuracy_section(scaling)}
 
-{extended_training_section(scaling)}{paired_accuracy_section(scaling)}### Batch 2 on small datasets
+{fine_tuning_section(scaling)}{extended_training_section(scaling)}{paired_accuracy_section(scaling)}### Batch 2 on small datasets
 
 Three epochs at batch 2 with four workers, including startup and resumable checkpoints. Each epoch uses 48 classification images or 32 detection/segmentation images, including repeats. The table averages the two-run median for each workload.
 
@@ -626,7 +619,7 @@ The command downloads checksum-pinned inputs, builds the release binaries, and c
     write_csv(csv, data)
     document = stage / "performance-comparison.MD"
     document.write_text(report, encoding="utf-8")
-    (directory / "pr-performance.md").write_text(pr_performance(scaling, infer, table, correctness), encoding="utf-8")
+    (directory / "pr-performance.md").write_text(pr_performance(scaling), encoding="utf-8")
     charts = ("larger-training-time.png", "larger-training-memory.png", "trial-repeatability.png",
               "training-memory.png", "inference-latency.png", "inference-memory.png")
     outputs = [raw, csv, *(assets / name for name in charts)]

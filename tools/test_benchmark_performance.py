@@ -15,6 +15,19 @@ import plot_training_comparison
 
 
 class PerformanceReportTests(unittest.TestCase):
+    def test_pr_throughput_matches_epoch_times_in_the_archive(self):
+        raw = json.loads((benchmark.ROOT / "docs/performance-comparison.json").read_bytes())
+        scaling = raw["scaling"]
+        pr = benchmark.pr_performance(scaling)
+        for task, model, images, batch in benchmark.benchmark_scaling.FEATURED:
+            trials = [t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
+                      and t["comparison"] == "larger-datasets" and t["model"] == model]
+            native, ultra = (statistics.median(images / statistics.mean(t["epoch_2_3_seconds"])
+                                              for t in trials if t["framework"] == engine)
+                             for engine in ("montgomery", "ultralytics"))
+            self.assertIn(f"| `{model}` | {images:,} | {batch} | {native:,.1f} | {ultra:,.1f} | "
+                          f"{100 * (native / ultra - 1):+.1f}% |", pr)
+
     def test_batch_inference_table_matches_the_recorded_passes(self):
         docs = benchmark.ROOT / "docs"
         scaling = json.loads((docs / "performance-comparison.json").read_bytes())["scaling"]

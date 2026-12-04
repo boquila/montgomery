@@ -8,20 +8,6 @@ The workstation was also running other programs during this benchmark session. T
 
 ## Training
 
-### Fine-tuning accuracy on 384 held-out images
-
-We chose one lower initial learning rate before scoring a fresh set of 384 COCO val2017 photos. These photos were excluded from training, the in-training validation split and the 192-image evaluation. Both trainers used seed 0, the same starting weights and 12 epochs for each rate. Detection used 2,048 training images and instance segmentation used 512. The same Montgomery evaluator scored all ten checkpoints. mAP50–95 measures how well predictions find and localize labeled objects over ten overlap thresholds. Scores range from 0 to 100. Higher is better.
-
-| Output | Pretrained | Montgomery 0.001 | Ultralytics 0.001 | Montgomery 0.0001 | Ultralytics 0.0001 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Detector boxes | 45.36 | 29.24 | 29.19 | 43.36 | 41.78 |
-| Segmenter boxes | 43.48 | 21.07 | 20.74 | 39.84 | 40.96 |
-| Instance masks | 33.18 | 16.28 | 16.74 | 30.48 | 32.21 |
-
-Changing Montgomery’s initial learning rate from 0.001 to 0.0001 shifted mAP for detector boxes by +14.12 points, segmenter boxes by +18.77 points, and instance masks by +14.20 points. The original pretrained checkpoint scored highest on all three outputs.
-
-To use the lower rate on a new Montgomery run, pass `train --learning-rate 0.0001`. The table measures one training seed per rate on polygon-labeled subsets. YOLO labels use the longest polygon of each non-crowd instance. The full COCO benchmark uses its original annotations. Montgomery warmed up the learning rate over the first tenth of training. The Ultralytics benchmark used zero warmup epochs. Both used AdamW and cosine decay, with each trainer’s own augmentation pipeline. [Lower-rate trainer `421393b`](https://github.com/boquila/montgomery/commit/421393b1d11fc2697c0d97c0b5f018261b0e8682) · [Common evaluator `2fb52e3`](https://github.com/boquila/montgomery/commit/2fb52e3edaccea1cd0fd2522ef9672d75354bd6f).
-
 ### Larger datasets
 
 Both frameworks trained on the same images with four workers on NVIDIA GeForce RTX 5080 (Windows). Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. Each framework ran each workload 3 times. Each column shows the median across runs. Peak RAM sums process working sets. Peak VRAM is dedicated GPU memory. Both were sampled every 120 ms. The GPU had already run these workloads. First-use shader compilation can add to startup time.
@@ -40,6 +26,20 @@ Both frameworks trained on the same images with four workers on NVIDIA GeForce R
 ![Peak RAM and dedicated VRAM for Montgomery and Ultralytics on the same larger training workloads.](assets/larger-training-memory.png)
 
 After three epochs, `yolo26n-cls` reached 95.0% top-1 and 100.0% top-5 accuracy in Montgomery versus 96.5% and 100.0% in Ultralytics. Each framework used its own validator to score its final EMA checkpoint on the same 200 held-out Imagenette photos. Values are medians across the three timed runs. Validation ran separately from timing.
+
+### Fine-tuning accuracy on 384 held-out images
+
+We chose one lower initial learning rate before scoring a fresh set of 384 COCO val2017 photos. These photos were excluded from training, the in-training validation split and the 192-image evaluation. Both trainers used seed 0, the same starting weights and 12 epochs for each rate. Detection used 2,048 training images and instance segmentation used 512. The same Montgomery evaluator scored all ten checkpoints. mAP50–95 measures how well predictions find and localize labeled objects over ten overlap thresholds. Scores range from 0 to 100. Higher is better.
+
+| Output | Pretrained | Montgomery 0.001 | Ultralytics 0.001 | Montgomery 0.0001 | Ultralytics 0.0001 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Detector boxes | 45.36 | 29.24 | 29.19 | 43.36 | 41.78 |
+| Segmenter boxes | 43.48 | 21.07 | 20.74 | 39.84 | 40.96 |
+| Instance masks | 33.18 | 16.28 | 16.74 | 30.48 | 32.21 |
+
+Changing Montgomery’s initial learning rate from 0.001 to 0.0001 shifted mAP for detector boxes by +14.12 points, segmenter boxes by +18.77 points, and instance masks by +14.20 points. The original pretrained checkpoint scored highest on all three outputs.
+
+To use the lower rate on a new Montgomery run, pass `train --learning-rate 0.0001`. The table measures one training seed per rate on polygon-labeled subsets. YOLO labels use the longest polygon of each non-crowd instance. The full COCO benchmark uses its original annotations. Montgomery warmed up the learning rate over the first tenth of training. The Ultralytics benchmark used zero warmup epochs. Both used AdamW and cosine decay, with each trainer’s own augmentation pipeline. [Lower-rate trainer `421393b`](https://github.com/boquila/montgomery/commit/421393b1d11fc2697c0d97c0b5f018261b0e8682) · [Common evaluator `2fb52e3`](https://github.com/boquila/montgomery/commit/2fb52e3edaccea1cd0fd2522ef9672d75354bd6f).
 
 ### Twelve epochs on COCO
 
