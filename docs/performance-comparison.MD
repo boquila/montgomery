@@ -12,11 +12,11 @@ Both frameworks trained on the same images with four workers on NVIDIA GeForce R
 
 | Task · model | Training images | Input / batch | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.43 s | 15.88 s | 0.39 GiB | 1.94 GiB |
+| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.54 s | 22.03 s | 0.44 GiB | 2.05 GiB |
 | Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Ultralytics | 5.09 s | 29.49 s | 6.17 GiB | 2.92 GiB |
-| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 14.71 s | 52.49 s | 0.53 GiB | 8.94 GiB |
+| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 13.54 s | 53.87 s | 0.55 GiB | 9.17 GiB |
 | Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Ultralytics | 10.25 s | 41.59 s | 7.65 GiB | 10.34 GiB |
-| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 6.61 s | 27.12 s | 0.57 GiB | 5.81 GiB |
+| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 6.60 s | 32.15 s | 0.56 GiB | 6.01 GiB |
 | Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Ultralytics | 5.43 s | 27.02 s | 5.73 GiB | 6.63 GiB |
 
 ### Batch 2 on small datasets
