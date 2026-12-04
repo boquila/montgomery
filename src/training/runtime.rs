@@ -747,6 +747,7 @@ fn prepare_vision_sample(
 }
 
 struct DetectionBatchSource<'a> {
+    upload: Option<&'a Device>,
     formatter: VisionEpochFormatter<'a>,
     device: &'a Device,
 }
@@ -772,6 +773,7 @@ impl<'a> DetectionBatchSource<'a> {
         training: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
+            upload: (training && device.supports_dtype(burn::tensor::DType::U8)).then_some(device),
             formatter: VisionEpochFormatter::new(
                 config,
                 images,
@@ -799,31 +801,26 @@ impl EpochBatchSource<DetectionBatch> for DetectionBatchSource<'_> {
 }
 
 impl PrepareBatch<DetectionBatch> for DetectionBatchSource<'_> {
-    type Host = (
-        FormattedDetectionBatch,
-        Vec<ImageMeta>,
-        crate::training::dispatch::PixelRange,
-    );
+    type Host = super::data::batch::PreparedDetectionBatch;
 
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         self.formatter
             .next_formatted()?
             .map(|batch| {
-                Ok((
-                    FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?,
-                    batch.metadata,
+                let range =
                     crate::training::dispatch::recipe_for(self.formatter.config.model.architecture)
-                        .pixel_range(),
-                ))
+                        .pixel_range();
+                FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?.prepare(
+                    batch.metadata,
+                    range,
+                    self.upload,
+                )
             })
             .transpose()
     }
 
-    fn upload(
-        (batch, metadata, range): Self::Host,
-        device: &Device,
-    ) -> Result<DetectionBatch, String> {
-        batch.into_device(metadata, device, range)
+    fn upload(batch: Self::Host, device: &Device) -> Result<DetectionBatch, String> {
+        Ok(batch.into_device(device))
     }
 }
 
@@ -1932,36 +1929,10 @@ where
     }
 }
 
-struct LimitedBatchSource<S> {
-    inner: S,
-    limit: usize,
-    yielded: usize,
-}
-
-impl<T, S> EpochBatchSource<T> for LimitedBatchSource<S>
-where
-    S: EpochBatchSource<T>,
-{
-    fn batch_count(&self) -> usize {
-        self.limit
-    }
-
-    fn next_batch(&mut self) -> Result<Option<T>, String> {
-        if self.yielded == self.limit {
-            return Ok(None);
-        }
-        let batch = self.inner.next_batch()?;
-        if batch.is_some() {
-            self.yielded += 1;
-        }
-        Ok(batch)
-    }
-}
-
 fn probe_task_with_optimizer<M, F, S>(
     mut model: M,
     mut trainer: Trainer,
-    batches: S,
+    mut batches: S,
     mut rebuild_batches: F,
     options: RunTaskOptions<'_>,
     optimizer: (burn::optim::ModuleOptimizer, bool),
@@ -1969,7 +1940,7 @@ fn probe_task_with_optimizer<M, F, S>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: EpochBatchSource<M::Batch>,
+    S: PrepareBatch<M::Batch>,
 {
     let (mut optimizer, external_weight_decay) = optimizer;
     let mut ema_model = crate::training::ema::init_model(&model);
@@ -1990,43 +1961,33 @@ where
         )?);
     }
 
-    let limit = trainer.config.accumulation.min(batches.batch_count());
-    let mut batches = LimitedBatchSource {
-        inner: batches,
-        limit,
-        yielded: 0,
+    let mut probe_step = |model, optimizer, trainer: &mut Trainer, batches: &mut S| {
+        with_prefetch(
+            batches,
+            options.device,
+            Some(trainer.config.accumulation),
+            |source| {
+                trainer.train_epoch(
+                    model,
+                    optimizer,
+                    source,
+                    external_weight_decay,
+                    |current, _| {
+                        ema_model = crate::training::ema::update_model(
+                            ema_model.clone(),
+                            current,
+                            &mut ema_state,
+                        )?;
+                        Ok(())
+                    },
+                )
+            },
+        )
     };
-    let (model, optimizer, _) = trainer.train_epoch(
-        model,
-        optimizer,
-        &mut batches,
-        external_weight_decay,
-        |current, _step| {
-            ema_model =
-                crate::training::ema::update_model(ema_model.clone(), current, &mut ema_state)?;
-            Ok(())
-        },
-    )?;
-    // The first update materializes lazy Adam/SGD state. A second update is required so that the
-    // forward/backward graph is measured while that persistent optimizer state is already live.
-    let next = rebuild_batches(trainer.state.epoch as u64)?;
-    let limit = trainer.config.accumulation.min(next.batch_count());
-    let mut next = LimitedBatchSource {
-        inner: next,
-        limit,
-        yielded: 0,
-    };
-    let (model, optimizer, _) = trainer.train_epoch(
-        model,
-        optimizer,
-        &mut next,
-        external_weight_decay,
-        |current, _step| {
-            ema_model =
-                crate::training::ema::update_model(ema_model.clone(), current, &mut ema_state)?;
-            Ok(())
-        },
-    )?;
+    let (model, optimizer, _) = probe_step(model, optimizer, &mut trainer, &mut batches)?;
+    // The second update includes persistent optimizer state in the measured peak.
+    let mut next = rebuild_batches(trainer.state.epoch as u64)?;
+    let (model, optimizer, _) = probe_step(model, optimizer, &mut trainer, &mut next)?;
     options.device.sync().map_err(|error| error.to_string())?;
     std::hint::black_box((&model, &optimizer, &ema_model));
     Ok(trainer.run.root)
@@ -2062,7 +2023,7 @@ where
     }
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
-        let result = with_prefetch(&mut batches, options.device, |prefetched| {
+        let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
             trainer.train_epoch(
                 model,
                 optimizer,

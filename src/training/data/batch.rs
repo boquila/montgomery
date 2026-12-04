@@ -196,6 +196,33 @@ pub struct ClassificationBatch {
     pub metadata: Vec<ImageMeta>,
 }
 
+/// Keep the next training batch in bytes until its forward pass is ready.
+pub(crate) struct PreparedDetectionBatch {
+    images: BatchPixels,
+    targets: Vec<Vec<GroundTruth>>,
+    metadata: Vec<ImageMeta>,
+    range: PixelRange,
+}
+
+enum BatchPixels {
+    Host(TensorData),
+    Uploaded(Tensor<4, Int>),
+}
+
+impl PreparedDetectionBatch {
+    pub(crate) fn into_device(self, device: &Device) -> DetectionBatch {
+        let images = match self.images {
+            BatchPixels::Host(data) => rgb_tensor(data, device, self.range),
+            BatchPixels::Uploaded(bytes) => normalize_pixels(bytes, self.range),
+        };
+        DetectionBatch {
+            images,
+            targets: self.targets,
+            metadata: self.metadata,
+        }
+    }
+}
+
 impl FormattedDetectionBatch {
     /// Upload images in the model's input range and retain assignment targets on the host.
     pub fn into_device(
@@ -204,6 +231,17 @@ impl FormattedDetectionBatch {
         device: &Device,
         pixel_range: PixelRange,
     ) -> Result<DetectionBatch, String> {
+        Ok(self
+            .prepare(metadata, pixel_range, None)?
+            .into_device(device))
+    }
+
+    pub(crate) fn prepare(
+        self,
+        metadata: Vec<ImageMeta>,
+        range: PixelRange,
+        upload: Option<&Device>,
+    ) -> Result<PreparedDetectionBatch, String> {
         let [batch, channels, height, width] = self.image_shape;
         if metadata.len() != batch || channels != 3 {
             return Err("detection metadata/image batch shape mismatch".into());
@@ -237,32 +275,43 @@ impl FormattedDetectionBatch {
                 });
             }
         }
-        let images = rgb_tensor(
-            TensorData::new(self.images_nchw_u8, self.image_shape),
-            device,
-            pixel_range,
-        );
-        Ok(DetectionBatch {
+        let data = TensorData::new(self.images_nchw_u8, self.image_shape);
+        let images = match upload {
+            Some(device) => {
+                let bytes = Tensor::from_data(data, (device, DType::U8));
+                // Submit the copy on the producer stream before handing its tensor to the trainer.
+                device.flush().map_err(|error| error.to_string())?;
+                BatchPixels::Uploaded(bytes)
+            }
+            None => BatchPixels::Host(data),
+        };
+        Ok(PreparedDetectionBatch {
             images,
             targets,
             metadata,
+            range,
         })
     }
+}
+
+fn normalize_pixels(pixels: Tensor<4, Int>, range: PixelRange) -> Tensor<4> {
+    if range == PixelRange::Raw255 {
+        return pixels.float();
+    }
+    let shape = pixels.dims();
+    let device = pixels.device();
+    let indices = pixels.flatten::<1>(0, 3);
+    // A lookup preserves the exact host FP32 values even on GPUs that approximate division.
+    let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
+    Tensor::<1>::from_data(normalized, &device)
+        .select(0, indices)
+        .reshape(shape)
 }
 
 fn rgb_tensor(data: TensorData, device: &Device, range: PixelRange) -> Tensor<4> {
     let shape = data.shape().dims::<4>();
     if device.supports_dtype(DType::U8) {
-        let pixels = Tensor::<4, Int>::from_data(data, (device, DType::U8));
-        if range == PixelRange::Raw255 {
-            return pixels.float();
-        }
-        let indices = pixels.flatten::<1>(0, 3);
-        // A lookup preserves the exact host FP32 values even on GPUs that approximate division.
-        let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
-        Tensor::<1>::from_data(normalized, device)
-            .select(0, indices)
-            .reshape(shape)
+        normalize_pixels(Tensor::from_data(data, (device, DType::U8)), range)
     } else {
         if range == PixelRange::Raw255 {
             return Tensor::from_data(data.convert::<f32>(), device);
@@ -625,16 +674,34 @@ mod formatted_tests {
 
     #[test]
     fn device_batch_retains_exact_host_assignment_targets() {
-        assert_device_batch(Device::flex().autodiff());
+        assert_device_batch(Device::flex().autodiff(), false);
     }
 
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn wgpu_byte_batch_matches_host_normalization() {
-        assert_device_batch(crate::default_wgpu_device().0.autodiff());
+        let device = crate::default_wgpu_device().0.autodiff();
+        assert_device_batch(device.clone(), false);
+        if device.supports_dtype(DType::U8) {
+            assert_device_batch(device, true);
+        }
     }
 
-    fn assert_device_batch(device: Device) {
+    fn assert_device_batch(device: Device, preupload: bool) {
+        let upload = |batch: FormattedDetectionBatch, metadata, range| {
+            if preupload {
+                let staged = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| batch.prepare(metadata, range, Some(&device)))
+                        .join()
+                        .unwrap()
+                        .unwrap()
+                });
+                staged.into_device(&device)
+            } else {
+                batch.into_device(metadata, &device, range).unwrap()
+            }
+        };
         let formatted = FormattedDetectionBatch {
             images_nchw_u8: (0..=u8::MAX).cycle().take(2 * 3 * 8 * 12).collect(),
             image_shape: [2, 3, 8, 12],
@@ -653,10 +720,9 @@ mod formatted_tests {
             })
             .collect();
         let expected = formatted.images_f32();
-        let raw = formatted
-            .clone()
-            .into_device(metadata.clone(), &device, PixelRange::Raw255)
-            .unwrap();
+        let shape = formatted.image_shape;
+        let raw = upload(formatted.clone(), metadata.clone(), PixelRange::Raw255);
+        assert_eq!(raw.images.dims(), shape);
         assert_eq!(
             raw.images.into_data().as_slice::<f32>().unwrap(),
             formatted
@@ -666,13 +732,11 @@ mod formatted_tests {
                 .map(f32::from)
                 .collect::<Vec<_>>(),
         );
-        let batch = formatted
-            .into_device(metadata, &device, PixelRange::Unit)
-            .unwrap();
+        let batch = upload(formatted, metadata, PixelRange::Unit);
 
         assert_eq!(
-            batch.images.into_data().as_slice::<f32>().unwrap(),
-            expected
+            batch.images.into_data().as_bytes(),
+            TensorData::new(expected, shape).as_bytes()
         );
         assert_eq!(batch.targets.len(), 2);
         assert_eq!(batch.targets[0][0].class_id, 3);

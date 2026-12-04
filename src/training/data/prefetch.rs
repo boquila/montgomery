@@ -1,11 +1,13 @@
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::{
+    iter::Take,
+    sync::mpsc::{IntoIter, sync_channel},
+};
 
 use burn::tensor::Device;
 
 use crate::training::engine::EpochBatchSource;
 
-/// Prepare host data while the trainer runs the preceding batch. Device operations stay on the
-/// trainer thread so uploads and model operations share the same backend stream.
+/// Prepare the next batch while the trainer runs the preceding batch.
 pub(crate) trait PrepareBatch<B>: EpochBatchSource<B> + Send {
     type Host: Send;
 
@@ -15,7 +17,7 @@ pub(crate) trait PrepareBatch<B>: EpochBatchSource<B> + Send {
 
 struct ReceivingBatches<'a, H, B> {
     count: usize,
-    receiver: Receiver<Result<H, String>>,
+    receiver: Take<IntoIter<Result<H, String>>>,
     device: &'a Device,
     upload: fn(H, &Device) -> Result<B, String>,
 }
@@ -27,8 +29,7 @@ impl<H, B> EpochBatchSource<B> for ReceivingBatches<'_, H, B> {
 
     fn next_batch(&mut self) -> Result<Option<B>, String> {
         self.receiver
-            .recv()
-            .ok()
+            .next()
             .transpose()?
             .map(|host| (self.upload)(host, self.device))
             .transpose()
@@ -38,15 +39,18 @@ impl<H, B> EpochBatchSource<B> for ReceivingBatches<'_, H, B> {
 pub(crate) fn with_prefetch<B, R, S: PrepareBatch<B>>(
     source: &mut S,
     device: &Device,
+    limit: Option<usize>,
     train: impl FnOnce(&mut dyn EpochBatchSource<B>) -> R,
 ) -> R {
-    let count = source.batch_count();
+    let total = source.batch_count();
+    let count = limit.unwrap_or(total).min(total);
     std::thread::scope(|scope| {
         // The formatter already owns the configured prefetch window. A rendezvous adds
         // no extra queue and dropping the receiver releases the producer on early return.
         let (sender, receiver) = sync_channel(0);
         scope.spawn(move || {
-            for _ in 0..count {
+            // A limited AutoBatch probe stages the next batch just as ordinary training does.
+            for _ in 0..total {
                 let Some(batch) = source.prepare().transpose() else {
                     break;
                 };
@@ -58,7 +62,7 @@ pub(crate) fn with_prefetch<B, R, S: PrepareBatch<B>>(
         });
         train(&mut ReceivingBatches {
             count,
-            receiver,
+            receiver: receiver.into_iter().take(count),
             device,
             upload: S::upload,
         })
@@ -97,7 +101,7 @@ mod tests {
     fn prefetch_preserves_order_errors_and_early_exit() {
         let device = Device::flex();
         let mut source = Source([Ok(7), Ok(3), Err("bad image".into()), Ok(4)].into());
-        with_prefetch(&mut source, &device, |batches| {
+        with_prefetch(&mut source, &device, None, |batches| {
             assert_eq!(batches.batch_count(), 4);
             assert_eq!(batches.next_batch(), Ok(Some(7)));
             assert_eq!(batches.next_batch(), Ok(Some(3)));
@@ -106,9 +110,16 @@ mod tests {
         });
         assert_eq!(source.0.len(), 1);
         let mut source = Source((0..100).map(Ok).collect());
-        with_prefetch(&mut source, &device, |batches| {
+        with_prefetch(&mut source, &device, None, |batches| {
             assert_eq!(batches.next_batch(), Ok(Some(0)))
         });
         assert!(source.0.len() >= 98);
+        let mut source = Source((0..4).map(Ok).collect());
+        with_prefetch(&mut source, &device, Some(1), |batches| {
+            assert_eq!(batches.batch_count(), 1);
+            assert_eq!(batches.next_batch(), Ok(Some(0)));
+            assert_eq!(batches.next_batch(), Ok(None));
+        });
+        assert_eq!(source.0.len(), 2);
     }
 }
