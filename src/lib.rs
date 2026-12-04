@@ -1516,12 +1516,10 @@ pub(crate) trait ClassicDetector {
 
 impl ClassicDetector for Yolox {
     fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
-        let output = self.forward(input);
-        let [batch, anchors, channels] = output.dims();
-        let boxes = output.clone().slice([0..batch, 0..anchors, 0..4]);
-        let objectness = output.clone().slice([0..batch, 0..anchors, 4..5]);
-        let class_scores = output.slice([0..batch, 0..anchors, 5..channels]);
-        (boxes, class_scores * objectness)
+        let raw = self.forward_train(input);
+        let scores = burn::tensor::activation::sigmoid(raw.class_logits)
+            * burn::tensor::activation::sigmoid(raw.objectness_logits);
+        (raw.decoded_boxes, scores)
     }
 }
 

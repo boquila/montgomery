@@ -799,7 +799,11 @@ impl EpochBatchSource<DetectionBatch> for DetectionBatchSource<'_> {
 }
 
 impl PrepareBatch<DetectionBatch> for DetectionBatchSource<'_> {
-    type Host = (FormattedDetectionBatch, Vec<ImageMeta>);
+    type Host = (
+        FormattedDetectionBatch,
+        Vec<ImageMeta>,
+        crate::training::dispatch::PixelRange,
+    );
 
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         self.formatter
@@ -808,17 +812,23 @@ impl PrepareBatch<DetectionBatch> for DetectionBatchSource<'_> {
                 Ok((
                     FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?,
                     batch.metadata,
+                    crate::training::dispatch::recipe_for(self.formatter.config.model.architecture)
+                        .pixel_range(),
                 ))
             })
             .transpose()
     }
 
-    fn upload((batch, metadata): Self::Host, device: &Device) -> Result<DetectionBatch, String> {
-        batch.into_device(metadata, device)
+    fn upload(
+        (batch, metadata, range): Self::Host,
+        device: &Device,
+    ) -> Result<DetectionBatch, String> {
+        batch.into_device(metadata, device, range)
     }
 }
 
 struct SegmentationBatchSource<'a> {
+    semantic_targets: bool,
     formatter: VisionEpochFormatter<'a>,
     device: &'a Device,
 }
@@ -834,6 +844,9 @@ impl<'a> SegmentationBatchSource<'a> {
         shuffle: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
+            semantic_targets: training
+                && crate::training::dispatch::recipe_for(config.model.architecture)
+                    .uses_semantic_targets(),
             formatter: VisionEpochFormatter::new(
                 config,
                 images,
@@ -869,7 +882,11 @@ impl PrepareBatch<SegmentationBatch> for SegmentationBatchSource<'_> {
             .map(|batch| {
                 let detection = FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?;
                 Ok((
-                    FormattedSegmentationBatch::with_detection(&batch.samples, detection)?,
+                    FormattedSegmentationBatch::with_detection(
+                        &batch.samples,
+                        detection,
+                        self.semantic_targets,
+                    )?,
                     batch.metadata,
                 ))
             })
@@ -2718,79 +2735,16 @@ trait DetectionForward {
     ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>>;
 }
 
-impl DetectionForward for Yolox {
+impl<M: crate::ClassicDetector> DetectionForward for M {
     fn validation_detections(
         &self,
         images: Tensor<4>,
         validation: &crate::training::config::ValidationConfig,
     ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-        let output = self.forward(images * 255.0);
-        let [batch, anchors, outputs] = output.dims();
-        let boxes = output.clone().slice([0..batch, 0..anchors, 0..4]);
-        let objectness = output.clone().slice([0..batch, 0..anchors, 4..5]);
-        let scores = output.slice([0..batch, 0..anchors, 5..outputs]) * objectness;
+        let (boxes, scores) = self.detect(images);
         crate::postprocess::nms(boxes, scores, validation.iou, validation.confidence)
     }
 }
-
-impl DetectionForward for crate::models::yolov3_tiny::Yolov3Tiny {
-    fn validation_detections(
-        &self,
-        images: Tensor<4>,
-        validation: &crate::training::config::ValidationConfig,
-    ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-        let output = self.forward(images);
-        let [batch, anchors, _] = output.boxes.dims();
-        let left_top = output.boxes.clone().slice([0..batch, 0..anchors, 0..2]);
-        let right_bottom = output.boxes.slice([0..batch, 0..anchors, 2..4]);
-        let center = (left_top.clone() + right_bottom.clone()) / 2.0;
-        let size = right_bottom - left_top;
-        crate::postprocess::nms(
-            Tensor::cat(vec![center, size], 2),
-            output.scores,
-            validation.iou,
-            validation.confidence,
-        )
-    }
-}
-
-macro_rules! classic_detection_forward {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl DetectionForward for $model {
-            fn validation_detections(
-                &self,
-                images: Tensor<4>,
-                validation: &crate::training::config::ValidationConfig,
-            ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-                let output = self.forward(images);
-                crate::postprocess::nms(
-                    output.boxes,
-                    output.scores,
-                    validation.iou,
-                    validation.confidence,
-                )
-            }
-        }
-    )+ };
-}
-
-classic_detection_forward!(
-    crate::models::yolo11::Yolo11N,
-    crate::models::yolo11::Yolo11S,
-    crate::models::yolo11::Yolo11M,
-    crate::models::yolo11::Yolo11L,
-    crate::models::yolo11::Yolo11X,
-    crate::models::yolov8::Yolov8N,
-    crate::models::yolov8::Yolov8S,
-    crate::models::yolov8::Yolov8M,
-    crate::models::yolov8::Yolov8L,
-    crate::models::yolov8::Yolov8X,
-    crate::models::yolo12::Yolo12N,
-    crate::models::yolo12::Yolo12S,
-    crate::models::yolo12::Yolo12M,
-    crate::models::yolo12::Yolo12L,
-    crate::models::yolo12::Yolo12X,
-);
 
 macro_rules! end_to_end_detection_forward {
     ($($model:ty),+ $(,)?) => {$ (
@@ -2973,42 +2927,41 @@ end_to_end_segmentation_forward!(
     crate::models::yolo26::Yolo26SegX,
 );
 
-fn validate_segmentation_loaded<M, S>(
+fn validate_segmentation_loaded<M>(
     model: M,
-    mut batches: S,
+    mut batches: SegmentationBatchSource<'_>,
     model_id: ModelId,
     validation: &crate::training::config::ValidationConfig,
 ) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>
 where
     M: Module + SegmentationForward,
-    S: EpochBatchSource<SegmentationBatch>,
 {
     let mut box_predictions = Vec::new();
     let mut box_targets = Vec::new();
     let mut mask_evaluator =
         crate::training::metrics::segmentation::SegmentationEvaluator::default();
     let mut image_count = 0;
-    while let Some(batch) = batches
-        .next_batch()
-        .map_err(Box::<dyn Error + Send + Sync>::from)?
-    {
-        let [batch_size, _, image_height, image_width] = batch.detection.images.dims();
-        let [mask_batch, mask_count, mask_height, mask_width] = batch.masks.dims();
+    while let Some((batch, metadata)) = batches.prepare()? {
+        let detection = batch.detection.into_device(
+            metadata,
+            batches.device,
+            crate::training::dispatch::PixelRange::Unit,
+        )?;
+        let [batch_size, _, image_height, image_width] = detection.images.dims();
+        let [mask_batch, mask_count, mask_height, mask_width] = batch.mask_shape;
         if mask_batch != batch_size
-            || batch
-                .detection
+            || detection
                 .targets
                 .iter()
                 .any(|targets| targets.len() > mask_count)
         {
             return Err("segmentation target tensors disagree on batch/object shape".into());
         }
-        let masks_data = batch.masks.into_data();
-        let masks = masks_data.as_slice::<f32>()?;
-        for (image, metadata) in batch.detection.metadata.iter().enumerate() {
+        let masks = batch.masks;
+        for (image, metadata) in detection.metadata.iter().enumerate() {
             let mut image_mask_predictions = Vec::new();
             let mut image_mask_targets = Vec::new();
-            let input = batch.detection.images.clone().slice([
+            let input = detection.images.clone().slice([
                 image..image + 1,
                 0..3,
                 0..image_height,
@@ -3059,7 +3012,7 @@ where
             }
             let target_grid =
                 crate::instance_mask::SourceGrid::for_validation(metadata, mask_width, mask_height);
-            for (target, item) in batch.detection.targets[image].iter().enumerate() {
+            for (target, item) in detection.targets[image].iter().enumerate() {
                 let Some(bbox) = source_box(
                     metadata,
                     [

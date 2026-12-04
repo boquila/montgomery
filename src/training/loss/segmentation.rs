@@ -1,4 +1,4 @@
-use burn::tensor::{Bool, Int, Tensor, TensorData, activation};
+use burn::tensor::{Int, Tensor, TensorData, activation};
 
 use super::common::{bce_with_logits_tensor, connected_zero};
 use crate::training::geometry::BoxXyxy;
@@ -138,17 +138,14 @@ pub fn instance_mask_loss(
     Ok((per_match * normalizers).mean())
 }
 
-/// YOLO26 semantic BCE/Dice term. Background remains an all-zero class target; the separate
-/// coverage tensor disambiguates it from object class zero while constructing one-hot targets.
+/// YOLO26 semantic BCE/Dice loss. A label of -1 gives an all-zero background target.
 pub fn semantic_bce_dice_loss(
     logits: Tensor<4>,
-    class_map: Tensor<3, Int>,
-    coverage: Tensor<3, Bool>,
+    labels: Tensor<3, Int>,
 ) -> Result<Tensor<1>, &'static str> {
     let [batch, classes, height, width] = logits.dims();
-    let target_shape = class_map.dims();
-    if target_shape != coverage.dims()
-        || target_shape[0] != batch
+    let target_shape = labels.dims();
+    if target_shape[0] != batch
         || target_shape.contains(&0)
         || [classes, height, width].contains(&0)
     {
@@ -158,7 +155,7 @@ pub fn semantic_bce_dice_loss(
     // Resize the indexed targets before expanding class channels. PyTorch nearest samples
     // floor(output_index * input_size / output_size), including for non-integral ratios.
     let device = logits.device();
-    let mut labels = class_map.mask_fill(coverage.bool_not(), -1);
+    let mut labels = labels;
     for (axis, output) in [(1, height), (2, width)] {
         let input = target_shape[axis];
         if input != output {
@@ -184,8 +181,7 @@ pub fn semantic_bce_dice_loss(
 /// The one-to-one view of the semantic tower is detached.
 pub fn dual_semantic_bce_dice_loss(
     logits: Tensor<4>,
-    class_map: Tensor<3, Int>,
-    coverage: Tensor<3, Bool>,
+    labels: Tensor<3, Int>,
     [has_many, has_one]: [bool; 2],
 ) -> Result<(Tensor<1>, Tensor<1>), &'static str> {
     if !has_many && !has_one {
@@ -199,7 +195,7 @@ pub fn dual_semantic_bce_dice_loss(
     } else {
         logits.clone().detach()
     };
-    let loss = semantic_bce_dice_loss(input, class_map, coverage)?;
+    let loss = semantic_bce_dice_loss(input, labels)?;
     let one = if has_one {
         loss.clone().detach()
     } else {
@@ -215,7 +211,7 @@ pub fn dual_semantic_bce_dice_loss(
 
 #[cfg(test)]
 mod tests {
-    use burn::tensor::{Bool, Int, Tensor, TensorData};
+    use burn::tensor::{Int, Tensor, TensorData};
 
     use super::{
         MaskMatch, dual_semantic_bce_dice_loss, instance_mask_loss, semantic_bce_dice_loss,
@@ -223,33 +219,25 @@ mod tests {
     use crate::training::{geometry::BoxXyxy, loss::common::bce_with_logits};
 
     #[test]
-    fn single_class_semantic_target_uses_coverage_without_one_hot() {
+    fn single_class_semantic_target_distinguishes_class_zero_from_background() {
         let device = burn::tensor::Device::flex();
         let logits = Tensor::<4>::zeros([1, 1, 2, 2], &device);
-        let class_map = Tensor::<3, Int>::from_ints([[[0, 0], [0, 0]]], &device);
-        let coverage = Tensor::<3, Bool>::from_bool([[[true, false], [false, true]]], &device);
-
-        let loss = semantic_bce_dice_loss(logits, class_map, coverage)
-            .unwrap()
-            .into_data();
+        let labels = Tensor::<3, Int>::from_ints([[[0, -1], [-1, 0]]], &device);
+        let loss = semantic_bce_dice_loss(logits, labels).unwrap().into_data();
         let value = loss.as_slice::<f32>().unwrap()[0];
-        assert!(value.is_finite());
-        assert!(value > 0.0);
+        assert!((value - (0.5 * std::f32::consts::LN_2 + 0.2)).abs() < 1e-6);
     }
 
     #[test]
     fn resized_semantic_loss_and_branch_gradients_match_ultralytics() {
         let device = burn::tensor::Device::flex().autodiff();
-        let class_map = Tensor::<3, Int>::from_ints(
+        let labels = Tensor::<3, Int>::from_ints(
             [
                 [[2, 0, 0, 1, 1], [1; 5], [2; 5]],
-                [[1, 2, 2, 0, 0], [1; 5], [0; 5]],
+                [[-1, 2, 2, 0, 0], [1; 5], [0; 5]],
             ],
             &device,
         );
-        let mut covered = [[[true; 5]; 3]; 2];
-        covered[1][0][0] = false;
-        let coverage = Tensor::<3, Bool>::from_bool(covered, &device);
         // Pinned Ultralytics BCEDiceLoss with a one-hot 3x5 target and 1x2 logits.
         let expected = 0.6161529;
         let gradients = [
@@ -281,8 +269,7 @@ mod tests {
                 .require_grad();
                 let (many, one) = dual_semantic_bce_dice_loss(
                     logits.clone(),
-                    class_map.clone(),
-                    coverage.clone(),
+                    labels.clone(),
                     [has_many, has_one],
                 )
                 .unwrap();

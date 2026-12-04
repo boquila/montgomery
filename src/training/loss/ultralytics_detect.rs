@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction, activation};
 
 use crate::training::{
-    assign::tal::{TalGroundTruth, TalPredictions, assign, assign_one_to_one},
-    geometry::{AnchorPoint, FeatureLevelLayout, make_anchors},
+    assign::tal::{TalGroundTruth, TalPredictions, assign_inner},
+    geometry::{AnchorPoint, FeatureLevelLayout},
 };
 
 use super::common::{DeferredScalar, LossOutput, log_softmax};
@@ -76,48 +76,7 @@ pub fn dfl_loss(logits: &[f32], distance: f32) -> Result<f32, &'static str> {
     Ok(-log_prob[left] * left_weight - log_prob[right] * right_weight)
 }
 
-#[derive(Debug)]
-struct AnchorGeometry {
-    levels: Vec<FeatureLevelLayout>,
-    device: Device,
-    anchors: Arc<[AnchorPoint]>,
-    anchor_tensor: Tensor<3>,
-    stride_tensor: Tensor<3>,
-}
-
-/// The current feature grid, shared by both heads and successive batches of the same size.
-#[derive(Debug, Default)]
-pub struct AnchorCache(Option<AnchorGeometry>);
-
-impl AnchorCache {
-    fn get(&mut self, levels: &[FeatureLevelLayout], device: &Device) -> &AnchorGeometry {
-        if self.0.as_ref().is_none_or(|grid| {
-            grid.levels != levels
-                || grid.device != *device
-                || grid.device.gradient_checkpointing_strategy()
-                    != device.gradient_checkpointing_strategy()
-        }) {
-            let anchors = make_anchors(levels);
-            let count = anchors.len();
-            let mut xy = Vec::with_capacity(count * 2);
-            let mut strides = Vec::with_capacity(count);
-            for anchor in &anchors {
-                xy.extend(anchor.grid_xy);
-                strides.push(anchor.stride);
-            }
-            self.0 = Some(AnchorGeometry {
-                levels: levels.to_vec(),
-                device: device.clone(),
-                anchors: anchors.into(),
-                anchor_tensor: Tensor::<2>::from_data(TensorData::new(xy, [count, 2]), device)
-                    .unsqueeze(),
-                stride_tensor: Tensor::<2>::from_data(TensorData::new(strides, [count, 1]), device)
-                    .unsqueeze(),
-            });
-        }
-        self.0.as_ref().expect("initialized anchor grid")
-    }
-}
+pub use crate::training::geometry::AnchorCache;
 
 struct PreparedDetectionLoss {
     raw_boxes: Tensor<3>,
@@ -233,6 +192,7 @@ fn prepare_detection_loss(
         || score_anchors != anchor_count
         || target_batch != batch
         || box_channels != 4 * config.reg_max
+        || config.image_size.contains(&0)
         || config.reg_max == 0
         || config.top_k == 0
     {
@@ -247,24 +207,9 @@ fn prepare_detection_loss(
     {
         return Err("feature-level layout does not match prediction anchors");
     }
-    let grid = cache.get(levels, &device);
+    let (anchors, grid) = cache.tensors(levels, &device, config.reg_max);
     let distances = if config.reg_max > 1 {
-        let projection = Tensor::<4>::from_data(
-            TensorData::new(
-                (0..config.reg_max).map(|value| value as f32).collect(),
-                [1, 1, config.reg_max, 1],
-            ),
-            &device,
-        );
-        (activation::softmax(
-            raw_boxes
-                .clone()
-                .reshape([batch, 4, config.reg_max, anchor_count]),
-            2,
-        ) * projection)
-            .sum_dim(2)
-            .squeeze_dim::<3>(2)
-            .swap_dims(1, 2)
+        grid.dfl_distances(raw_boxes.clone())
     } else {
         raw_boxes.clone().swap_dims(1, 2)
     };
@@ -272,8 +217,8 @@ fn prepare_detection_loss(
     let right_bottom = distances.slice([0..batch, 0..anchor_count, 2..4]);
     let decoded = Tensor::cat(
         vec![
-            grid.anchor_tensor.clone() - left_top,
-            grid.anchor_tensor.clone() + right_bottom,
+            grid.anchors.clone() - left_top,
+            grid.anchors.clone() + right_bottom,
         ],
         2,
     );
@@ -281,8 +226,8 @@ fn prepare_detection_loss(
         raw_boxes,
         raw_scores,
         decoded,
-        anchors: grid.anchors.clone(),
-        stride_tensor: grid.stride_tensor.clone(),
+        anchors,
+        stride_tensor: grid.strides.clone(),
         device,
         batch,
         classes,
@@ -303,7 +248,15 @@ pub fn tensor_loss(
     targets: &[Vec<TalGroundTruth>],
     config: DetectionLossConfig,
 ) -> Result<LossOutput, &'static str> {
-    Ok(tensor_loss_with_matches(raw_boxes, raw_scores, levels, targets, config)?.0)
+    Ok(loss_cached::<false>(
+        &mut AnchorCache::default(),
+        raw_boxes,
+        raw_scores,
+        levels,
+        targets,
+        config,
+    )?
+    .0)
 }
 
 /// Evaluate two independent detection heads with one detached assignment readback transaction.
@@ -313,7 +266,8 @@ pub fn tensor_dual_loss(
     levels: &[FeatureLevelLayout],
     targets: &[Vec<TalGroundTruth>],
 ) -> Result<(LossOutput, LossOutput), &'static str> {
-    let (many, one) = tensor_dual_loss_with_matches(many, one, levels, targets)?;
+    let (many, one) =
+        dual_loss_cached::<false>(&mut AnchorCache::default(), many, one, levels, targets)?;
     Ok((many.0, one.0))
 }
 
@@ -324,10 +278,10 @@ pub fn tensor_dual_loss_with_matches(
     levels: &[FeatureLevelLayout],
     targets: &[Vec<TalGroundTruth>],
 ) -> Result<(DetectionLossWithMatches, DetectionLossWithMatches), &'static str> {
-    dual_loss_with_matches(&mut AnchorCache::default(), many, one, levels, targets)
+    dual_loss_cached::<true>(&mut AnchorCache::default(), many, one, levels, targets)
 }
 
-pub(crate) fn dual_loss_with_matches(
+pub(crate) fn dual_loss_cached<const MASK_MATCHES: bool>(
     cache: &mut AnchorCache,
     many: (Tensor<3>, Tensor<3>, DetectionLossConfig),
     one: (Tensor<3>, Tensor<3>, DetectionLossConfig),
@@ -356,9 +310,22 @@ pub(crate) fn dual_loss_with_matches(
     let class_ids = target_class_ids(targets);
     let [many_data, one_data] = read_assignments([&many, &one], &class_ids)?;
     let readback_elapsed = profile_started.map(|started| started.elapsed());
-    let many =
-        finish_prepared_detection_loss(many, targets, &class_ids, many_data, readback_elapsed)?;
-    let one = finish_prepared_detection_loss(one, targets, &class_ids, one_data, readback_elapsed)?;
+    let many = finish_prepared_detection_loss::<MASK_MATCHES>(
+        many,
+        levels,
+        targets,
+        &class_ids,
+        many_data,
+        readback_elapsed,
+    )?;
+    let one = finish_prepared_detection_loss::<MASK_MATCHES>(
+        one,
+        levels,
+        targets,
+        &class_ids,
+        one_data,
+        readback_elapsed,
+    )?;
     Ok((many, one))
 }
 
@@ -370,7 +337,7 @@ pub fn tensor_loss_with_matches(
     targets: &[Vec<TalGroundTruth>],
     config: DetectionLossConfig,
 ) -> Result<DetectionLossWithMatches, &'static str> {
-    loss_with_matches(
+    loss_cached::<true>(
         &mut AnchorCache::default(),
         raw_boxes,
         raw_scores,
@@ -380,7 +347,7 @@ pub fn tensor_loss_with_matches(
     )
 }
 
-pub(crate) fn loss_with_matches(
+pub(crate) fn loss_cached<const MASK_MATCHES: bool>(
     cache: &mut AnchorCache,
     raw_boxes: Tensor<3>,
     raw_scores: Tensor<3>,
@@ -394,11 +361,19 @@ pub(crate) fn loss_with_matches(
     let class_ids = target_class_ids(targets);
     let [data] = read_assignments([&prepared], &class_ids)?;
     let readback_elapsed = profile_started.map(|started| started.elapsed());
-    finish_prepared_detection_loss(prepared, targets, &class_ids, data, readback_elapsed)
+    finish_prepared_detection_loss::<MASK_MATCHES>(
+        prepared,
+        levels,
+        targets,
+        &class_ids,
+        data,
+        readback_elapsed,
+    )
 }
 
-fn finish_prepared_detection_loss(
+fn finish_prepared_detection_loss<const MASK_MATCHES: bool>(
     prepared: PreparedDetectionLoss,
+    levels: &[FeatureLevelLayout],
     targets: &[Vec<TalGroundTruth>],
     class_ids: &[Vec<usize>],
     (decoded_data, score_data): (TensorData, TensorData),
@@ -446,11 +421,14 @@ fn finish_prepared_detection_loss(
         // DFL-free YOLO26 distances are raw signed outputs. Early in fine-tuning they can decode
         // to inverted edges; those predictions have zero overlap and remain valid candidates.
         let predictions = TalPredictions::for_target_classes(boxes, scores, ids)?;
-        let matches = if config.one_to_one && config.top_k > 1 {
-            assign_one_to_one(image_targets, predictions, &anchors, config.top_k)?
-        } else {
-            assign(image_targets, predictions, &anchors, config.top_k)?
-        };
+        let matches = assign_inner(
+            image_targets,
+            predictions,
+            &anchors,
+            Some(levels),
+            config.top_k,
+            config.one_to_one && config.top_k > 1,
+        )?;
         for matched in matches {
             let truth = &image_targets[matched.gt_index];
             if truth.class_id >= classes {
@@ -470,17 +448,19 @@ fn finish_prepared_detection_loss(
                 (image * classes + truth.class_id) * anchor_count + matched.anchor_index;
             positive_score_indices.push(score_index as i64);
             positive_scores.push(matched.target_score);
-            mask_matches.push(crate::training::loss::segmentation::MaskMatch {
-                batch_index: image,
-                anchor_index: matched.anchor_index,
-                target_index: matched.gt_index,
-                normalized_box: crate::training::geometry::BoxXyxy::new([
-                    truth.bbox.xmin / config.image_size[1] as f32,
-                    truth.bbox.ymin / config.image_size[0] as f32,
-                    truth.bbox.xmax / config.image_size[1] as f32,
-                    truth.bbox.ymax / config.image_size[0] as f32,
-                ])?,
-            });
+            if MASK_MATCHES {
+                mask_matches.push(crate::training::loss::segmentation::MaskMatch {
+                    batch_index: image,
+                    anchor_index: matched.anchor_index,
+                    target_index: matched.gt_index,
+                    normalized_box: crate::training::geometry::BoxXyxy::new([
+                        truth.bbox.xmin / config.image_size[1] as f32,
+                        truth.bbox.ymin / config.image_size[0] as f32,
+                        truth.bbox.xmax / config.image_size[1] as f32,
+                        truth.bbox.ymax / config.image_size[0] as f32,
+                    ])?,
+                });
+            }
             if config.reg_max > 1 {
                 let distances = [
                     anchor.grid_xy[0] - truth.bbox.xmin / anchor.stride,
@@ -499,7 +479,7 @@ fn finish_prepared_detection_loss(
             }
         }
     }
-    let foreground = mask_matches.len();
+    let foreground = positive_scores.len();
     let host_elapsed = host_started.map(|started| started.elapsed());
     let loss_started = profile_started.map(|_| std::time::Instant::now());
     let score_sum = positive_scores.iter().copied().sum::<f32>().max(1.0) as f64;
@@ -669,37 +649,7 @@ fn ciou_tensor(predicted: Tensor<3>, target: Tensor<3>) -> Tensor<3> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn anchor_cache_keys_on_layout_and_autodiff_context() {
-        let device = Device::flex();
-        let mut cache = AnchorCache::default();
-        let level = FeatureLevelLayout {
-            height: 1,
-            width: 4,
-            stride: 8,
-        };
-        let first = cache.get(&[level], &device).anchors.clone();
-        assert!(Arc::ptr_eq(&first, &cache.get(&[level], &device).anchors));
-        let square = FeatureLevelLayout {
-            height: 2,
-            width: 2,
-            ..level
-        };
-        let replaced = cache.get(&[square], &device).anchors.clone();
-        assert_eq!(replaced.as_ref(), make_anchors(&[square]));
-        assert!(!Arc::ptr_eq(&first, &replaced));
-        let wide_stride = FeatureLevelLayout {
-            stride: 16,
-            ..square
-        };
-        let replaced = cache.get(&[wide_stride], &device).anchors.clone();
-        assert_eq!(replaced[0].stride, 16.);
-        assert!(!Arc::ptr_eq(
-            &replaced,
-            &cache.get(&[wide_stride], &device.autodiff()).anchors
-        ));
-    }
+    use crate::training::assign::tal::assign;
 
     #[test]
     fn target_class_readback_matches_full_scores_and_assignments() {
@@ -1388,12 +1338,30 @@ mod tests {
         )
         .unwrap();
         let (actual_many, actual_one) = tensor_dual_loss_with_matches(
+            (many_boxes.clone(), many_scores.clone(), config_many),
+            (one_boxes.clone(), one_scores.clone(), config_one),
+            &levels,
+            &targets,
+        )
+        .unwrap();
+        let (boxes_only_many, boxes_only_one) = tensor_dual_loss(
             (many_boxes, many_scores, config_many),
             (one_boxes, one_scores, config_one),
             &levels,
             &targets,
         )
         .unwrap();
+        for (detector, segmenter) in [
+            (boxes_only_many, &actual_many),
+            (boxes_only_one, &actual_one),
+        ] {
+            assert!(!segmenter.1.is_empty());
+            assert_eq!(detector.foreground, segmenter.1.len());
+            assert_eq!(
+                detector.total.into_data(),
+                segmenter.0.total.clone().into_data()
+            );
+        }
 
         let expected_totals = super::super::common::scalar_values([
             expected_many.0.total.clone(),

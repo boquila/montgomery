@@ -119,6 +119,15 @@ pub fn tensor_loss(
     targets: &[Vec<GroundTruth>],
     use_l1: bool,
 ) -> Result<LossOutput, &'static str> {
+    tensor_loss_cached(output, targets, &mut Default::default(), use_l1)
+}
+
+pub(crate) fn tensor_loss_cached(
+    output: RawPredictions,
+    targets: &[Vec<GroundTruth>],
+    cache: &mut crate::training::geometry::AnchorCache,
+    use_l1: bool,
+) -> Result<LossOutput, &'static str> {
     let [batch, anchors, classes] = output.class_logits.dims();
     if targets.len() != batch || classes == 0 {
         return Err("YOLOX target batch or class count does not match predictions");
@@ -159,19 +168,8 @@ pub fn tensor_loss(
     let mut raw_targets = use_l1.then(Vec::new);
     let mut foreground = vec![0.0_f32; batch * anchors];
     let mut gt_count = 0;
-    let mut centers = Vec::with_capacity(anchors);
-    for level in output.levels {
-        for y in 0..level.height {
-            for x in 0..level.width {
-                centers.push([
-                    (x as f32 + 0.5) * level.stride as f32,
-                    (y as f32 + 0.5) * level.stride as f32,
-                    level.stride as f32,
-                ]);
-            }
-        }
-    }
-    if centers.len() != anchors {
+    let points = cache.points(&output.levels);
+    if points.len() != anchors {
         return Err("YOLOX feature layouts do not match anchor count");
     }
     for image in 0..batch {
@@ -189,8 +187,8 @@ pub fn tensor_loss(
                 .to_xyxy(),
                 objectness_logit: objectness[image * anchors + anchor],
                 class_logits: &class_logits[class_offset..class_offset + classes],
-                center_xy: [centers[anchor][0], centers[anchor][1]],
-                stride: centers[anchor][2],
+                center_xy: points[anchor].center_xy(),
+                stride: points[anchor].stride,
             }
         });
         for matched in assign_candidates(&targets[image], predictions) {
@@ -200,7 +198,9 @@ pub fn tensor_loss(
             }
             let flat = image * anchors + matched.anchor_index;
             foreground[flat] = 1.0;
-            let [x, y, stride] = centers[matched.anchor_index];
+            let point = points[matched.anchor_index];
+            let [x, y] = point.center_xy();
+            let stride = point.stride;
             // A match with zero IoU contributes one to the loss and has zero gradient.
             if matched.overlap > 0.0 {
                 box_indices.push(flat as i64);

@@ -19,7 +19,7 @@ use crate::{
         yolox::Yolox,
     },
     training::{
-        assign::{simota::GroundTruth, tal::TalGroundTruth},
+        assign::GroundTruth,
         data::batch::{ClassificationBatch, DetectionBatch, SegmentationBatch},
         engine::{LossContext, TrainableTask},
         geometry::FeatureLevelLayout,
@@ -48,6 +48,27 @@ pub struct TrainingRecipe {
     pub levels: usize,
     pub reg_max: usize,
     pub end_to_end: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelRange {
+    /// RGB channels scaled to `[0, 1]`.
+    Unit,
+    /// YOLOX RGB channels in the original byte range.
+    Raw255,
+}
+
+impl TrainingRecipe {
+    pub fn pixel_range(self) -> PixelRange {
+        match self.loss {
+            LossFamily::YoloxSimOta => PixelRange::Raw255,
+            _ => PixelRange::Unit,
+        }
+    }
+
+    pub fn uses_semantic_targets(self) -> bool {
+        self.loss == LossFamily::Yolo26DualSegment
+    }
 }
 
 /// Resolve architecture semantics once before entering a monomorphized family-specific loop.
@@ -128,7 +149,7 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
     }
 }
 
-fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<TalGroundTruth>], String> {
+fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<GroundTruth>], String> {
     let images = batch.images.dims()[0];
     if batch.targets.len() != images {
         return Err("host target batch size differs from image batch".into());
@@ -144,22 +165,10 @@ impl TrainableTask for Yolox {
         batch: &Self::Batch,
         context: LossContext,
     ) -> Result<crate::training::loss::common::LossOutput, String> {
-        let tal = detection_targets(batch)?;
-        let targets = tal
-            .iter()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| GroundTruth {
-                        class_id: item.class_id,
-                        bbox: item.bbox,
-                    })
-                    .collect()
-            })
-            .collect::<Vec<_>>();
-        yolox::tensor_loss(
-            self.forward_train(batch.images.clone() * 255.0),
-            &targets,
+        yolox::tensor_loss_cached(
+            self.forward_train(batch.images.clone()),
+            detection_targets(batch)?,
+            context.anchors,
             context.yolox_l1,
         )
         .map_err(str::to_string)
@@ -200,22 +209,11 @@ impl TrainableTask for Yolov3Tiny {
     ) -> Result<crate::training::loss::common::LossOutput, String> {
         let [_, _, height, width] = batch.images.dims();
         let output = self.forward_train(batch.images.clone());
-        ultralytics_detect::loss_with_matches(
+        ultralytics_detect::loss_cached::<false>(
             context.anchors,
             output.boxes,
             output.scores,
-            &[
-                FeatureLevelLayout {
-                    height: height / 16,
-                    width: width / 16,
-                    stride: 16,
-                },
-                FeatureLevelLayout {
-                    height: height / 32,
-                    width: width / 32,
-                    stride: 32,
-                },
-            ],
+            &FeatureLevelLayout::from_image([height, width], [16, 32]),
             detection_targets(batch)?,
             ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
         )
@@ -235,15 +233,11 @@ macro_rules! yolo11_detect_task {
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.images.dims();
                 let output = self.forward_train(batch.images.clone());
-                ultralytics_detect::loss_with_matches(
+                ultralytics_detect::loss_cached::<false>(
                     context.anchors,
                     output.boxes,
                     output.scores,
-                    &[
-                        FeatureLevelLayout { height: height / 8, width: width / 8, stride: 8 },
-                        FeatureLevelLayout { height: height / 16, width: width / 16, stride: 16 },
-                        FeatureLevelLayout { height: height / 32, width: width / 32, stride: 32 },
-                    ],
+                    &FeatureLevelLayout::from_image([height, width], [8, 16, 32]),
                     detection_targets(batch)?,
                     ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
                 )
@@ -318,13 +312,9 @@ macro_rules! dual_detect_task {
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.images.dims();
                 let output = self.forward_train_dual(batch.images.clone());
-                let levels = [
-                    FeatureLevelLayout { height: height / 8, width: width / 8, stride: 8 },
-                    FeatureLevelLayout { height: height / 16, width: width / 16, stride: 16 },
-                    FeatureLevelLayout { height: height / 32, width: width / 32, stride: 32 },
-                ];
+                let levels = FeatureLevelLayout::from_image([height, width], [8, 16, 32]);
                 let targets = detection_targets(batch)?;
-                let ((one_to_many, _), (one_to_one, _)) = ultralytics_detect::dual_loss_with_matches(
+                let ((one_to_many, _), (one_to_one, _)) = ultralytics_detect::dual_loss_cached::<false>(
                     context.anchors,
                     (
                         output.one_to_many.boxes,
@@ -364,15 +354,11 @@ macro_rules! yolo11_segment_task {
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.detection.images.dims();
                 let output = self.forward_train(batch.detection.images.clone());
-                let (mut detection, matches) = ultralytics_detect::loss_with_matches(
+                let (mut detection, matches) = ultralytics_detect::loss_cached::<true>(
                     context.anchors,
                     output.detection.boxes,
                     output.detection.scores,
-                    &[
-                        FeatureLevelLayout { height: height / 8, width: width / 8, stride: 8 },
-                        FeatureLevelLayout { height: height / 16, width: width / 16, stride: 16 },
-                        FeatureLevelLayout { height: height / 32, width: width / 32, stride: 32 },
-                    ],
+                    &FeatureLevelLayout::from_image([height, width], [8, 16, 32]),
                     detection_targets(&batch.detection)?,
                     ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
                 ).map_err(str::to_string)?;
@@ -409,14 +395,10 @@ macro_rules! yolo26_segment_task {
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.detection.images.dims();
                 let output = self.forward_train(batch.detection.images.clone());
-                let levels = [
-                    FeatureLevelLayout { height: height / 8, width: width / 8, stride: 8 },
-                    FeatureLevelLayout { height: height / 16, width: width / 16, stride: 16 },
-                    FeatureLevelLayout { height: height / 32, width: width / 32, stride: 32 },
-                ];
+                let levels = FeatureLevelLayout::from_image([height, width], [8, 16, 32]);
                 let targets = detection_targets(&batch.detection)?;
                 let ((mut many, many_matches), (mut one, one_matches)) =
-                    ultralytics_detect::dual_loss_with_matches(
+                    ultralytics_detect::dual_loss_cached::<true>(
                         context.anchors,
                     (
                         output.detection.one_to_many.boxes,
@@ -445,8 +427,7 @@ macro_rules! yolo26_segment_task {
                 ).map_err(str::to_string)?;
                 let (many_semantic, one_semantic) = segmentation::dual_semantic_bce_dice_loss(
                     output.one_to_many_semantic,
-                    batch.semantic_class_map.clone(),
-                    batch.semantic_coverage.clone(),
+                    batch.semantic_labels.clone().ok_or("YOLO26 segmentation requires semantic labels")?,
                     [!many_matches.is_empty(), !one_matches.is_empty()],
                 ).map_err(str::to_string)?;
                 many.total = many.total
@@ -483,6 +464,13 @@ mod tests {
         assert_eq!(recipe_for(ModelId::Yolo26N).reg_max, 1);
         assert!(recipe_for(ModelId::Yolov10N).end_to_end);
         assert_eq!(recipe_for(ModelId::Yolo11NCls).levels, 0);
+        assert_eq!(
+            recipe_for(ModelId::YoloxNano).pixel_range(),
+            PixelRange::Raw255
+        );
+        assert_eq!(recipe_for(ModelId::Yolov8N).pixel_range(), PixelRange::Unit);
+        assert!(recipe_for(ModelId::Yolo26NSeg).uses_semantic_targets());
+        assert!(!recipe_for(ModelId::Yolo11NSeg).uses_semantic_targets());
     }
 
     #[test]
@@ -493,7 +481,7 @@ mod tests {
         let device = burn::tensor::Device::flex();
         let batch = DetectionBatch {
             images: Tensor::zeros([1, 3, 8, 8], &device),
-            targets: vec![vec![TalGroundTruth {
+            targets: vec![vec![GroundTruth {
                 class_id: 7,
                 bbox: BoxXyxy::new([1.0, 1.0, 7.0, 7.0]).unwrap(),
             }]],

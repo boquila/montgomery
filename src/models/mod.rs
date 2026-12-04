@@ -143,7 +143,8 @@ macro_rules! fold_children {
 }
 
 mod conv;
-mod decode;
+pub(crate) mod decode;
+pub use decode::FeatureLevelLayout;
 mod resample;
 #[cfg(feature = "pretrained")]
 pub(crate) use conv::inference::{KernelPolicy, PrepareForInference};

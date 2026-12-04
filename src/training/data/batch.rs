@@ -1,9 +1,10 @@
-use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData};
+use crate::training::dispatch::PixelRange;
+use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 
 use super::sample::ImageMeta;
 use crate::data::augmentation::AugRng;
 use crate::data::augmentation::{FormattedClassificationSample, FormattedDetectionSample};
-use crate::training::{assign::tal::TalGroundTruth, geometry::BoxXyxy};
+use crate::training::{assign::GroundTruth, geometry::BoxXyxy};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormattedDetectionBatch {
@@ -177,16 +178,15 @@ pub struct DetectionBatch {
     ///
     /// Formatting already owns these values before the image is uploaded. Keeping them here
     /// avoids immediately downloading three padded target tensors on every training step.
-    pub targets: Vec<Vec<TalGroundTruth>>,
+    pub targets: Vec<Vec<GroundTruth>>,
     pub metadata: Vec<ImageMeta>,
 }
 
 pub struct SegmentationBatch {
     pub detection: DetectionBatch,
     pub masks: Tensor<4>,
-    pub semantic_class_map: Tensor<3, Int>,
-    /// Explicit foreground gate: class zero is a valid semantic target.
-    pub semantic_coverage: Tensor<3, Bool>,
+    /// Semantic class per pixel for the auxiliary head. Background is -1.
+    pub semantic_labels: Option<Tensor<3, Int>>,
 }
 
 pub struct ClassificationBatch {
@@ -196,11 +196,12 @@ pub struct ClassificationBatch {
 }
 
 impl FormattedDetectionBatch {
-    /// Upload images and retain assignment targets on the host.
+    /// Upload images in the model's input range and retain assignment targets on the host.
     pub fn into_device(
         self,
         metadata: Vec<ImageMeta>,
         device: &Device,
+        pixel_range: PixelRange,
     ) -> Result<DetectionBatch, String> {
         let [batch, channels, height, width] = self.image_shape;
         if metadata.len() != batch || channels != 3 {
@@ -229,15 +230,16 @@ impl FormattedDetectionBatch {
             // Format normally removes degenerate boxes. Retain the old detached-target behavior
             // of ignoring a malformed row instead of letting it enter assignment.
             if let Ok(bbox) = BoxXyxy::new(edges) {
-                targets[batch_index].push(TalGroundTruth {
+                targets[batch_index].push(GroundTruth {
                     class_id: class as usize,
                     bbox,
                 });
             }
         }
-        let images = unit_rgb_tensor(
+        let images = rgb_tensor(
             TensorData::new(self.images_nchw_u8, self.image_shape),
             device,
+            pixel_range,
         );
         Ok(DetectionBatch {
             images,
@@ -247,16 +249,23 @@ impl FormattedDetectionBatch {
     }
 }
 
-fn unit_rgb_tensor(data: TensorData, device: &Device) -> Tensor<4> {
+fn rgb_tensor(data: TensorData, device: &Device, range: PixelRange) -> Tensor<4> {
     let shape = data.shape().dims::<4>();
     if device.supports_dtype(DType::U8) {
-        let indices = Tensor::<4, Int>::from_data(data, (device, DType::U8)).flatten::<1>(0, 3);
+        let pixels = Tensor::<4, Int>::from_data(data, (device, DType::U8));
+        if range == PixelRange::Raw255 {
+            return pixels.float();
+        }
+        let indices = pixels.flatten::<1>(0, 3);
         // A lookup preserves the exact host FP32 values even on GPUs that approximate division.
         let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
         Tensor::<1>::from_data(normalized, device)
             .select(0, indices)
             .reshape(shape)
     } else {
+        if range == PixelRange::Raw255 {
+            return Tensor::from_data(data.convert::<f32>(), device);
+        }
         let values = data
             .as_bytes()
             .iter()
@@ -271,13 +280,12 @@ fn unpack_overlap<T: Copy + Into<usize>>(
     ids: &[T],
     classes: &[u32],
     masks: &mut [u8],
-    semantic: &mut [i64],
-    coverage: &mut [bool],
+    mut labels: Option<&mut [i64]>,
+    pixels: usize,
 ) -> Result<(), String> {
     if classes.is_empty() {
         return Ok(());
     }
-    let pixels = semantic.len();
     if ids.len() != pixels {
         return Err("instance mask buffer has invalid length".into());
     }
@@ -285,8 +293,9 @@ fn unpack_overlap<T: Copy + Into<usize>>(
         let id = id.into();
         if id > 0 && id <= classes.len() {
             masks[(id - 1) * pixels + pixel] = 1;
-            semantic[pixel] = i64::from(classes[id - 1]);
-            coverage[pixel] = true;
+            if let Some(labels) = labels.as_deref_mut() {
+                labels[pixel] = i64::from(classes[id - 1]);
+            }
         }
     }
     Ok(())
@@ -302,21 +311,21 @@ pub fn segmentation_into_device(
 }
 
 pub(crate) struct FormattedSegmentationBatch {
-    detection: FormattedDetectionBatch,
-    mask_shape: [usize; 4],
-    masks: Vec<u8>,
-    semantic: Vec<i64>,
-    coverage: Vec<bool>,
+    pub(crate) detection: FormattedDetectionBatch,
+    pub(crate) mask_shape: [usize; 4],
+    pub(crate) masks: Vec<u8>,
+    labels: Option<Vec<i64>>,
 }
 
 impl FormattedSegmentationBatch {
     pub(crate) fn collate(samples: &[FormattedDetectionSample]) -> Result<Self, String> {
-        Self::with_detection(samples, FormattedDetectionBatch::collate(samples)?)
+        Self::with_detection(samples, FormattedDetectionBatch::collate(samples)?, true)
     }
 
     pub(crate) fn with_detection<P>(
         samples: &[FormattedDetectionSample<P>],
         formatted: FormattedDetectionBatch,
+        semantic: bool,
     ) -> Result<Self, String> {
         use crate::data::augmentation::MaskTargets;
 
@@ -339,8 +348,7 @@ impl FormattedSegmentationBatch {
         let [mask_height, mask_width] = shape;
         let pixels = mask_height * mask_width;
         let mut masks = vec![0_u8; batch * max_objects * pixels];
-        let mut semantic = vec![0_i64; batch * pixels];
-        let mut coverage = vec![false; batch * pixels];
+        let mut labels = semantic.then(|| vec![-1_i64; batch * pixels]);
         for (image, sample) in samples.iter().enumerate() {
             let Some(mask_targets) = &sample.masks else {
                 return Err("segmentation sample is missing masks".into());
@@ -350,15 +358,16 @@ impl FormattedSegmentationBatch {
             }
             let masks =
                 &mut masks[image * max_objects * pixels..(image + 1) * max_objects * pixels];
-            let semantic = &mut semantic[image * pixels..(image + 1) * pixels];
-            let coverage = &mut coverage[image * pixels..(image + 1) * pixels];
+            let labels = labels
+                .as_mut()
+                .map(|map| &mut map[image * pixels..(image + 1) * pixels]);
             let separate = match mask_targets {
                 MaskTargets::OverlapU8 { data, .. } => {
-                    unpack_overlap(data, &sample.classes, masks, semantic, coverage)?;
+                    unpack_overlap(data, &sample.classes, masks, labels, pixels)?;
                     continue;
                 }
                 MaskTargets::OverlapU16 { data, .. } => {
-                    unpack_overlap(data, &sample.classes, masks, semantic, coverage)?;
+                    unpack_overlap(data, &sample.classes, masks, labels, pixels)?;
                     continue;
                 }
                 MaskTargets::Separate { data, .. } => data,
@@ -366,13 +375,6 @@ impl FormattedSegmentationBatch {
             if separate.len() != sample.classes.len() {
                 return Err("separate mask shape/count mismatch".into());
             }
-            let mut by_area = (0..separate.len()).collect::<Vec<_>>();
-            by_area.sort_by_cached_key(|index| {
-                separate[*index]
-                    .iter()
-                    .map(|v| usize::from(*v != 0))
-                    .sum::<usize>()
-            });
             for (object, mask) in separate.iter().enumerate() {
                 if mask.len() != pixels {
                     return Err("instance mask buffer has invalid length".into());
@@ -382,12 +384,19 @@ impl FormattedSegmentationBatch {
                     *destination = u8::from(*value != 0);
                 }
             }
+            let Some(labels) = labels else { continue };
+            let mut by_area = (0..separate.len()).collect::<Vec<_>>();
+            by_area.sort_by_cached_key(|index| {
+                separate[*index]
+                    .iter()
+                    .map(|v| usize::from(*v != 0))
+                    .sum::<usize>()
+            });
             // Iterate large to small so the smallest covering instance is written last.
             for object in by_area.into_iter().rev() {
                 for (pixel, value) in separate[object].iter().enumerate() {
                     if *value != 0 {
-                        semantic[pixel] = i64::from(sample.classes[object]);
-                        coverage[pixel] = true;
+                        labels[pixel] = i64::from(sample.classes[object]);
                     }
                 }
             }
@@ -396,8 +405,7 @@ impl FormattedSegmentationBatch {
             detection: formatted,
             mask_shape: [batch, max_objects, mask_height, mask_width],
             masks,
-            semantic,
-            coverage,
+            labels,
         })
     }
 
@@ -406,7 +414,9 @@ impl FormattedSegmentationBatch {
         metadata: Vec<ImageMeta>,
         device: &Device,
     ) -> Result<SegmentationBatch, String> {
-        let detection = self.detection.into_device(metadata, device)?;
+        let detection = self
+            .detection
+            .into_device(metadata, device, PixelRange::Unit)?;
         let [batch, _, height, width] = self.mask_shape;
         let masks = TensorData::new(self.masks, self.mask_shape);
         let masks = if device.supports_dtype(DType::U8) {
@@ -417,14 +427,9 @@ impl FormattedSegmentationBatch {
         Ok(SegmentationBatch {
             detection,
             masks,
-            semantic_class_map: Tensor::from_data(
-                TensorData::new(self.semantic, [batch, height, width]),
-                device,
-            ),
-            semantic_coverage: Tensor::from_data(
-                TensorData::new(self.coverage, [batch, height, width]),
-                device,
-            ),
+            semantic_labels: self.labels.map(|labels| {
+                Tensor::from_data(TensorData::new(labels, [batch, height, width]), device)
+            }),
         })
     }
 }
@@ -464,7 +469,7 @@ impl ClassificationBatch {
             return Err("classification metadata/target batch mismatch".into());
         }
         let images = if images.dtype() == DType::U8 {
-            unit_rgb_tensor(images, device)
+            rgb_tensor(images, device, PixelRange::Unit)
         } else {
             Tensor::from_data(images, device)
         };
@@ -567,19 +572,33 @@ mod formatted_tests {
         ];
         let device = Device::flex();
         let actual = segmentation_into_device(&indexed, metadata.clone(), &device).unwrap();
+        let instances_only = FormattedSegmentationBatch::with_detection(
+            &indexed,
+            FormattedDetectionBatch::collate(&indexed).unwrap(),
+            false,
+        )
+        .unwrap()
+        .into_device(metadata.clone(), &device)
+        .unwrap();
+        assert!(instances_only.semantic_labels.is_none());
+        assert_eq!(
+            instances_only.masks.into_data(),
+            actual.masks.clone().into_data()
+        );
         let expected = segmentation_into_device(&explicit, metadata, &device).unwrap();
         // The smaller masks win over class 9; where their areas tie, the first object wins.
-        let tie = actual.semantic_class_map.clone().slice([3..4, 0..2, 0..3]);
-        let tie_expected = Tensor::<3, Int>::from_data([[[4_i64, 4, 7], [9, 0, 0]]], &device);
+        let actual_labels = actual.semantic_labels.unwrap();
+        let tie = actual_labels.clone().slice([3..4, 0..2, 0..3]);
+        let tie_expected = Tensor::<3, Int>::from_data([[[4_i64, 4, 7], [9, -1, -1]]], &device);
         assert_eq!(tie.into_data(), tie_expected.into_data());
+        assert_eq!(
+            actual_labels.clone().slice([0..1, 0..2, 0..3]).into_data(),
+            Tensor::<3, Int>::from_ints([[[7, -1, 7], [0, 7, -1]]], &device).into_data()
+        );
         assert_eq!(actual.masks.into_data(), expected.masks.into_data());
         assert_eq!(
-            actual.semantic_class_map.into_data(),
-            expected.semantic_class_map.into_data()
-        );
-        assert_eq!(
-            actual.semantic_coverage.into_data(),
-            expected.semantic_coverage.into_data()
+            actual_labels.into_data(),
+            expected.semantic_labels.unwrap().into_data()
         );
     }
 
@@ -622,7 +641,7 @@ mod formatted_tests {
             classes: vec![3, 7],
             boxes_xywh_normalized: vec![[0.5, 0.5, 0.5, 0.5], [0.25, 0.75, 0.25, 0.25]],
         };
-        let metadata = (0..2)
+        let metadata: Vec<_> = (0..2)
             .map(|index| ImageMeta {
                 image_id: index.to_string(),
                 source_size: [12, 8],
@@ -633,7 +652,22 @@ mod formatted_tests {
             })
             .collect();
         let expected = formatted.images_f32();
-        let batch = formatted.into_device(metadata, &device).unwrap();
+        let raw = formatted
+            .clone()
+            .into_device(metadata.clone(), &device, PixelRange::Raw255)
+            .unwrap();
+        assert_eq!(
+            raw.images.into_data().as_slice::<f32>().unwrap(),
+            formatted
+                .images_nchw_u8
+                .iter()
+                .copied()
+                .map(f32::from)
+                .collect::<Vec<_>>(),
+        );
+        let batch = formatted
+            .into_device(metadata, &device, PixelRange::Unit)
+            .unwrap();
 
         assert_eq!(
             batch.images.into_data().as_slice::<f32>().unwrap(),

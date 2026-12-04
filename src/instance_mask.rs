@@ -179,14 +179,14 @@ impl SourceGrid {
     }
 
     #[cfg(feature = "training")]
-    pub(super) fn project_target(&self, mask: &[f32], stride: usize) -> Vec<bool> {
+    pub(super) fn project_target(&self, mask: &[u8], stride: usize) -> Vec<bool> {
         if mask.is_empty() || stride == 0 {
             return Vec::new();
         }
         let mut pixels = Vec::with_capacity(self.columns.len() * self.rows.len());
         for &y in &self.rows {
             let row = &mask[y * stride..(y + 1) * stride];
-            pixels.extend(self.columns.iter().map(|&x| row[x] > 0.5));
+            pixels.extend(self.columns.iter().map(|&x| row[x] != 0));
         }
         pixels
     }
@@ -241,9 +241,9 @@ mod tests {
         };
         for (width, height) in [(19, 17), (5, 4)] {
             let mask = (0..width * height)
-                .map(|i| (i % 7) as f32 / 6.0)
+                .map(|i| u8::from(i % 7 > 3))
                 .collect::<Vec<_>>();
-            let bits = mask.iter().map(|&v| v > 0.5).collect::<Vec<_>>();
+            let bits = mask.iter().map(|&v| v != 0).collect::<Vec<_>>();
             let reference = (0..9)
                 .flat_map(|y| (0..13).map(move |x| (x, y)))
                 .map(|(x, y)| {

@@ -1,6 +1,28 @@
 use burn::tensor::{Device, Tensor, TensorData, activation::softmax};
 use std::sync::Mutex;
 
+/// Dimensions and pixel stride of one prediction grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FeatureLevelLayout {
+    pub height: usize,
+    pub width: usize,
+    pub stride: usize,
+}
+
+impl FeatureLevelLayout {
+    #[cfg(feature = "training")]
+    pub(crate) fn from_image<const N: usize>(
+        [height, width]: [usize; 2],
+        strides: [usize; N],
+    ) -> [Self; N] {
+        strides.map(|stride| Self {
+            height: height / stride,
+            width: width / stride,
+            stride,
+        })
+    }
+}
+
 type Levels<const N: usize> = [(usize, usize, usize); N];
 
 /// A model clone starts with an empty grid cache, including when Burn moves it to another device.
@@ -43,15 +65,15 @@ impl<const N: usize, const BINS: usize, const CENTERED: bool> DecodeCache<N, BIN
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct DecodeGrid {
-    pub(super) anchors: Tensor<3>,
-    pub(super) strides: Tensor<3>,
+pub(crate) struct DecodeGrid {
+    pub(crate) anchors: Tensor<3>,
+    pub(crate) strides: Tensor<3>,
     projection: Option<Tensor<4>>,
 }
 
 impl DecodeGrid {
-    fn new<const N: usize>(
-        levels: Levels<N>,
+    pub(crate) fn new(
+        levels: impl IntoIterator<Item = (usize, usize, usize)>,
         total: usize,
         bins: usize,
         offset: f32,
@@ -82,8 +104,16 @@ impl DecodeGrid {
         }
     }
 
+    pub(super) fn dfl_xywh(&self, boxes: Tensor<3>) -> Tensor<3> {
+        let distances = self.dfl_distances(boxes);
+        let left_top = distances.clone().slice_dim(2, 0..2);
+        let right_bottom = distances.slice_dim(2, 2..4);
+        let center = self.anchors.clone() + (right_bottom.clone() - left_top.clone()) / 2.0;
+        Tensor::cat(vec![center, left_top + right_bottom], 2) * self.strides.clone()
+    }
+
     /// Integral of each box side's discrete distribution, in feature-map cells.
-    pub(super) fn dfl_distances(&self, boxes: Tensor<3>) -> Tensor<3> {
+    pub(crate) fn dfl_distances(&self, boxes: Tensor<3>) -> Tensor<3> {
         let [batch, _, anchors] = boxes.dims();
         let projection = self
             .projection

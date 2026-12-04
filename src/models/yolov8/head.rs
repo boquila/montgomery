@@ -115,7 +115,6 @@ impl Yolov8Head {
         let p5_shape = features.p5.dims();
         let device = features.p3.device();
         let raw = self.forward_raw(features);
-        let [batch, _, anchors_count] = raw.boxes.dims();
 
         let grid = self.decode.grid(
             [
@@ -125,21 +124,8 @@ impl Yolov8Head {
             ],
             &device,
         );
-        let distances = grid.dfl_distances(raw.boxes);
-        let anchors = grid.anchors;
-        let strides = grid.strides;
-
-        // Classic Ultralytics decode: the first two distances are the top-left offsets from the
-        // anchor, the last two the bottom-right offsets; the head emits center/width/height
-        // boxes, all scaled to model-input pixels (`dist2bbox(..., xywh=True) * strides`).
-        let left_top = distances.clone().slice([0..batch, 0..anchors_count, 0..2]);
-        let right_bottom = distances.slice([0..batch, 0..anchors_count, 2..4]);
-        let center = anchors + (right_bottom.clone() - left_top.clone()) / 2.0;
-        let size = left_top + right_bottom;
-        let boxes = Tensor::cat(vec![center, size], 2) * strides;
-
         DecodedPredictions {
-            boxes,
+            boxes: grid.dfl_xywh(raw.boxes),
             scores: activation::sigmoid(raw.scores).swap_dims(1, 2),
         }
     }

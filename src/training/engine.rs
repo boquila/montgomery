@@ -52,7 +52,7 @@ pub trait EpochBatchSource<Batch> {
 /// restored from [`TrainingState`], and the grid is rebuilt on demand.
 #[derive(Debug)]
 pub struct LossContext<'a> {
-    pub anchors: &'a mut super::loss::ultralytics_detect::AnchorCache,
+    pub anchors: &'a mut super::geometry::AnchorCache,
     pub yolox_l1: bool,
     pub one_to_many: f32,
     pub one_to_one: f32,
@@ -61,7 +61,7 @@ pub struct LossContext<'a> {
 impl<'a> LossContext<'a> {
     pub(crate) fn from_state(
         state: &TrainingState,
-        anchors: &'a mut super::loss::ultralytics_detect::AnchorCache,
+        anchors: &'a mut super::geometry::AnchorCache,
     ) -> Self {
         let (one_to_many, one_to_one) = state.dual_loss.as_ref().map_or((1.0, 1.0), |schedule| {
             (schedule.one_to_many, schedule.one_to_one)

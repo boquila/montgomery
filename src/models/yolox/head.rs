@@ -36,13 +36,7 @@ pub struct Head {
     decode: DecodeCache<3, 1, false>,
 }
 
-/// One feature level's geometry in a YOLOX raw training output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FeatureLevelShape {
-    pub height: usize,
-    pub width: usize,
-    pub stride: usize,
-}
+pub use crate::models::FeatureLevelLayout as FeatureLevelShape;
 
 /// Raw YOLOX predictions consumed by SimOTA and the native loss.
 pub struct RawPredictions {

@@ -3,11 +3,7 @@ use crate::training::{
     loss::common::sigmoid,
 };
 
-#[derive(Debug, Clone)]
-pub struct GroundTruth {
-    pub class_id: usize,
-    pub bbox: BoxXyxy,
-}
+pub use super::GroundTruth;
 
 #[derive(Debug, Clone)]
 pub struct AnchorPrediction {
