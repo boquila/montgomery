@@ -173,6 +173,7 @@ pub fn sample_multi_scale_side(
 }
 
 pub struct DetectionBatch {
+    /// NCHW RGB pixels in the detector's [training input range](crate::training::dispatch::TrainingRecipe::pixel_range).
     pub images: Tensor<4>,
     /// Assignment targets retained on the host.
     ///

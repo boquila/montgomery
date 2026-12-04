@@ -2,7 +2,7 @@
 
 Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The batch-2 and inference benchmarks ran on NVIDIA GeForce RTX 5080 (Windows).
 
-[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json). Each CSV row is one trial. For the Imagenette batch-2/32 and 64-image COCO numbers in PR #22, filter `comparison = pr-scaling` and `build = final` or `ultra`.
+[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json). Each CSV row identifies the build used for that trial.
 
 ## Training
 
@@ -12,11 +12,11 @@ Both frameworks trained on the same images with four workers on NVIDIA GeForce R
 
 | Task · model | Training images | Input / batch | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.43 s | 21.44 s | 0.44 GiB | 2.05 GiB |
+| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.43 s | 15.88 s | 0.39 GiB | 1.94 GiB |
 | Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Ultralytics | 5.09 s | 29.49 s | 6.17 GiB | 2.92 GiB |
-| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 14.89 s | 57.95 s | 0.54 GiB | 8.97 GiB |
+| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 14.71 s | 52.49 s | 0.53 GiB | 8.94 GiB |
 | Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Ultralytics | 10.25 s | 41.59 s | 7.65 GiB | 10.34 GiB |
-| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 6.99 s | 33.31 s | 0.60 GiB | 6.03 GiB |
+| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 6.61 s | 27.12 s | 0.57 GiB | 5.81 GiB |
 | Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Ultralytics | 5.43 s | 27.02 s | 5.73 GiB | 6.63 GiB |
 
 ### Batch 2 on small datasets

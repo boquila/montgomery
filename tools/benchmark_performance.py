@@ -217,7 +217,7 @@ def publish(directory):
 
 Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The batch-2 and inference benchmarks ran on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
 
-[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json). Each CSV row is one trial. For the Imagenette batch-2/32 and 64-image COCO numbers in PR #22, filter `comparison = pr-scaling` and `build = final` or `ultra`.
+[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json). Each CSV row identifies the build used for that trial.
 
 ## Training
 
