@@ -14,14 +14,21 @@ const LANES: usize = 128;
 const BLOCK: usize = 8 * LANES;
 
 #[cube]
-fn offset(t: &Tensor<f32>, index: usize, #[comptime] contiguous: bool) -> usize {
+fn offset(
+    t: &Tensor<f32>,
+    index: usize,
+    #[comptime] contiguous: bool,
+    #[comptime] rank: usize,
+) -> usize {
     if comptime!(contiguous) {
         index
     } else {
         let mut i = index;
         let mut pos = 0usize;
-        for axis in 0..t.rank() {
-            let d = t.rank() - 1 - axis;
+        // Fixed axes avoid dynamic shape and stride lookups in divergent lanes on llvmpipe.
+        #[unroll]
+        for axis in 0..rank {
+            let d = rank - 1 - axis;
             pos += i % t.shape(d) * t.stride(d);
             i /= t.shape(d);
         }
@@ -49,12 +56,17 @@ fn workgroup_sum(sum: f32) -> f32 {
 }
 
 #[cube]
-fn block_squares(grad: &Tensor<f32>, start: usize, #[comptime] contiguous: bool) -> f32 {
+fn block_squares(
+    grad: &Tensor<f32>,
+    start: usize,
+    #[comptime] contiguous: bool,
+    #[comptime] rank: usize,
+) -> f32 {
     let mut p = start + UNIT_POS as usize;
     let end = clamp_max(start + BLOCK, grad.len());
     let mut sum = 0.0;
     while p < end {
-        let value = grad[offset(grad, p, contiguous)];
+        let value = grad[offset(grad, p, contiguous, rank)];
         sum += value * value;
         p += LANES;
     }
@@ -62,12 +74,17 @@ fn block_squares(grad: &Tensor<f32>, start: usize, #[comptime] contiguous: bool)
 }
 
 #[cube(launch)]
-fn gradient_squares(grad: &Tensor<f32>, partials: &mut Tensor<f32>, #[comptime] contiguous: bool) {
+fn gradient_squares(
+    grad: &Tensor<f32>,
+    partials: &mut Tensor<f32>,
+    #[comptime] contiguous: bool,
+    #[comptime] rank: usize,
+) {
     let group = CUBE_POS;
     if group >= partials.len() {
         terminate!();
     }
-    let sum = block_squares(grad, group * BLOCK, contiguous);
+    let sum = block_squares(grad, group * BLOCK, contiguous, rank);
     if UNIT_POS == 0 {
         partials[group] = sum;
     }
@@ -98,13 +115,14 @@ fn clipped_adam(
     #[comptime] grad_contiguous: bool,
     #[comptime] first_contiguous: bool,
     #[comptime] second_contiguous: bool,
+    #[comptime] rank: usize,
 ) {
     let start = CUBE_POS * BLOCK;
     if start >= new_weight.len() {
         terminate!();
     }
     let sum = if comptime!(local) {
-        block_squares(grad, 0, grad_contiguous)
+        block_squares(grad, 0, grad_contiguous, rank)
     } else if comptime!(grouped) {
         let mut i = UNIT_POS as usize;
         let mut sum = 0.0;
@@ -120,12 +138,12 @@ fn clipped_adam(
     let mut p = start + UNIT_POS as usize;
     let end = clamp_max(start + BLOCK, new_weight.len());
     while p < end {
-        let g = grad[offset(grad, p, grad_contiguous)] * clip;
-        let first = m[offset(m, p, first_contiguous)] * beta1 + g * (1.0 - beta1);
-        let second = v[offset(v, p, second_contiguous)] * beta2 + (g * g) * (1.0 - beta2);
+        let g = grad[offset(grad, p, grad_contiguous, rank)] * clip;
+        let first = m[offset(m, p, first_contiguous, rank)] * beta1 + g * (1.0 - beta1);
+        let second = v[offset(v, p, second_contiguous, rank)] * beta2 + (g * g) * (1.0 - beta2);
         new_first[p] = first;
         new_second[p] = second;
-        new_weight[p] = w[offset(w, p, weight_contiguous)] * decay
+        new_weight[p] = w[offset(w, p, weight_contiguous, rank)] * decay
             - lr * ((first / correction1) / (f32::sqrt(second / correction2) + epsilon));
         p += LANES;
     }
@@ -201,6 +219,7 @@ pub(super) fn step<const D: usize>(
                 g.clone().into_tensor_arg(),
                 partials.clone().into_tensor_arg(),
                 g.is_contiguous(),
+                D,
             );
             if grouped {
                 partials
@@ -252,6 +271,7 @@ pub(super) fn step<const D: usize>(
             grad_contiguous,
             first_contiguous,
             second_contiguous,
+            D,
         );
         for (out, value) in outputs.iter().zip(result) {
             handles.register_float_tensor::<CubeBackend>(&out.id, value);
