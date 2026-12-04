@@ -145,7 +145,7 @@ def write_csv(path, data):
               "wall_seconds", "warm_epoch_seconds", "warm_images_per_second", "peak_rss_bytes",
               "peak_dedicated_vram_bytes", "predictions", "median_ms", "p95_ms", "load_first_ms",
               "accumulation", "heldout_images", "heldout_box_map50_95", "heldout_mask_map50_95", "ema_state_sha256",
-              "series", "initial_lr", "checkpoint_sha256")
+              "series", "initial_lr", "checkpoint_sha256", "heldout_top1", "heldout_top5", "validation_checkpoint_sha256")
     with path.open("w", encoding="utf-8", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()

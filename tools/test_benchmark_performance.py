@@ -71,6 +71,13 @@ class PerformanceReportTests(unittest.TestCase):
                 self.assertAlmostEqual(trial["warm_images_per_second"], 2 * trial["images"] / sum(times))
         report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
         self.assertIn(benchmark.larger_training_section(scaling), report)
+        self.assertIn(benchmark.classifier_accuracy_section(scaling), report)
+        classifier = next(w for w in scaling["featured_workloads"] if w["task"] == "classify")
+        self.assertEqual(classifier["model"], "yolo26n-cls")
+        validation = next(t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
+                          and t["model"] == classifier["model"] and t["comparison"] == "larger-datasets")
+        with patch.dict(validation, heldout_images=199), self.assertRaisesRegex(ValueError, "held-out classification"):
+            benchmark.classifier_accuracy_section(scaling)
         extended = [t for t in scaling["training_trials"] if t["comparison"] == "twelve-epochs"
                     and t["series"] == scaling["featured_training_series"]]
         self.assertCountEqual([(t["task"], t["framework"]) for t in extended],

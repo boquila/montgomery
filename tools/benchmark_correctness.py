@@ -16,6 +16,8 @@ CHECKS = {
     "wgpu_": True,
     "channel_moments_preserve_small_variance_at_large_offsets": True,
     "constant_batch_has_zero_input_gradient_when_beta_gradient_overflows": True,
+    "yolo26n_cls_matches_ultralytics_golden_tensors": True,
+    "yolo26n_cls_matches_ultralytics_end_to_end": True,
     "yolo26n_matches_ultralytics_golden_tensors": True,
     "yolo26n_seg_matches_ultralytics_end_to_end": True,
 }
@@ -46,7 +48,8 @@ def check(directory, binary):
     fixtures = work / "target"
     photo = work / "docs/dog_bike_man.jpg"
     link_or_copy(ROOT / "docs/dog_bike_man.jpg", photo)
-    references = (("yolo26n", "export_yolo26_fixtures.py", "yolo26n_matches_ultralytics_golden_tensors"),
+    references = (("yolo26n-cls", "export_classification_fixtures.py", "yolo26n_cls_matches_ultralytics_golden_tensors"),
+                  ("yolo26n", "export_yolo26_fixtures.py", "yolo26n_matches_ultralytics_golden_tensors"),
                   ("yolo26n-seg", "export_yolo11_seg_e2e.py", "yolo26n_seg_matches_ultralytics_end_to_end"))
     for model, exporter, _ in references:
         weights = directory / "weights" / (model + ".pt")

@@ -12,10 +12,11 @@ from bench_inference_matrix import observe
 from bench_training_matrix import ROOT, Scenario, command_for, find_native_run, read_curve, run_observed, sha256
 
 ENGINES = ("montgomery", "ultralytics")
-FEATURED = (("classify", "yolov8n-cls", 9440, 128), ("detect", "yolo26n", 2048, 32),
+CLASSIFIER = "yolo26n-cls"
+FEATURED = (("classify", CLASSIFIER, 9440, 128), ("detect", "yolo26n", 2048, 32),
             ("segment", "yolo26n-seg", 512, 16))
-SCALING = (("classify", "yolov8n-cls", 320, 32), ("classify", "yolov8n-cls", 9440, 32),
-           ("classify", "yolov8n-cls", 9440, 2), ("detect", "yolo26n", 512, 4), ("segment", "yolo26n-seg", 512, 4),
+SCALING = (("classify", CLASSIFIER, 320, 32), ("classify", CLASSIFIER, 9440, 32),
+           ("classify", CLASSIFIER, 9440, 2), ("detect", "yolo26n", 512, 4), ("segment", "yolo26n-seg", 512, 4),
            ("detect", "yolo26n", 64, 4), ("segment", "yolo26n-seg", 64, 4))
 CPU_MODELS = ("yolov8n", "yolo26n", "yolo26n-cls")
 BASE_LEARNING_RATE = 0.001
@@ -67,7 +68,7 @@ def training_trial(directory, binary, scaling_data, software, series, workload, 
     task, model, images, batch = workload
     epochs = 12 if group in ("twelve-epochs", "accuracy-seeds", "fine-tuning") else 3
     side = 224 if task == "classify" else 640
-    label = f"{group}-{engine}-{task}-{images}-b{batch}-{repeat}"
+    label = f"{group}-{engine}-{model}-{images}-b{batch}-{repeat}"
     project = directory / "scaling-runs" / label
     project.mkdir(parents=True)
     native = engine == "montgomery"
@@ -136,6 +137,38 @@ def confirm_fine_tuning(directory, evaluator, data, checkpoints):
         results.append(dict(model=model, framework=framework, initial_lr=rate,
                             checkpoint_sha256=sha256(checkpoint), **metrics))
     return results
+
+
+def validate_classifiers(directory, binary, data, trials):
+    """Score each timed classifier's last EMA after all throughput measurements finish."""
+    from ultralytics import YOLO
+
+    for t in trials:
+        if t["task"] != "classify" or t["comparison"] != "larger-datasets":
+            continue
+        project = directory / "scaling-runs" / t["run_id"].split("/")[-1]
+        dataset = data / f"photos-{t['images']}"
+        if t["framework"] == "montgomery":
+            run = find_native_run((project / "training.log").read_text(encoding="utf-8"))
+            checkpoint = run / "checkpoints/last"
+            score = json.loads(subprocess.check_output([binary, "val", "--checkpoint", checkpoint, "--json"]))
+            images, top1, top5 = score["images"], score["top1_accuracy"], score["top5_accuracy"]
+            digest = sha256(checkpoint / "ema.bin")
+        else:
+            checkpoint = project / "training/weights/last.pt"
+            model = YOLO(checkpoint)
+            classes = sorted(p.name for p in (dataset / "val").iterdir() if p.is_dir())
+            # The public names property translates ImageNet synsets into display names.
+            if [model.model.names[i] for i in range(len(model.model.names))] != classes:
+                raise ValueError(f"classifier label order differs from {dataset}")
+            score = model.val(data=str(dataset), split="val", imgsz=t["input_px"], device=0, half=False,
+                              workers=0, plots=False, verbose=False, project=str(project), name="validation")
+            images = int(score.confusion_matrix.matrix.sum())
+            top1, top5 = float(score.top1), float(score.top5)
+            digest = sha256(checkpoint)
+        if images != 200 or not 0 <= top1 <= top5 <= 1:
+            raise ValueError(f"invalid classifier validation for {t['run_id']}")
+        t.update(heldout_images=images, heldout_top1=top1, heldout_top5=top5, validation_checkpoint_sha256=digest)
 
 
 def fine_tuning_experiment(directory, binary, data, software, series, controls, evaluator=None):
@@ -250,4 +283,5 @@ def measure(directory, binary, example, data, scaling):
     scaling["methods"]["twelve_epoch_validation"] = dict(images=192, split="disjoint COCO val2017",
         weights="final EMA", evaluator="Montgomery", revision=revision, binary_sha256=sha256(binary), iou="0.50:0.95")
     inference_tables(directory, example, data, scaling, inference)
+    validate_classifiers(directory, binary, data, trials)
     (directory / "scaling.json").write_text(json.dumps(scaling, allow_nan=False), encoding="utf-8")

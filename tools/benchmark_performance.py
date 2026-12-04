@@ -212,6 +212,25 @@ def larger_training_section(measurements):
     return "\n".join(lines)
 
 
+def classifier_accuracy_section(scaling):
+    task, model, images, batch = benchmark_scaling.FEATURED[0]
+    rows = [t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
+            and t["comparison"] == "larger-datasets" and (t["task"], t["model"], t["images"], t["batch"]) ==
+            (task, model, images, batch)]
+    scores = []
+    for engine in benchmark_scaling.ENGINES:
+        runs = [r for r in rows if r["framework"] == engine]
+        if len(runs) != 3 or any(r["heldout_images"] != 200 or not 0 <= r["heldout_top1"] <= r["heldout_top5"] <= 1
+                                or len(r["validation_checkpoint_sha256"]) != 64 for r in runs):
+            raise ValueError(f"incomplete held-out classification results for {model} with {engine}")
+        scores.append(tuple(statistics.median(r[k] for r in runs) * 100 for k in ("heldout_top1", "heldout_top5")))
+    (m1, m5), (u1, u5) = scores
+    return (f"After three epochs, `{model}` reached {m1:.1f}% top-1 and {m5:.1f}% top-5 accuracy in Montgomery "
+            f"versus {u1:.1f}% and {u5:.1f}% in Ultralytics. Each framework used its own validator to score its final "
+            "EMA checkpoint on the same 200 held-out Imagenette photos. Values are medians across the three timed runs. "
+            "Validation ran separately from timing.")
+
+
 def extended_training_section(scaling):
     series = scaling.get("featured_training_series")
     trials = [t for t in scaling["training_trials"] if t["comparison"] == "twelve-epochs" and t.get("series") == series]
@@ -358,8 +377,11 @@ def validate_featured(scaling, train, infer, correctness):
               "accuracy-seeds": (benchmark_scaling.FEATURED[1:], 2), "twelve-epochs": (benchmark_scaling.FEATURED[1:], 1)}
     expected = {(group, engine, task, model, size, batch): n for group, (work, n) in groups.items()
                 for task, model, size, batch in work for engine in benchmark_scaling.ENGINES}
+    models = {w["model"] for w in scaling["featured_workloads"]}
+    if models != {model for _, model, _, _ in benchmark_scaling.FEATURED}:
+        raise ValueError("the featured models differ from the benchmark workloads")
     counts = Counter()
-    for t in (t for t in scaling["training_trials"] if t.get("series") == series):
+    for t in (t for t in scaling["training_trials"] if t.get("series") == series and t["model"] in models):
         counts[tuple(t[k] for k in ("comparison", "framework", "task", "model", "images", "batch"))] += 1
         native = t["framework"] == "montgomery"
         measured = next(m["weights_sha256"] for m in infer["models"] if m["model"] == t["model"])
@@ -374,8 +396,7 @@ def validate_featured(scaling, train, infer, correctness):
                 raise ValueError(f"missing final EMA tensor digest for {t['run_id']}")
     if counts != expected:
         raise ValueError("incomplete set of scaling trials")
-    expected_models = {"yolo26n", "yolo26n-seg"}
-    if (correctness["weights_sha256"].keys() != expected_models or correctness["passed"].keys() != benchmark_correctness.CHECKS.keys()
+    if (correctness["weights_sha256"].keys() != models or correctness["passed"].keys() != benchmark_correctness.CHECKS.keys()
             or not all(count > 0 for count in correctness["passed"].values())):
         raise ValueError("missing hardware or Ultralytics reference checks")
     if correctness["source_image_sha256"] != sha256(ROOT / "docs/dog_bike_man.jpg") or len(correctness["test_binary_sha256"]) != 64:
@@ -392,6 +413,8 @@ def correctness_section(checks):
     masks = checks["reference_masks"]
     details = ", ".join(f"{r['class']} {r['iou']:.4f}" for r in masks)
     lines = ["### Reference checks", "",
+             "The YOLO26n classifier matched the Ultralytics reference for backbone features, logits, probabilities "
+             "and the end-to-end top-five predictions.",
              f"The YOLO26n detector passed the Ultralytics reference checks on backbone, head and decoded tensors. "
              f"YOLO26n-seg matched all {len(masks)} reference objects on the dog, bike and person photo. "
              f"Source-image mask IoUs were {details}.",
@@ -431,16 +454,16 @@ def pr_performance(scaling, inference, training_summary, correctness):
     for r in rows:
         rates = [r["training_images"] / r[k]["warm_epoch_seconds"] for k in ("native", "ultralytics")]
         lines.append(f"| `{r['model']}` | {r['training_images']:,} | {r['batch']} | {rates[0]:,.1f} | {rates[1]:,.1f} |")
-    lines += ["", extended_training_section(scaling).strip(), "", paired_accuracy_section(scaling).strip(), "",
+    lines += ["", classifier_accuracy_section(scaling), "", extended_training_section(scaling).strip(), "", paired_accuracy_section(scaling).strip(), "",
               "### Small-batch training", "", "| Three epochs, batch 2 | Montgomery | Ultralytics | Montgomery faster |",
               "| --- | ---: | ---: | ---: |", *training_summary, "",
               "<details><summary>Training at the other published batch sizes</summary>", "",
               "Images/s averaged over epochs 2–3 of one run per framework.", "",
               "| Model | Images | Batch | Montgomery img/s | Ultralytics img/s |", "| --- | ---: | ---: | ---: | ---: |"]
-    trials = {(t["task"], t["images"], t["batch"], t["framework"]): t for t in scaling["training_trials"]
+    trials = {(t["model"], t["images"], t["batch"], t["framework"]): t for t in scaling["training_trials"]
               if t.get("series") == scaling["featured_training_series"] and t["comparison"] == "pr-scaling"}
-    for task, model, n, batch in benchmark_scaling.SCALING:
-        rates = [trials[task, n, batch, k]["warm_images_per_second"] for k in benchmark_scaling.ENGINES]
+    for _, model, n, batch in benchmark_scaling.SCALING:
+        rates = [trials[model, n, batch, k]["warm_images_per_second"] for k in benchmark_scaling.ENGINES]
         lines.append(f"| `{model}` | {n:,} | {batch} | {rates[0]:,.1f} | {rates[1]:,.1f} |")
     lines += ["", "</details>", "", "<details><summary>Single-image GPU inference</summary>", "",
               "Two timed passes over eight photos in each of two fresh processes per framework.", "",
@@ -542,6 +565,8 @@ Montgomery uses Burn/WGPU and Ultralytics {ultra} uses PyTorch {infer["source"][
 ## Training
 
 {fine_tuning_section(scaling)}{larger_training_section(scaling)}
+
+{classifier_accuracy_section(scaling)}
 
 {extended_training_section(scaling)}{paired_accuracy_section(scaling)}### Batch 2 on small datasets
 

@@ -28,8 +28,8 @@ Both frameworks trained on the same images with four workers on NVIDIA GeForce R
 
 | Task · model | Training images | Input / batch | Framework | Warm epoch | Images/s | 3 epochs | Peak RAM | Peak VRAM |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.04 s | 2335.8 | 13.46 s | 0.45 GiB | 1.62 GiB |
-| Classification · `yolov8n-cls` | 9,440 Imagenette | 224 px / 128 | Ultralytics | 5.10 s | 1850.5 | 29.52 s | 5.95 GiB | 2.92 GiB |
+| Classification · `yolo26n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.25 s | 2221.1 | 14.35 s | 0.46 GiB | 2.26 GiB |
+| Classification · `yolo26n-cls` | 9,440 Imagenette | 224 px / 128 | Ultralytics | 5.41 s | 1744.5 | 29.92 s | 6.02 GiB | 3.19 GiB |
 | Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 9.84 s | 208.1 | 31.48 s | 0.69 GiB | 9.01 GiB |
 | Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Ultralytics | 10.24 s | 200.0 | 41.22 s | 7.64 GiB | 10.34 GiB |
 | Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 4.61 s | 111.1 | 17.22 s | 0.67 GiB | 6.37 GiB |
@@ -38,6 +38,8 @@ Both frameworks trained on the same images with four workers on NVIDIA GeForce R
 ![Warm epoch and three-epoch training times for Montgomery and Ultralytics on matched Imagenette and COCO workloads.](assets/larger-training-time.png)
 
 ![Peak RAM and dedicated VRAM for Montgomery and Ultralytics on the same larger training workloads.](assets/larger-training-memory.png)
+
+After three epochs, `yolo26n-cls` reached 95.0% top-1 and 100.0% top-5 accuracy in Montgomery versus 96.5% and 100.0% in Ultralytics. Each framework used its own validator to score its final EMA checkpoint on the same 200 held-out Imagenette photos. Values are medians across the three timed runs. Validation ran separately from timing.
 
 ### Twelve epochs on COCO
 
@@ -111,6 +113,7 @@ Batch 1 on AMD Ryzen 9 9950X3D. Median of six warm predictions per model on the 
 
 ### Reference checks
 
+The YOLO26n classifier matched the Ultralytics reference for backbone features, logits, probabilities and the end-to-end top-five predictions.
 The YOLO26n detector passed the Ultralytics reference checks on backbone, head and decoded tensors. YOLO26n-seg matched all 3 reference objects on the dog, bike and person photo. Source-image mask IoUs were person 0.9910, bicycle 0.9918, dog 0.9851.
 
 The release build passed 29 loss tests and 10 target-assignment tests. These cover Ultralytics reference values and gradients for box regression and segmentation. 8 metric tests checked scoring, including the precision envelope, class and image matching, and box and mask overlap. It also passed 20 WGPU tests, including loss gradients, convolution gradients, and AdamW weights and moments. Two additional checks covered large-offset batch-normalization statistics and overflowing gradients.
