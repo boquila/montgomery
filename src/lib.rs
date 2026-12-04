@@ -1552,28 +1552,14 @@ impl ClassicDetector for Yolox {
 
 impl ClassicDetector for Yolov3Tiny {
     fn detect(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
-        tiny_center_boxes(self.forward(input))
+        let output = self.forward(input);
+        let [batch, anchors, _] = output.boxes.dims();
+        let left_top = output.boxes.clone().slice([0..batch, 0..anchors, 0..2]);
+        let right_bottom = output.boxes.slice([0..batch, 0..anchors, 2..4]);
+        let center = (left_top.clone() + right_bottom.clone()) / 2.0;
+        let size = right_bottom - left_top;
+        (Tensor::cat(vec![center, size], 2), output.scores)
     }
-
-    fn detect_selected(
-        &self,
-        input: Tensor<4>,
-        threshold: f32,
-        keep: usize,
-    ) -> (Tensor<3>, Tensor<3>) {
-        tiny_center_boxes(self.forward_selected(input, threshold, keep))
-    }
-}
-
-fn tiny_center_boxes(
-    output: crate::models::yolov3_tiny::head::DecodedPredictions,
-) -> (Tensor<3>, Tensor<3>) {
-    let [batch, anchors, _] = output.boxes.dims();
-    let left_top = output.boxes.clone().slice([0..batch, 0..anchors, 0..2]);
-    let right_bottom = output.boxes.slice([0..batch, 0..anchors, 2..4]);
-    let center = (left_top.clone() + right_bottom.clone()) / 2.0;
-    let size = right_bottom - left_top;
-    (Tensor::cat(vec![center, size], 2), output.scores)
 }
 
 macro_rules! impl_classic_detector {

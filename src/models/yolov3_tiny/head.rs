@@ -93,18 +93,11 @@ impl DetectHead {
     }
 
     pub fn forward(&self, features: Yolov3TinyFeatures) -> DecodedPredictions {
-        self.forward_selected(features, None)
-    }
-
-    pub(super) fn forward_selected(
-        &self,
-        features: Yolov3TinyFeatures,
-        threshold: Option<(f32, usize)>,
-    ) -> DecodedPredictions {
         let p4_shape = features.p4.dims();
         let p5_shape = features.p5.dims();
         let device = features.p4.device();
         let raw = self.forward_raw(features);
+        let [batch, _, anchors_count] = raw.boxes.dims();
 
         let grid = self.decode.grid(
             [
@@ -113,10 +106,7 @@ impl DetectHead {
             ],
             &device,
         );
-        let (grid, boxes, scores) = grid.select_confident(raw.boxes, raw.scores, threshold);
-        let [batch, _, anchors_count] = boxes.dims();
-
-        let distances = grid.dfl_distances(boxes);
+        let distances = grid.dfl_distances(raw.boxes);
         let anchors = grid.anchors;
         let strides = grid.strides;
         let left_top = distances.clone().slice([0..batch, 0..anchors_count, 0..2]);
@@ -126,7 +116,7 @@ impl DetectHead {
 
         DecodedPredictions {
             boxes,
-            scores: activation::sigmoid(scores).swap_dims(1, 2),
+            scores: activation::sigmoid(raw.scores).swap_dims(1, 2),
         }
     }
 }
