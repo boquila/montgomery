@@ -156,6 +156,9 @@ struct TrainArgs {
     data: Option<PathBuf>,
     #[arg(long, default_value_t = 100)]
     epochs: usize,
+    /// Initial optimizer learning rate for a new run. Resume restores its saved schedule.
+    #[arg(long, conflicts_with = "resume")]
+    learning_rate: Option<f64>,
     /// Images per microbatch; use -1 to benchmark this model and choose a conservative hardware-specific value.
     #[arg(long, default_value_t, allow_hyphen_values = true)]
     batch: RequestedBatchSize,
@@ -676,6 +679,7 @@ fn main() -> montgomery::Result<()> {
                 initialization,
                 data: args.data,
                 epochs: args.epochs,
+                learning_rate: args.learning_rate,
                 batch_size: match requested_batch {
                     RequestedBatchSize::Fixed(value) => value,
                     RequestedBatchSize::Auto => 1,
@@ -1502,6 +1506,37 @@ mod tests {
         assert_eq!(
             depth_default_output(std::path::Path::new("photos/dog.jpg")),
             PathBuf::from("photos/dog-depth.png")
+        );
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn learning_rate_can_be_set_for_new_runs_only() {
+        let args = Args::try_parse_from([
+            "montgomery",
+            "train",
+            "--model",
+            "model.bpk",
+            "--data",
+            "data.yaml",
+            "--learning-rate",
+            "1e-4",
+        ])
+        .unwrap();
+        let Command::Train(train) = args.command else {
+            panic!("expected train")
+        };
+        assert_eq!(train.learning_rate, Some(0.0001));
+        assert!(
+            Args::try_parse_from([
+                "montgomery",
+                "train",
+                "--resume",
+                "last",
+                "--learning-rate",
+                "1e-4",
+            ])
+            .is_err()
         );
     }
 

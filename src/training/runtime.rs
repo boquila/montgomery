@@ -1173,6 +1173,7 @@ pub struct TrainingRequest {
     pub initialization: TrainingInitialization,
     pub data: Option<PathBuf>,
     pub epochs: usize,
+    pub learning_rate: Option<f64>,
     pub batch_size: usize,
     pub accumulation: usize,
     pub workers: usize,
@@ -1246,6 +1247,9 @@ fn train_inner(
         TrainingInitialization::Resume(path) => Some(path),
         TrainingInitialization::Scratch(_) | TrainingInitialization::Pretrained(_) => None,
     };
+    if resume.is_some() && request.learning_rate.is_some() {
+        return Err("resumed training uses the checkpoint's saved learning rate".into());
+    }
     let resume_manifest = resume.map(crate::training::checkpoint::load).transpose()?;
     let (model_id, pretrained) = match &request.initialization {
         TrainingInitialization::Scratch(model) => (*model, None),
@@ -1330,6 +1334,9 @@ fn train_inner(
             config.optimizer = OptimizerKind::AdamW;
             config.schedule = ScheduleKind::Cosine;
             config.initial_lr = 1e-3;
+        }
+        if let Some(rate) = request.learning_rate {
+            config.initial_lr = rate;
         }
         config.augmentation.imgsz = config.model.input_size[0];
         if let Some(value) = request.val_confidence {
