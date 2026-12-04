@@ -140,7 +140,7 @@ impl DecodeGrid {
         }
         let best = sigmoid(Tensor::<1>::from_data(
             TensorData::new(maximum, [anchors]),
-            &device,
+            (&device, DType::F32),
         ))
         .into_data();
         let best = best.as_slice::<f32>().expect("FP32 class probabilities");
@@ -150,7 +150,7 @@ impl DecodeGrid {
             .filter(|(_, s)| **s >= threshold || s.is_nan())
             .map(|(i, _)| i as i64)
             .collect::<Vec<_>>();
-        let logits = Tensor::from_data(data, &device);
+        let logits = Tensor::from_data(data, (&device, DType::F32));
         if indices.len() == anchors {
             return (self, boxes, logits);
         }
@@ -167,7 +167,8 @@ impl DecodeGrid {
             );
         }
         let count = indices.len();
-        let ids = Tensor::<1, Int>::from_data(TensorData::new(indices, [count]), &device);
+        let ids =
+            Tensor::<1, Int>::from_data(TensorData::new(indices, [count]), (&device, DType::I64));
         self.anchors = self.anchors.select(1, ids.clone());
         self.strides = self.strides.select(1, ids.clone());
         (self, boxes.select(2, ids.clone()), logits.select(2, ids))

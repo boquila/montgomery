@@ -101,7 +101,7 @@ pub(crate) fn read<const N: usize>(
                         let indices = ranked.iter().map(|&i| i as i32).collect::<Vec<_>>();
                         let indices = Tensor::<1, burn::tensor::Int>::from_data(
                             TensorData::new(indices, [ranked.len()]),
-                            &scores.device(),
+                            (&scores.device(), burn::tensor::DType::I32),
                         );
                         gather = gather.register(
                             scores
