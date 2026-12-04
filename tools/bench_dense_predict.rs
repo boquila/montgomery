@@ -1,31 +1,45 @@
-//! Benchmark predecoded images through the public GPU predictor, including host output.
-use std::{env, fs, path::PathBuf, time::Instant};
+//! Benchmark predecoded images through the public predictor, including host output.
+use std::{fs, num::NonZeroUsize, path::PathBuf, time::Instant};
 
+use clap::Parser;
 use montgomery::{ModelTask, Prediction, Predictor};
 
 #[cfg(windows)]
 #[path = "../src/windows_allocator.rs"]
 mod windows_allocator;
 
+#[derive(Parser)]
+struct Args {
+    /// Run on the Flex CPU backend. The default is WGPU.
+    #[arg(long)]
+    cpu: bool,
+    /// Time one warmup and three complete detection or segmentation passes.
+    #[arg(long)]
+    batch: Option<NonZeroUsize>,
+    weights: PathBuf,
+    output: PathBuf,
+    #[arg(required = true)]
+    images: Vec<PathBuf>,
+}
+
 fn main() -> montgomery::Result<()> {
-    let mut args = env::args_os().skip(1).peekable();
-    let batch = if args.next_if(|arg| arg == "--batch").is_some() {
-        Some(
-            args.next()
-                .and_then(|n| n.to_str()?.parse::<std::num::NonZeroUsize>().ok())
-                .ok_or("--batch requires a positive integer")?,
-        )
-    } else {
-        None
-    };
-    let weights = PathBuf::from(args.next().ok_or("expected Burnpack")?);
-    let output = PathBuf::from(args.next().ok_or("expected output directory or -")?);
-    let images = args.map(image::open).collect::<Result<Vec<_>, _>>()?;
-    if images.is_empty() {
-        return Err("at least one image is required".into());
-    }
+    let Args {
+        cpu,
+        batch,
+        weights,
+        output,
+        images,
+    } = Args::parse();
+    let images = images
+        .iter()
+        .map(image::open)
+        .collect::<Result<Vec<_>, _>>()?;
     let loading = Instant::now();
-    let predictor = Predictor::new_on_gpu(weights)?;
+    let predictor = if cpu {
+        Predictor::new_on_device(weights, burn::tensor::Device::flex())?
+    } else {
+        Predictor::new_on_gpu(weights)?
+    };
     eprintln!("load_ms {}", loading.elapsed().as_secs_f64() * 1000.0);
     eprintln!("imgsz {}", predictor.input_size());
     let save = output != std::path::Path::new("-");
@@ -105,7 +119,7 @@ fn batch_times<T>(
     for (index, pass) in passes.iter_mut().enumerate() {
         for chunk in images.chunks(batch) {
             let start = Instant::now();
-            let output = predict(chunk)?;
+            let output = std::hint::black_box(predict(chunk)?);
             *pass += start.elapsed().as_secs_f64() * 1000.0;
             if index == 0 {
                 counts.extend(output.iter().map(Vec::len));

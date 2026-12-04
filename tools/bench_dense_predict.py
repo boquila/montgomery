@@ -1,4 +1,4 @@
-"""Time the Ultralytics GPU predictor with the same input and host output as bench_dense_predict.rs."""
+"""Time the Ultralytics predictor with the same input and host output as bench_dense_predict.rs."""
 
 import argparse
 import json
@@ -26,6 +26,7 @@ def host_output(result, task):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpu", action="store_true", help="run on the CPU (default: CUDA)")
     parser.add_argument("--batch", type=int, help="time one warmup and three full detection or segmentation passes")
     parser.add_argument("weights", type=Path)
     parser.add_argument("output", help="directory for reference maps, or - to skip writing")
@@ -40,7 +41,7 @@ def main() -> None:
     images = [cv2.imread(str(path), cv2.IMREAD_COLOR) for path in args.images]
     if any(image is None for image in images):
         raise ValueError("could not decode an input image")
-    options = dict(imgsz=size, rect=True, half=False, device=0, verbose=False,
+    options = dict(imgsz=size, rect=True, half=False, device="cpu" if args.cpu else 0, verbose=False,
                    conf=0.25, iou=0.45, retina_masks=True)
     if args.batch is not None:
         import torch
@@ -55,7 +56,8 @@ def main() -> None:
                 start = time.perf_counter()
                 results = model.predict(chunk, **options)
                 outputs = [host_output(result, model.task) for result in results]
-                torch.cuda.synchronize()
+                if not args.cpu:
+                    torch.cuda.synchronize()
                 elapsed += (time.perf_counter() - start) * 1000
                 if repeat == 0:
                     counts.extend(len(boxes) for boxes, _ in outputs)

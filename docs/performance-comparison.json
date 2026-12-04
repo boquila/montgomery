@@ -23479,7 +23479,7 @@
       "montgomery": {
         "backend": "Burn/WGPU",
         "burn": "0.23.0-pre.1",
-        "revision": "21c84ea0890f3d5637f9d84a7386f5ea0c6083b0"
+        "revision": "f453a19064d7d6078b2017da9b37c6e7152c2057"
       },
       "ultralytics": {
         "backend": "PyTorch/CUDA",
@@ -23487,6 +23487,708 @@
         "revision": "461196cf09175b64c9b9bd8babebf081c0540520",
         "torch": "2.11.0+cu130",
         "cudnn_conv_fp32_precision": "tf32"
+      }
+    },
+    "batch_inference": {
+      "method": "Eight predecoded COCO val2017 photos with matching 640x480 source dimensions, original pixels losslessly repacked as PNG. FP32, 640 max side, rectangular (480x640), confidence 0.25, IoU 0.45, max_det 300. Warm one pass, then time three passes through the model API including preprocess, postprocess and output on the host. Throughput is 8/median complete pass time. Peak process RSS and dedicated VRAM include model loading, warmup and timed passes. Source-aligned segmentation masks returned by both frameworks.",
+      "software": {
+        "montgomery": {
+          "revision": "f453a19064d7d6078b2017da9b37c6e7152c2057",
+          "binary_sha256": "6f092ebb879c36ae59cd7456108acc78d3bdcf089c27a8fc16be85226569545a",
+          "harness_commit": "c8507d1e69beeaf49f2587d5fbc7b6410e17a198",
+          "example_sha256": "5c5958f63208d8aad2b6bac04060f22b66e24f1351cc15ae46a9da0dcc96dd6c",
+          "allocator": "mimalloc (Windows benchmark executable)",
+          "packages": {
+            "burn": "0.23.0-pre.1",
+            "cubecl": "0.12.0-pre.1",
+            "montgomery": "0.2.0",
+            "wgpu": "30.0.1"
+          }
+        },
+        "ultralytics": {
+          "revision": "461196cf09175b64c9b9bd8babebf081c0540520",
+          "torch": "2.11.0+cu130",
+          "cuda": "13.0",
+          "gpu": "NVIDIA GeForce RTX 5080",
+          "cudnn": 91900,
+          "cudnn_tf32": true,
+          "matmul_tf32": false,
+          "ultralytics": "8.4.117"
+        }
+      },
+      "inputs": [
+        {
+          "image_id": "000000001532",
+          "source_sha256": "974f2af6d81f65627a680ea9f42bdee1067a0ddcdb9f8e7a945bacd21d4dc2ce",
+          "png_sha256": "8d2fe0d5f9c605479ae5ad5c40bebc3e44f99426bb926ec85aa3629fd9bf8b74"
+        },
+        {
+          "image_id": "000000001675",
+          "source_sha256": "6ba641627c08ef424b7dc3e6cee069aa0dd49615a31c54ae0de1ecd1fabd9dea",
+          "png_sha256": "5b6c02c23e7fa8c202e9c7defbd212e9e87fb012e5379c144d475803a7096aca"
+        },
+        {
+          "image_id": "000000002006",
+          "source_sha256": "eda4af13818b566f8fa4f479e76286ad90cd5da2e8dfd530be0ab3637e1482ed",
+          "png_sha256": "f0eedcbd149d450f7e3b91ac135b0a9fcda9228db6e28cdcca697c4e66081644"
+        },
+        {
+          "image_id": "000000002153",
+          "source_sha256": "8795ff243cf20405bd442631d5d1cb7e60665dd459c8d57f5764333808dd49fd",
+          "png_sha256": "f3bdb39a3dc4ad5b5dda13bbfefadc0333eea3e6dfdfe20997e0b659ee81b1d5"
+        },
+        {
+          "image_id": "000000005001",
+          "source_sha256": "99600c56dc25c72dc1cc1d1f2b09aa33b97142560b54d034fa83a38fcf3c5b0f",
+          "png_sha256": "96eb0ee44231c2297ea94dc47bfd10eb408761d631c20b7124fcd800a3641da8"
+        },
+        {
+          "image_id": "000000007574",
+          "source_sha256": "4f26c847c2f49574978e96733efaec720dd1d1ba95a8220d0de012b7317eed47",
+          "png_sha256": "283315fb91580d299deea2502ef628bf59895e8a561544e1e6fcca91160f5e6e"
+        },
+        {
+          "image_id": "000000008690",
+          "source_sha256": "feca143d5e249b9fcaca7090c2400125ee19c7ad883c11fffe55e8bb451e7429",
+          "png_sha256": "1c8c26528cbc907ede1804c6a94db1614f46b2d74a2d566cbb97e929b8d81e13"
+        },
+        {
+          "image_id": "000000009483",
+          "source_sha256": "c7e6e15f4db067c3e09ab8605759be9d850e2d5c45ea4dfb9cda8f5d85308ea4",
+          "png_sha256": "f211d39e44ee8b46ec765281f41a7b823aa4ba17cdbb873d14a2191252517783"
+        }
+      ],
+      "rows": [
+        {
+          "framework": "montgomery",
+          "model": "yolo26n",
+          "batch": 1,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 356.5030614700403,
+          "median_ms_per_image": 2.8050250000000005,
+          "pass_ms": [
+            22.440200000000004,
+            22.9797,
+            22.2941
+          ],
+          "warmup_ms": 1428.3131,
+          "counts": [
+            8,
+            3,
+            4,
+            6,
+            15,
+            6,
+            4,
+            6
+          ],
+          "peak_rss_bytes": 377823232,
+          "peak_vram_bytes": 169824256,
+          "weights": "yolo26n.bpk",
+          "weights_sha256": "72bf7faac7cdb6c896a03b78638e919593ed32d1541bc8fd077b4ab4f61557f4",
+          "resource_samples": 18
+        },
+        {
+          "framework": "montgomery",
+          "model": "yolo26n",
+          "batch": 4,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 719.8517105476271,
+          "median_ms_per_image": 1.389175,
+          "pass_ms": [
+            11.1417,
+            11.1134,
+            10.8962
+          ],
+          "warmup_ms": 884.5537999999999,
+          "counts": [
+            8,
+            3,
+            4,
+            6,
+            15,
+            6,
+            4,
+            6
+          ],
+          "peak_rss_bytes": 343691264,
+          "peak_vram_bytes": 215236608,
+          "weights": "yolo26n.bpk",
+          "weights_sha256": "72bf7faac7cdb6c896a03b78638e919593ed32d1541bc8fd077b4ab4f61557f4",
+          "resource_samples": 12
+        },
+        {
+          "framework": "montgomery",
+          "model": "yolo26n-seg",
+          "batch": 4,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 449.5291182486346,
+          "median_ms_per_image": 2.22455,
+          "pass_ms": [
+            17.7964,
+            21.3946,
+            17.165100000000002
+          ],
+          "warmup_ms": 423.3335,
+          "counts": [
+            5,
+            2,
+            3,
+            6,
+            15,
+            6,
+            6,
+            6
+          ],
+          "peak_rss_bytes": 368009216,
+          "peak_vram_bytes": 243859456,
+          "weights": "yolo26n-seg.bpk",
+          "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea",
+          "resource_samples": 10
+        },
+        {
+          "framework": "montgomery",
+          "model": "yolo26n-seg",
+          "batch": 1,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 226.84288578177149,
+          "median_ms_per_image": 4.4083375,
+          "pass_ms": [
+            35.2667,
+            35.3881,
+            34.7424
+          ],
+          "warmup_ms": 143.50039999999998,
+          "counts": [
+            5,
+            2,
+            3,
+            6,
+            15,
+            6,
+            6,
+            6
+          ],
+          "peak_rss_bytes": 330821632,
+          "peak_vram_bytes": 225320960,
+          "weights": "yolo26n-seg.bpk",
+          "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea",
+          "resource_samples": 8
+        },
+        {
+          "framework": "ultralytics",
+          "model": "yolo26n",
+          "batch": 1,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 153.2851887834788,
+          "pass_ms": [
+            54.50520006706938,
+            52.190300077199936,
+            52.14130011154339
+          ],
+          "median_ms_per_image": 6.523787509649992,
+          "peak_rss_bytes": 1628389376,
+          "peak_vram_bytes": 402157568,
+          "counts": [
+            8,
+            3,
+            4,
+            6,
+            15,
+            6,
+            4,
+            6
+          ],
+          "weights": "yolo26n.pt",
+          "weights_sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef",
+          "warmup_batch_ms": [
+            497.68869997933507,
+            15.016400022432208,
+            7.3587000370025635,
+            6.726199993863702,
+            6.4768000156618655,
+            6.620300002396107,
+            6.980400008615106,
+            6.659600010607392
+          ],
+          "timed_batch_ms": [
+            [
+              7.649800041690469,
+              6.440700031816959,
+              7.0247999974526465,
+              6.481499993242323,
+              6.7517000134103,
+              6.460800010245293,
+              6.423399958293885,
+              7.272500020917505
+            ],
+            [
+              6.83470000512898,
+              6.531999970320612,
+              6.398199999239296,
+              6.4138000016100705,
+              6.46280002547428,
+              6.486400030553341,
+              6.595000042580068,
+              6.467400002293289
+            ],
+            [
+              6.87169999582693,
+              6.715000024996698,
+              6.312599987722933,
+              6.450799992308021,
+              6.371300027240068,
+              6.54290005331859,
+              6.462500023189932,
+              6.414500006940216
+            ]
+          ],
+          "resource_samples": 25
+        },
+        {
+          "framework": "ultralytics",
+          "model": "yolo26n",
+          "batch": 4,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 412.3817627073419,
+          "pass_ms": [
+            19.59429995622486,
+            19.240499997977167,
+            19.399499986320734
+          ],
+          "median_ms_per_image": 2.4249374982900918,
+          "peak_rss_bytes": 1559334912,
+          "peak_vram_bytes": 515403776,
+          "counts": [
+            8,
+            3,
+            4,
+            6,
+            15,
+            6,
+            4,
+            6
+          ],
+          "weights": "yolo26n.pt",
+          "weights_sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef",
+          "warmup_batch_ms": [
+            497.5444999872707,
+            17.487100034486502
+          ],
+          "timed_batch_ms": [
+            [
+              10.025499970652163,
+              9.568799985572696
+            ],
+            [
+              9.82729997485876,
+              9.413200023118407
+            ],
+            [
+              9.428700024727732,
+              9.970799961593002
+            ]
+          ],
+          "resource_samples": 24
+        },
+        {
+          "framework": "ultralytics",
+          "model": "yolo26n-seg",
+          "batch": 1,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 124.68478124319023,
+          "pass_ms": [
+            66.96709984680638,
+            64.16180002270266,
+            64.05850016744807
+          ],
+          "median_ms_per_image": 8.020225002837833,
+          "peak_rss_bytes": 1655345152,
+          "peak_vram_bytes": 444100608,
+          "counts": [
+            5,
+            2,
+            3,
+            6,
+            15,
+            6,
+            6,
+            6
+          ],
+          "weights": "yolo26n-seg.pt",
+          "weights_sha256": "361fbfabab285c3237700b6bb91d7ecfa602cd945fffda8dbe1242829b71e73f",
+          "warmup_batch_ms": [
+            498.63000004552305,
+            9.512099961284548,
+            8.53099999949336,
+            8.900900022126734,
+            8.954700024332851,
+            8.84959998074919,
+            8.726400032173842,
+            8.80070001585409
+          ],
+          "timed_batch_ms": [
+            [
+              9.43789997836575,
+              9.013300004880875,
+              7.807699963450432,
+              7.87329999729991,
+              8.110099995974451,
+              7.894599984865636,
+              8.258099958766252,
+              8.572099963203073
+            ],
+            [
+              8.133399998769164,
+              7.945300021674484,
+              7.832400035113096,
+              7.818099984433502,
+              8.091799973044544,
+              7.72960000904277,
+              8.370700001250952,
+              8.240499999374151
+            ],
+            [
+              7.981100003235042,
+              7.882400008384138,
+              7.70450005074963,
+              8.134600007906556,
+              8.306700037792325,
+              8.28210002509877,
+              7.966500008478761,
+              7.800600025802851
+            ]
+          ],
+          "resource_samples": 26
+        },
+        {
+          "framework": "ultralytics",
+          "model": "yolo26n-seg",
+          "batch": 4,
+          "source_images": 8,
+          "input": [
+            480,
+            640
+          ],
+          "images_per_second": 291.93457696314306,
+          "pass_ms": [
+            28.671199979726225,
+            27.403400046750903,
+            26.37540001887828
+          ],
+          "median_ms_per_image": 3.425425005843863,
+          "peak_rss_bytes": 1659850752,
+          "peak_vram_bytes": 542666752,
+          "counts": [
+            5,
+            2,
+            3,
+            6,
+            15,
+            6,
+            6,
+            6
+          ],
+          "weights": "yolo26n-seg.pt",
+          "weights_sha256": "361fbfabab285c3237700b6bb91d7ecfa602cd945fffda8dbe1242829b71e73f",
+          "warmup_batch_ms": [
+            499.910100013949,
+            16.04590000351891
+          ],
+          "timed_batch_ms": [
+            [
+              14.28269996540621,
+              14.388500014320016
+            ],
+            [
+              14.06050001969561,
+              13.342900027055293
+            ],
+            [
+              12.982800020836294,
+              13.392599998041987
+            ]
+          ],
+          "resource_samples": 24
+        }
+      ],
+      "recorded_utc": "2026-12-04T07:33:16.256367+00:00",
+      "driver": "610.88",
+      "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+      "batch1_vs_4_output_check": [
+        {
+          "framework": "montgomery",
+          "model": "yolo26n",
+          "unmatched_single": 0,
+          "unmatched_batch": 0,
+          "matched": 52,
+          "min_box_iou": 0.9999986955350413,
+          "min_mask_iou": null,
+          "max_confidence_delta": 1.5795230865478516e-06,
+          "nearest_singleton": [
+            {
+              "single": 0,
+              "similarity": 0.999999922715573,
+              "runner_up_similarity": 0.0
+            },
+            {
+              "single": 1,
+              "similarity": 0.9999998161338545,
+              "runner_up_similarity": 0.0017538684050946189
+            },
+            {
+              "single": 2,
+              "similarity": 0.9999995657201874,
+              "runner_up_similarity": 0.0321738955964927
+            },
+            {
+              "single": 3,
+              "similarity": 0.999999778764196,
+              "runner_up_similarity": 0.06766626769759304
+            },
+            {
+              "single": 4,
+              "similarity": 0.9999996721931264,
+              "runner_up_similarity": 0.04493454577907223
+            },
+            {
+              "single": 5,
+              "similarity": 0.9999996403922133,
+              "runner_up_similarity": 0.0
+            },
+            {
+              "single": 6,
+              "similarity": 0.9999997168397018,
+              "runner_up_similarity": 0.07229027186848898
+            },
+            {
+              "single": 7,
+              "similarity": 0.9999997121582281,
+              "runner_up_similarity": 0.07229024121821083
+            }
+          ]
+        },
+        {
+          "framework": "montgomery",
+          "model": "yolo26n-seg",
+          "unmatched_single": 0,
+          "unmatched_batch": 0,
+          "matched": 49,
+          "min_box_iou": 0.9999988017797319,
+          "min_mask_iou": 1.0,
+          "max_confidence_delta": 6.67572021484375e-06,
+          "nearest_singleton": [
+            {
+              "single": 0,
+              "similarity": 0.9999997241699752,
+              "runner_up_similarity": 0.0
+            },
+            {
+              "single": 1,
+              "similarity": 0.999999950719862,
+              "runner_up_similarity": 0.0
+            },
+            {
+              "single": 2,
+              "similarity": 0.9999995433720832,
+              "runner_up_similarity": 0.032559605034638534
+            },
+            {
+              "single": 3,
+              "similarity": 0.9999996869404905,
+              "runner_up_similarity": 0.062229628079861134
+            },
+            {
+              "single": 4,
+              "similarity": 0.9999995569900599,
+              "runner_up_similarity": 0.029081847741942703
+            },
+            {
+              "single": 5,
+              "similarity": 0.9999992021234609,
+              "runner_up_similarity": 0.0
+            },
+            {
+              "single": 6,
+              "similarity": 0.9999997437504385,
+              "runner_up_similarity": 0.0561774145026146
+            },
+            {
+              "single": 7,
+              "similarity": 0.9999995374080957,
+              "runner_up_similarity": 0.05617741551907133
+            }
+          ]
+        }
+      ]
+    },
+    "cpu_inference": {
+      "processor": "AMD Ryzen 9 9950X3D",
+      "method": "One priming pass, then two passes through three predecoded photos, including preprocessing and host output. Eight Rayon threads for Flex; Ultralytics CPU thread defaults.",
+      "software": {
+        "montgomery": {
+          "revision": "f453a19064d7d6078b2017da9b37c6e7152c2057",
+          "binary_sha256": "5c9ff85e52769cc718beb9225a250cccf025c00fa1bb0b91799560e9fd33e34d",
+          "allocator": "mimalloc",
+          "example_sha256": "70203ec281deac840261faf359d36bd9b3a6a5ca8b83fcf17c806f6cb1bc4426"
+        },
+        "ultralytics": {
+          "revision": "461196cf09175b64c9b9bd8babebf081c0540520",
+          "torch": "2.11.0+cu130",
+          "ultralytics": "8.4.117"
+        }
+      },
+      "inputs": [
+        {
+          "name": "000000000009.png",
+          "sha256": "ea8234ecdeed83a405c169ee3dd7cee670ed81bf9cb920c40073b6f3b8b9949b"
+        },
+        {
+          "name": "000000000025.png",
+          "sha256": "45f561ac3766eb1f533d54bbdafb8f2bb647fc61a4b683c7b21ab3e5afaa1971"
+        },
+        {
+          "name": "000000000030.png",
+          "sha256": "43062791f0d186c0660d16975a558901c8a47a5d7536e971b496e55c417b4864"
+        }
+      ],
+      "models": {
+        "yolov8n": {
+          "montgomery": {
+            "measured_ms": [
+              27.3884,
+              24.695,
+              23.9954,
+              27.2577,
+              24.6994,
+              24.4469
+            ],
+            "output_counts": [
+              3,
+              1,
+              2
+            ],
+            "input_px": 640,
+            "weights_sha256": "807643c8f3b8e3f93fb92ef1fdf8fef004a20c810f5e82ca6e714f037f0705fe"
+          },
+          "ultralytics": {
+            "measured_ms": [
+              14.299499976914376,
+              14.86649998696521,
+              13.585500011686236,
+              14.642999973148108,
+              14.003199990838766,
+              13.940200034994632
+            ],
+            "output_counts": [
+              3,
+              1,
+              2
+            ],
+            "input_px": 640,
+            "weights_sha256": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36"
+          }
+        },
+        "yolo26n": {
+          "montgomery": {
+            "measured_ms": [
+              27.3688,
+              23.7811,
+              24.0035,
+              26.6011,
+              24.030900000000003,
+              24.0295
+            ],
+            "output_counts": [
+              5,
+              1,
+              2
+            ],
+            "input_px": 640,
+            "weights_sha256": "72bf7faac7cdb6c896a03b78638e919593ed32d1541bc8fd077b4ab4f61557f4"
+          },
+          "ultralytics": {
+            "measured_ms": [
+              17.005499976221472,
+              17.823100031819195,
+              16.222800011746585,
+              18.344499985687435,
+              16.32880000397563,
+              16.086100018583238
+            ],
+            "output_counts": [
+              5,
+              1,
+              2
+            ],
+            "input_px": 640,
+            "weights_sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef"
+          }
+        },
+        "yolo26n-cls": {
+          "montgomery": {
+            "measured_ms": [
+              4.882,
+              4.8893,
+              4.6493,
+              4.8956,
+              4.7751,
+              4.8718
+            ],
+            "output_counts": [
+              5,
+              5,
+              5
+            ],
+            "input_px": 224,
+            "weights_sha256": "a65bd9ad1948fee670b2eb24e000278002d84523ac1c31fe6ab7ca80746c58e0"
+          },
+          "ultralytics": {
+            "measured_ms": [
+              4.31600003503263,
+              4.036400001496077,
+              4.040899977553636,
+              4.122499958612025,
+              4.085200023837388,
+              4.036600003018975
+            ],
+            "output_counts": [
+              5,
+              5,
+              5
+            ],
+            "input_px": 224,
+            "weights_sha256": "0dd6f8dbc448870ac98a3cbb7156f923f7ce21fed3755d4019169ffffd279e81"
+          }
+        }
       }
     },
     "training_trials": [
@@ -23931,7 +24633,13 @@
       {"run_id": "wgpu-fused-training/shipping-detect-repeat", "comparison": "larger-datasets", "framework": "montgomery", "build": "prefetched-detector", "revision": "21c84ea0890f3d5637f9d84a7386f5ea0c6083b0", "binary_sha256": "80b57ae135a7e4cdbd8949646f0c131502c70ee283b0a07c325b11f9a493d6d9", "task": "detect", "model": "yolo26n", "dataset": "COCO val2017", "images": 2048, "input_px": 640, "batch": 32, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "0c5b0cab54789364421e40246ea526172a6e7a2c816f78ca8ea683d5bc1a9cb8", "weights_sha256": "72bf7faac7cdb6c896a03b78638e919593ed32d1541bc8fd077b4ab4f61557f4", "wall_seconds": 37.60008270002436, "epoch_2_3_seconds": [11.500447400001576, 11.491937399987364], "warm_epoch_seconds": 11.49619239999447, "warm_images_per_second": 178.1459398679675, "peak_rss_bytes": 615489536, "peak_dedicated_vram_bytes": 9677123584, "sample_interval_ms": 120.0, "sample_count": 315, "loss": [3.5101607, 3.7026002, 3.44614], "heldout_images": 2952, "heldout_box_map50_95": 0.24531129},
       {"run_id": "wgpu-fused-training/baseline-segment", "comparison": "larger-datasets", "framework": "montgomery", "build": "reference", "revision": "c1fe625b0aa542ff7a0d86dc29f7e3d4be843984", "binary_sha256": "6a6ef07553641ac6353f7f2d9f817ec54d813f6992a4e4c5b4701219df0a49ca", "task": "segment", "model": "yolo26n-seg", "dataset": "COCO val2017", "images": 512, "input_px": 640, "batch": 16, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "44331196679e823bdd0fcb076391b18a57d0e0c7564636efaff7720343e772b8", "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea", "wall_seconds": 25.09601089998614, "epoch_2_3_seconds": [6.219711700017797, 6.380635999987135], "warm_epoch_seconds": 6.300173850002466, "warm_images_per_second": 81.26759867107471, "peak_rss_bytes": 597143552, "peak_dedicated_vram_bytes": 6237986816, "sample_interval_ms": 120.0, "sample_count": 210, "loss": [7.4909105, 7.85325, 7.12481]},
       {"run_id": "wgpu-fused-training/final-segment", "comparison": "larger-datasets", "framework": "montgomery", "build": "fused-batch-norm", "revision": "79632ad72f6c6ef2e5991363f02a4ae8736c8781", "binary_sha256": "f9d262996f220422d43da9ceb1c8ed6419f2c5ab46f736cd070ea08fa9a60854", "task": "segment", "model": "yolo26n-seg", "dataset": "COCO val2017", "images": 512, "input_px": 640, "batch": 16, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "44331196679e823bdd0fcb076391b18a57d0e0c7564636efaff7720343e772b8", "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea", "wall_seconds": 24.835900899983244, "epoch_2_3_seconds": [5.670911299996078, 6.049743100011256], "warm_epoch_seconds": 5.860327200003667, "warm_images_per_second": 87.36713540494456, "peak_rss_bytes": 584257536, "peak_dedicated_vram_bytes": 6343897088, "sample_interval_ms": 120.0, "sample_count": 208, "loss": [7.4757934, 7.7871356, 7.1066556]},
-      {"run_id": "wgpu-fused-training/shipping-segment", "comparison": "larger-datasets", "framework": "montgomery", "build": "prefetched-detector", "revision": "21c84ea0890f3d5637f9d84a7386f5ea0c6083b0", "binary_sha256": "80b57ae135a7e4cdbd8949646f0c131502c70ee283b0a07c325b11f9a493d6d9", "task": "segment", "model": "yolo26n-seg", "dataset": "COCO val2017", "images": 512, "input_px": 640, "batch": 16, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "44331196679e823bdd0fcb076391b18a57d0e0c7564636efaff7720343e772b8", "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea", "wall_seconds": 30.803773600026034, "epoch_2_3_seconds": [5.737096400000155, 6.431552599999122], "warm_epoch_seconds": 6.084324499999639, "warm_images_per_second": 84.15067276573274, "peak_rss_bytes": 614600704, "peak_dedicated_vram_bytes": 6657441792, "sample_interval_ms": 120.0, "sample_count": 258, "loss": [7.446396, 7.733878, 7.068979]}
+      {"run_id": "wgpu-fused-training/shipping-segment", "comparison": "larger-datasets", "framework": "montgomery", "build": "prefetched-detector", "revision": "21c84ea0890f3d5637f9d84a7386f5ea0c6083b0", "binary_sha256": "80b57ae135a7e4cdbd8949646f0c131502c70ee283b0a07c325b11f9a493d6d9", "task": "segment", "model": "yolo26n-seg", "dataset": "COCO val2017", "images": 512, "input_px": 640, "batch": 16, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "44331196679e823bdd0fcb076391b18a57d0e0c7564636efaff7720343e772b8", "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea", "wall_seconds": 30.803773600026034, "epoch_2_3_seconds": [5.737096400000155, 6.431552599999122], "warm_epoch_seconds": 6.084324499999639, "warm_images_per_second": 84.15067276573274, "peak_rss_bytes": 614600704, "peak_dedicated_vram_bytes": 6657441792, "sample_interval_ms": 120.0, "sample_count": 258, "loss": [7.446396, 7.733878, 7.068979]},
+      {"run_id": "shared-spatial/baseline-classify", "comparison": "larger-datasets", "framework": "montgomery", "build": "baseline", "revision": "bbb7cc0fd696eff1d6ac1faa68d752a66e97bf0a", "binary_sha256": "b166ee1b04bde460ee8f29617ce4841b370f1980675643507d8cc5be76b7dcf9", "task": "classify", "model": "yolov8n-cls", "dataset": "Imagenette", "images": 9440, "input_px": 224, "batch": 128, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "b004e849bb39f98f8868020e8d466bd727a43ed3d96a95a470b8002a162f9af3", "weights_sha256": "c41b08a7635975f3d1eb7ccc25e27a035cc8a2363fc45410b0462710b388edee", "wall_seconds": 15.927888300037012, "epoch_2_3_seconds": [4.3198195999721065, 4.265595700009726], "warm_epoch_seconds": 4.292707649990916, "warm_images_per_second": 2199.0782437793023, "peak_rss_bytes": 454955008, "peak_dedicated_vram_bytes": 2078801920, "train_losses": [0.6996392, 0.21427752, 0.15182468]},
+      {"run_id": "shared-spatial/ship-classify", "comparison": "larger-datasets", "framework": "montgomery", "build": "ship", "revision": "f453a19064d7d6078b2017da9b37c6e7152c2057", "binary_sha256": "5685898788b08e403c3b7cc67ae03a651d319f9a17661242d4d26b0dd11cb12e", "task": "classify", "model": "yolov8n-cls", "dataset": "Imagenette", "images": 9440, "input_px": 224, "batch": 128, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "b004e849bb39f98f8868020e8d466bd727a43ed3d96a95a470b8002a162f9af3", "weights_sha256": "c41b08a7635975f3d1eb7ccc25e27a035cc8a2363fc45410b0462710b388edee", "wall_seconds": 17.648945699969772, "epoch_2_3_seconds": [4.082808099978138, 4.069213300012052], "warm_epoch_seconds": 4.076010699995095, "warm_images_per_second": 2315.9899948278744, "peak_rss_bytes": 545734656, "peak_dedicated_vram_bytes": 2097725440, "train_losses": [0.6996392, 0.21427752, 0.15182468]},
+      {"run_id": "shared-spatial/baseline-detect", "comparison": "larger-datasets", "framework": "montgomery", "build": "baseline", "revision": "bbb7cc0fd696eff1d6ac1faa68d752a66e97bf0a", "binary_sha256": "b166ee1b04bde460ee8f29617ce4841b370f1980675643507d8cc5be76b7dcf9", "task": "detect", "model": "yolo26n", "dataset": "COCO val2017", "images": 2048, "input_px": 640, "batch": 32, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "0c5b0cab54789364421e40246ea526172a6e7a2c816f78ca8ea683d5bc1a9cb8", "weights_sha256": "72bf7faac7cdb6c896a03b78638e919593ed32d1541bc8fd077b4ab4f61557f4", "wall_seconds": 38.501115999999456, "epoch_2_3_seconds": [11.425022099982016, 11.589111000008415], "warm_epoch_seconds": 11.507066549995216, "warm_images_per_second": 177.9775923865541, "peak_rss_bytes": 625659904, "peak_dedicated_vram_bytes": 9716449280, "train_losses": [3.51372, 3.6971881, 3.449767]},
+      {"run_id": "shared-spatial/ship-detect", "comparison": "larger-datasets", "framework": "montgomery", "build": "ship", "revision": "f453a19064d7d6078b2017da9b37c6e7152c2057", "binary_sha256": "5685898788b08e403c3b7cc67ae03a651d319f9a17661242d4d26b0dd11cb12e", "task": "detect", "model": "yolo26n", "dataset": "COCO val2017", "images": 2048, "input_px": 640, "batch": 32, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "0c5b0cab54789364421e40246ea526172a6e7a2c816f78ca8ea683d5bc1a9cb8", "weights_sha256": "72bf7faac7cdb6c896a03b78638e919593ed32d1541bc8fd077b4ab4f61557f4", "wall_seconds": 51.08978300000308, "epoch_2_3_seconds": [11.247004900011234, 11.266138500010129], "warm_epoch_seconds": 11.256571700010682, "warm_images_per_second": 181.93816506299663, "peak_rss_bytes": 835088384, "peak_dedicated_vram_bytes": 9677258752, "train_losses": [3.5272253, 3.6943176, 3.4590352]},
+      {"run_id": "shared-spatial/baseline-segment", "comparison": "larger-datasets", "framework": "montgomery", "build": "baseline", "revision": "bbb7cc0fd696eff1d6ac1faa68d752a66e97bf0a", "binary_sha256": "b166ee1b04bde460ee8f29617ce4841b370f1980675643507d8cc5be76b7dcf9", "task": "segment", "model": "yolo26n-seg", "dataset": "COCO val2017", "images": 512, "input_px": 640, "batch": 16, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "44331196679e823bdd0fcb076391b18a57d0e0c7564636efaff7720343e772b8", "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea", "wall_seconds": 33.11341379996156, "epoch_2_3_seconds": [5.803036400000565, 6.039675500011072], "warm_epoch_seconds": 5.921355950005818, "warm_images_per_second": 86.46668167271669, "peak_rss_bytes": 600739840, "peak_dedicated_vram_bytes": 6657441792, "train_losses": [7.483665, 7.8394775, 7.14241]},
+      {"run_id": "shared-spatial/ship-segment", "comparison": "larger-datasets", "framework": "montgomery", "build": "ship", "revision": "f453a19064d7d6078b2017da9b37c6e7152c2057", "binary_sha256": "5685898788b08e403c3b7cc67ae03a651d319f9a17661242d4d26b0dd11cb12e", "task": "segment", "model": "yolo26n-seg", "dataset": "COCO val2017", "images": 512, "input_px": 640, "batch": 16, "epochs": 3, "workers": 4, "seed": 0, "dataset_fingerprint": "44331196679e823bdd0fcb076391b18a57d0e0c7564636efaff7720343e772b8", "weights_sha256": "6959a1f194699baced519f16dc2fe602d075b64fe26bbbf54dbb2cf7478e39ea", "wall_seconds": 27.163324199966155, "epoch_2_3_seconds": [5.433336100017186, 6.193628199980594], "warm_epoch_seconds": 5.81348214999889, "warm_images_per_second": 88.07113994494638, "peak_rss_bytes": 728621056, "peak_dedicated_vram_bytes": 6559936512, "train_losses": [7.409512, 7.7101135, 7.0113845]}
     ],
     "inference_trials": [
       {"run_id": "baseline/inference-classify/1", "comparison": "experiment", "framework": "montgomery", "build": "baseline", "revision": "a741c285912914b18f2e89f6aed0e67d6460fd32", "model": "yolov8n-cls", "task": "classify", "input_px": 224, "batch": 1, "dataset": "COCO8", "images": 8, "load_ms": 235.1599, "priming_ms": [986.6741, 2.9945000000000004, 2.2895, 2.1525, 2.2265, 2.1269, 2.1426000000000003, 2.1809], "measured_ms": [2.2892, 2.1047000000000002, 2.1134, 2.0833000000000004, 2.1085000000000003, 2.0828, 2.1218, 2.4499999999999997, 2.367, 2.1891, 2.1813000000000002, 2.1031999999999997, 2.1075, 2.1075, 2.1022, 2.1137], "output_counts": [5, 5, 5, 5, 5, 5, 5, 5]},

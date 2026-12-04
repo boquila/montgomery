@@ -1839,7 +1839,7 @@ pub(crate) struct DepthMapCpu {
 /// Mirrors Ultralytics' `DepthPredictor.postprocess`: bilinearly upsample the map to the
 /// letterboxed canvas (`align_corners = false`, the `scale_masks` default), crop the padding,
 /// and bilinearly resize to the source image. Unlike semantic segmentation there is no class
-/// reduction â€” floats pass through untouched.
+/// reduction — floats pass through untouched.
 fn source_depth_map(
     depth: &DepthMapCpu,
     canvas_width: usize,
@@ -3360,7 +3360,7 @@ pub fn annotate_semantic(image: &DynamicImage, mask: &SemanticMask) -> DynamicIm
 ///
 /// Nearer pixels map toward yellow and farther pixels toward dark purple: the map's own
 /// minimum maps to `t = 1` and its maximum to `t = 0` (a flat map renders uniform yellow;
-/// non-finite pixels render black). The source image is not blended in â€” depth carries no
+/// non-finite pixels render black). The source image is not blended in — depth carries no
 /// class identity to overlay.
 pub fn annotate_depth(map: &DepthMap) -> DynamicImage {
     let stats = map.stats();

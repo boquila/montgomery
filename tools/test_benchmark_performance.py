@@ -1,5 +1,6 @@
 import csv
 import json
+import statistics
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,18 @@ import plot_training_comparison
 
 
 class PerformanceReportTests(unittest.TestCase):
+    def test_batch_inference_table_matches_the_recorded_passes(self):
+        docs = benchmark.ROOT / "docs"
+        scaling = json.loads((docs / "performance-comparison.json").read_bytes())["scaling"]
+        report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
+        self.assertIn(benchmark.batch_inference_section(scaling).strip(), report)
+        self.assertIn(benchmark.cpu_latency_section(scaling).strip(), report)
+        for row in scaling["batch_inference"]["rows"]:
+            rate = 1000 * row["source_images"] / statistics.median(row["pass_ms"])
+            self.assertAlmostEqual(row["images_per_second"], rate)
+            self.assertGreater(row["peak_rss_bytes"], 0)
+            self.assertGreater(row["peak_vram_bytes"], 0)
+
     def test_larger_dataset_table_uses_separate_memory_runs(self):
         workload = dict(model="yolo26n", dataset="COCO", training_images=2048, input_px=640, batch=32, task="detect")
         common = dict(comparison="larger-datasets", model="yolo26n", dataset="COCO", images=2048, input_px=640, batch=32)

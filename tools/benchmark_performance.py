@@ -179,6 +179,45 @@ def larger_training_section(measurements):
     return "\n".join(lines)
 
 
+def batch_inference_section(scaling):
+    if "batch_inference" not in scaling:
+        return ""
+    rows = scaling["batch_inference"]["rows"]
+    indexed = {(r["model"], r["batch"], r["framework"]): r for r in rows}
+    lines = [
+        "### Batch throughput",
+        "",
+        "Both frameworks processed the same eight predecoded 640 × 480 COCO val2017 photos and returned boxes and "
+        "source-resolution masks for segmentation to CPU memory. Throughput uses the median of three warm passes. "
+        "Peak memory includes startup.",
+        "",
+        "| Model | Batch | Montgomery img/s | Ultralytics img/s | Montgomery RAM / VRAM | Ultralytics RAM / VRAM |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for model, batch in sorted({(r["model"], r["batch"]) for r in rows}):
+        pair = [indexed[model, batch, engine] for engine in ("montgomery", "ultralytics")]
+        rate = [f"{r['images_per_second']:.1f}" for r in pair]
+        memory = [f"{r['peak_rss_bytes'] / 2**30:.2f} / {r['peak_vram_bytes'] / 2**30:.2f} GiB" for r in pair]
+        lines.append("| " + " | ".join([f"`{model}`", str(batch), *rate, *memory]) + " |")
+    return "\n".join(lines) + "\n\n"
+
+
+def cpu_latency_section(scaling):
+    if "cpu_inference" not in scaling:
+        return ""
+    data = scaling["cpu_inference"]
+    lines = [
+        "### CPU inference", "",
+        f"Batch 1 on {data['processor']}. Median of six warm predictions per model on the same three COCO8 photos.", "",
+        "| Model | Montgomery (Burn Flex) | Ultralytics (PyTorch CPU) |",
+        "| --- | ---: | ---: |",
+    ]
+    for model, runs in data["models"].items():
+        medians = [statistics.median(runs[engine]["measured_ms"]) for engine in ("montgomery", "ultralytics")]
+        lines.append(f"| `{model}` | {medians[0]:.2f} ms | {medians[1]:.2f} ms |")
+    return "\n".join(lines) + "\n\n"
+
+
 def publish(directory):
     train = json.loads((directory / "training.json").read_text(encoding="utf-8"))
     infer = json.loads((directory / "inference.json").read_text(encoding="utf-8"))
@@ -215,7 +254,7 @@ def publish(directory):
     scaling = json.loads((ROOT / "docs/performance-comparison.json").read_text(encoding="utf-8"))["scaling"]
     report = f"""# Montgomery vs Ultralytics
 
-Montgomery uses Burn with WGPU. Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The batch-2 and inference benchmarks ran on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
+On GPU, Montgomery uses Burn with WGPU and Ultralytics uses PyTorch with CUDA. All workloads use FP32 tensors. The GPU charts use {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}).
 
 [Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json). Each CSV row identifies the build used for that trial.
 
@@ -237,15 +276,17 @@ Three epochs at batch 2 with four workers, including startup and resumable check
 
 ## Inference
 
+{batch_inference_section(scaling)}### Single-image GPU latency
+
 Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14. Object counts matched on {matched}/{counted} detection and instance segmentation model/image pairs.
 
 ![Montgomery vs Ultralytics predicting on the same images, one at a time, with matching models, input sizes and GPU. Median and p95 latency in milliseconds, load plus first prediction in seconds.](assets/inference-latency.png)
 
 ![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
 
-Batch-2 training and inference memory peaks come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
+Memory peaks in the charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
 
-Batch-2 and inference builds · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
+{cpu_latency_section(scaling)}Batch-2 training and batch-1 chart builds · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
 
 Rerun batch-2 training and inference with `uv run --locked --project tools tools/benchmark_performance.py`.
 """

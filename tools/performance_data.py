@@ -79,6 +79,29 @@ def plot_rows(data):
     for trial in scaling["inference_memory_trials"]:
         yield dict(trial, gpu=gpu, operation="inference", measurement="memory")
 
+    if comparison := scaling.get("batch_inference"):
+        for trial in comparison["rows"]:
+            model, engine, batch = trial["model"], trial["framework"], trial["batch"]
+            yield dict(comparison="batch-inference", measurement="throughput", operation="inference",
+                       run_id=f"batch-inference/{model}/{engine}/b{batch}", framework=engine,
+                       revision=comparison["software"][engine]["revision"],
+                       binary_sha256=comparison["software"][engine].get("binary_sha256"), gpu=gpu,
+                       task="segment" if model.endswith("-seg") else "detect", model=model,
+                       dataset="COCO val2017", images=trial["source_images"], input_px=max(trial["input"]), batch=batch,
+                       warm_images_per_second=trial["images_per_second"], peak_rss_bytes=trial["peak_rss_bytes"],
+                       peak_dedicated_vram_bytes=trial["peak_vram_bytes"])
+
+    if comparison := scaling.get("cpu_inference"):
+        for model, runs in comparison["models"].items():
+            for engine, trial in runs.items():
+                yield dict(comparison="cpu-inference", measurement="timing", operation="inference",
+                           run_id=f"cpu-inference/{model}/{engine}", framework=engine,
+                           revision=comparison["software"][engine]["revision"],
+                           binary_sha256=comparison["software"][engine].get("binary_sha256"),
+                           task="classify" if model.endswith("-cls") else "detect", model=model,
+                           dataset="COCO8", images=len(comparison["inputs"]), input_px=trial["input_px"], batch=1,
+                           predictions=len(trial["measured_ms"]), median_ms=statistics.median(trial["measured_ms"]))
+
 
 def write_csv(path, data):
     fields = ("comparison", "operation", "measurement", "run_id", "framework", "build", "revision", "binary_sha256",
