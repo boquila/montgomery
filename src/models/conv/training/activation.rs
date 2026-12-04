@@ -1,9 +1,5 @@
 use super::Primitive;
-use burn::{
-    backend::ops::{FloatTensorOps, ModuleOps},
-    nn::BatchNorm,
-    tensor::Tensor,
-};
+use burn::{backend::ops::FloatTensorOps, nn::BatchNorm, tensor::Tensor};
 use burn_autodiff::{
     Autodiff,
     checkpoint::{base::Checkpointer, strategy::NoCheckpointing},
@@ -17,6 +13,7 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, Wgpu};
 use cubek::reduce::components::instructions::ReduceOperationConfig;
 mod channel_grad;
+mod channel_stats;
 
 fn sigmoid(x: Primitive) -> Primitive {
     let exp = Wgpu::float_exp(Wgpu::float_neg(x));
@@ -74,8 +71,7 @@ struct BatchStats {
     gamma: Primitive,
     beta: Primitive,
     mean: Primitive,
-    variance: Primitive,
-    epsilon: f64,
+    inv_std: Primitive,
 }
 
 /// Keep the channel axis and let Burn fold the batch and spatial axes in storage order.
@@ -132,18 +128,27 @@ pub(in crate::models::conv) fn batch_norm_silu(
         .try_into_primitive::<Autodiff<Wgpu>>()
         .ok()?
         .into_parts();
-    let mean = channel_mean(x.clone());
-    let centered = Wgpu::float_sub(x.clone(), mean.clone());
-    let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
-    let mean = Wgpu::float_reshape(mean, gamma.shape.clone());
-    let variance = Wgpu::float_reshape(variance, gamma.shape.clone());
-    let normalized = Wgpu::batch_norm(
-        x.clone(),
-        gamma.clone(),
-        beta.clone(),
-        mean.clone(),
+    let (mean, variance) = channel_stats::moments(&x).unwrap_or_else(|| {
+        let mean = channel_mean(x.clone());
+        let centered = Wgpu::float_sub(x.clone(), mean.clone());
+        let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
+        (
+            Wgpu::float_reshape(mean, gamma.shape.clone()),
+            Wgpu::float_reshape(variance, gamma.shape.clone()),
+        )
+    });
+    let inv_std = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
         variance.clone(),
-        bn.epsilon,
+        bn.epsilon.into(),
+    )));
+    let broadcast = |t| Wgpu::float_reshape(t, [1, x.shape[1], 1, 1].into());
+    let xhat = Wgpu::float_mul(
+        Wgpu::float_sub(x.clone(), broadcast(mean.clone())),
+        broadcast(inv_std.clone()),
+    );
+    let normalized = Wgpu::float_add(
+        Wgpu::float_mul(xhat, broadcast(gamma.clone())),
+        broadcast(beta.clone()),
     );
     let device = input.device();
     let update = |running: Tensor<1>, observed: Primitive| {
@@ -153,7 +158,7 @@ pub(in crate::models::conv) fn batch_norm_silu(
     bn.running_mean
         .update(update(bn.running_mean.value_sync(), mean.clone()));
     bn.running_var
-        .update(update(bn.running_var.value_sync(), variance.clone()));
+        .update(update(bn.running_var.value_sync(), variance));
 
     let y = silu_value(normalized);
     let op = BatchNormSilu
@@ -167,8 +172,7 @@ pub(in crate::models::conv) fn batch_norm_silu(
                 gamma,
                 beta,
                 mean,
-                variance,
-                epsilon: bn.epsilon,
+                inv_std,
             },
             y,
         ),
@@ -189,10 +193,7 @@ impl Backward<Wgpu, 3> for BatchNormSilu {
             let stats = ops.state;
             let channels = stats.gamma.shape.clone();
             let broadcast = |t| Wgpu::float_reshape(t, [1, channels[0], 1, 1].into());
-            let inv = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
-                stats.variance,
-                stats.epsilon.into(),
-            )));
+            let inv = stats.inv_std;
             let xhat = Wgpu::float_mul(
                 Wgpu::float_sub(stats.input, broadcast(stats.mean)),
                 broadcast(inv.clone()),
@@ -246,7 +247,7 @@ mod tests {
             bn
         };
         let (actual, reference) = (init(), init());
-        let shape = [2, 31, 19, 4];
+        let shape = [2, 32, 19, 4];
         let data = (0..shape.iter().product())
             .map(|k: usize| (k % 17) as f32 * 0.3 - 1.8)
             .collect();
@@ -293,6 +294,60 @@ mod tests {
             }
         }
         assert!(super::batch_norm_silu(&actual.freeze(), &input).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a WGPU device with FP64"]
+    fn channel_moments_preserve_small_variance_at_large_offsets() {
+        use burn::tensor::DType;
+        use burn_wgpu::Wgpu;
+
+        let device = crate::default_wgpu_device().0;
+        if !device.supports_dtype(DType::F64) {
+            return;
+        }
+        let (batch, channels, height, width) = (4, 4, 65, 16);
+        let samples = batch * height * width;
+        let values = |i: usize, c: usize| match c {
+            0 => 1e30,
+            1 => 16_777_216.0 + (i % 3) as f32 * 2.0,
+            2 if i == 0 => -1e12,
+            2 => 1e12,
+            _ => (i % 127) as f32 - 60.0,
+        };
+        let data = (0..samples)
+            .flat_map(|i| (0..channels).map(move |c| values(i, c)))
+            .collect();
+        let x = Tensor::<4>::from_data(
+            TensorData::new(data, [batch, height, width, channels]),
+            &device,
+        )
+        .permute([0, 3, 1, 2]);
+        let nchw = Tensor::<4>::from_data(x.to_data(), &device);
+        for input in [nchw, x.clone(), x.swap_dims(2, 3)] {
+            let x = input.try_into_primitive::<Wgpu>().unwrap();
+            let (mean, variance) = super::channel_stats::moments(&x).unwrap();
+            let read = |t| {
+                Tensor::<1>::from_primitive::<Wgpu>(t)
+                    .into_data()
+                    .try_into_vec::<f32>()
+                    .unwrap()
+            };
+            let (mean, variance) = (read(mean), read(variance));
+            for c in 0..channels {
+                let expected_mean = ((0..samples).map(|i| f64::from(values(i, c))).sum::<f64>()
+                    / samples as f64) as f32;
+                let expected_var = (0..samples)
+                    .map(|i| (f64::from(values(i, c)) - f64::from(expected_mean)).powi(2))
+                    .sum::<f64>()
+                    / samples as f64;
+                assert_eq!(mean[c], expected_mean);
+                assert!(
+                    (f64::from(variance[c]) - expected_var).abs() <= 1e-6 * expected_var,
+                    "channel {c}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -36,19 +36,17 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
         return None;
     }
 
-    let inv = (BurnTensor::<1>::from_primitive::<Wgpu>(stats.variance.clone()) + stats.epsilon)
-        .sqrt()
-        .recip();
+    let inv = BurnTensor::<1>::from_primitive::<Wgpu>(stats.inv_std.clone());
     let inputs = [
         stats.input.clone(),
         upstream.clone(),
         stats.mean.clone(),
-        inv.clone().try_into_primitive::<Wgpu>().ok()?,
+        stats.inv_std.clone(),
         stats.gamma.clone(),
         stats.beta.clone(),
     ]
     .map(|t| t.into_ir());
-    let partial_shape = [2, groups, channels];
+    let partial_shape = [2, channels, groups];
     let grad_shape = [batch, height, width, channels];
     let partial_id = client.create_empty_handle();
     let grad_id = client.create_empty_handle();
@@ -60,7 +58,7 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
     let run = OperationFn(move |handles: &mut HandleContainer<_>| {
         let [x, dy, mean, inv, gamma, beta] = inputs
             .each_ref()
-            .map(|t| handles.get_float_tensor::<CubeBackend>(t));
+            .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
         let client = &x.client;
         let partials = CubeTensor::new_contiguous(
             client.clone(),
@@ -103,7 +101,7 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
         .try_into()
         .ok()?;
     let sums = BurnTensor::<3>::from_primitive::<Wgpu>(partials)
-        .sum_dim(1)
+        .sum_dim(2)
         .reshape([2, channels]);
     // The full parameter gradient can overflow FP32 even when its per-channel mean is finite.
     let means = (sums.clone() / samples as f64).cast(DType::F32);
@@ -126,7 +124,7 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
 }
 
 #[cube]
-fn spatial_offset(t: &Tensor<f32>, flat: usize, #[comptime] linear: bool) -> usize {
+pub(super) fn spatial_offset(t: &Tensor<f32>, flat: usize, #[comptime] linear: bool) -> usize {
     if comptime!(linear) {
         flat * t.stride(3)
     } else {
@@ -149,7 +147,8 @@ fn channel_partials(
 ) {
     let idx = ABSOLUTE_POS;
     let channels = x.shape(1);
-    let lanes = partials.shape(1) * channels;
+    let groups = partials.shape(2);
+    let lanes = groups * channels;
     if idx >= lanes {
         terminate!();
     }
@@ -176,6 +175,7 @@ fn channel_partials(
         db += f64::cast_from(grad);
         dg += f64::cast_from(norm) * f64::cast_from(grad);
     }
-    partials[idx] = db;
-    partials[lanes + idx] = dg;
+    let out = channel * groups + group;
+    partials[out] = db;
+    partials[lanes + out] = dg;
 }
