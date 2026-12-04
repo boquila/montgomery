@@ -117,7 +117,12 @@ pub(in crate::models::conv) fn batch_norm_silu(
         .into_parts();
     let gamma = bn.gamma.val();
     let beta = bn.beta.val();
-    if gamma.dtype() != input.dtype() || beta.dtype() != input.dtype() {
+    let channels = [x.shape[1]];
+    if gamma.dims() != channels
+        || beta.dims() != channels
+        || gamma.dtype() != input.dtype()
+        || beta.dtype() != input.dtype()
+    {
         return None;
     }
     let (gamma, gamma_node) = gamma
@@ -128,28 +133,28 @@ pub(in crate::models::conv) fn batch_norm_silu(
         .try_into_primitive::<Autodiff<Wgpu>>()
         .ok()?
         .into_parts();
-    let (mean, variance) = channel_stats::moments(&x).unwrap_or_else(|| {
-        let mean = channel_mean(x.clone());
-        let centered = Wgpu::float_sub(x.clone(), mean.clone());
-        let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
-        (
-            Wgpu::float_reshape(mean, gamma.shape.clone()),
-            Wgpu::float_reshape(variance, gamma.shape.clone()),
-        )
-    });
-    let inv_std = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
-        variance.clone(),
-        bn.epsilon.into(),
-    )));
-    let broadcast = |t| Wgpu::float_reshape(t, [1, x.shape[1], 1, 1].into());
-    let xhat = Wgpu::float_mul(
-        Wgpu::float_sub(x.clone(), broadcast(mean.clone())),
-        broadcast(inv_std.clone()),
-    );
-    let normalized = Wgpu::float_add(
-        Wgpu::float_mul(xhat, broadcast(gamma.clone())),
-        broadcast(beta.clone()),
-    );
+    let [mean, variance, inv_std, y] = channel_stats::forward(&x, &gamma, &beta, bn.epsilon)
+        .unwrap_or_else(|| {
+            let mean = channel_mean(x.clone());
+            let centered = Wgpu::float_sub(x.clone(), mean.clone());
+            let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
+            let mean = Wgpu::float_reshape(mean, gamma.shape.clone());
+            let variance = Wgpu::float_reshape(variance, gamma.shape.clone());
+            let inv_std = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
+                variance.clone(),
+                bn.epsilon.into(),
+            )));
+            let broadcast = |t| Wgpu::float_reshape(t, [1, x.shape[1], 1, 1].into());
+            let xhat = Wgpu::float_mul(
+                Wgpu::float_sub(x.clone(), broadcast(mean.clone())),
+                broadcast(inv_std.clone()),
+            );
+            let normalized = Wgpu::float_add(
+                Wgpu::float_mul(xhat, broadcast(gamma.clone())),
+                broadcast(beta.clone()),
+            );
+            [mean, variance, inv_std, silu_value(normalized)]
+        });
     let device = input.device();
     let update = |running: Tensor<1>, observed: Primitive| {
         let observed = Tensor::<1>::from_primitive::<Wgpu>(observed).autodiff();
@@ -160,7 +165,6 @@ pub(in crate::models::conv) fn batch_norm_silu(
     bn.running_var
         .update(update(bn.running_var.value_sync(), variance));
 
-    let y = silu_value(normalized);
     let op = BatchNormSilu
         .prepare::<NoCheckpointing>([x_node, gamma_node, beta_node])
         .compute_bound()
@@ -247,26 +251,30 @@ mod tests {
             bn
         };
         let (actual, reference) = (init(), init());
-        let shape = [2, 32, 19, 4];
+        let shape = [2, 34, 32, 4];
         let data = (0..shape.iter().product())
             .map(|k: usize| (k % 17) as f32 * 0.3 - 1.8)
             .collect();
         let input =
-            Tensor::<4>::from_data(TensorData::new(data, shape), &device).permute([0, 3, 2, 1]);
+            Tensor::<4>::from_data(TensorData::new(data, shape), &device).permute([0, 3, 1, 2]);
+        let nchw = Tensor::<4>::from_data(input.to_data(), &device);
         let tolerance = Tolerance::rel_abs(1e-4, 1e-4);
         // The small crop exercises the backward path also used on devices without FP64.
-        for (shift, input) in [
-            (4.0, input.clone()),
-            (-1.0, input.clone().slice_dim(2, 1..6)),
+        for sample in [
+            nchw,
+            input.clone(),
+            input.clone().swap_dims(2, 3).slice_dim(3, 1..33),
+            input.clone().slice_dim(2, 1..34).slice_dim(3, 1..32),
+            input.clone().slice_dim(2, 1..6),
         ] {
-            let x = (input.clone() + shift).require_grad();
+            let x = sample.clone().require_grad();
             let x_ref = x.clone().detach().require_grad();
             let y = super::batch_norm_silu(&actual, &x).unwrap();
             let y_ref = silu(reference.forward(x_ref.clone()));
             y.to_data()
                 .assert_approx_eq::<f32>(&y_ref.to_data(), tolerance);
-            let grad = (y * input.clone()).sum().backward();
-            let grad_ref = (y_ref * input.clone()).sum().backward();
+            let grad = (y * sample.clone()).sum().backward();
+            let grad_ref = (y_ref * sample).sum().backward();
             x.grad(&grad)
                 .unwrap()
                 .to_data()
@@ -294,6 +302,8 @@ mod tests {
             }
         }
         assert!(super::batch_norm_silu(&actual.freeze(), &input).is_none());
+        let wrong_channels = BatchNormConfig::new(1).init(&device);
+        assert!(super::batch_norm_silu(&wrong_channels, &input).is_none());
     }
 
     #[test]
@@ -326,7 +336,11 @@ mod tests {
         let nchw = Tensor::<4>::from_data(x.to_data(), &device);
         for input in [nchw, x.clone(), x.swap_dims(2, 3)] {
             let x = input.try_into_primitive::<Wgpu>().unwrap();
-            let (mean, variance) = super::channel_stats::moments(&x).unwrap();
+            let parameter = Tensor::<1>::ones([channels], &device)
+                .try_into_primitive::<Wgpu>()
+                .unwrap();
+            let [mean, variance, _, _] =
+                super::channel_stats::forward(&x, &parameter, &parameter, 1e-3).unwrap();
             let read = |t| {
                 Tensor::<1>::from_primitive::<Wgpu>(t)
                     .into_data()

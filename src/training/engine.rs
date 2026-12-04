@@ -234,23 +234,6 @@ impl Trainer {
                 }
                 let output_deferred = std::mem::take(&mut output.deferred);
                 let backward_loss = output.backward_loss(group_len);
-                let backward_started = Instant::now();
-                let gradients = GradientsParams::from_grads(backward_loss.backward(), &model);
-                if profile {
-                    device
-                        .sync()
-                        .map_err(|error| EngineError(error.to_string()))?;
-                    backward_time += backward_started.elapsed();
-                }
-                group_device = Some(device);
-                if gradients.is_empty() {
-                    return Err(EngineError("loss produced no model gradients".into()));
-                }
-                if group_len == 1 {
-                    direct_gradients = Some(gradients);
-                } else {
-                    accumulator.accumulate(&model, gradients);
-                }
                 let event_index = events.len();
                 events.push(StepEvent {
                     epoch: self.state.epoch,
@@ -276,17 +259,34 @@ impl Trainer {
                         deferred.push(diagnostic);
                     }
                 }
+                // Read the group losses while the final backward pass is still unqueued.
+                // A failed group cannot update the optimizer, scheduler, or EMA.
+                if batch_index + 1 == group_end {
+                    resolve_deferred_totals(
+                        self.state.epoch,
+                        &mut deferred_totals,
+                        &mut events,
+                        &mut loss_sum,
+                    )?;
+                }
+                let backward_started = Instant::now();
+                let gradients = GradientsParams::from_grads(backward_loss.backward(), &model);
+                if profile {
+                    device
+                        .sync()
+                        .map_err(|error| EngineError(error.to_string()))?;
+                    backward_time += backward_started.elapsed();
+                }
+                group_device = Some(device);
+                if gradients.is_empty() {
+                    return Err(EngineError("loss produced no model gradients".into()));
+                }
+                if group_len == 1 {
+                    direct_gradients = Some(gradients);
+                } else {
+                    accumulator.accumulate(&model, gradients);
+                }
             }
-            // A detached total is still a safety guard, not merely reporting data. Resolve every
-            // total at the optimizer boundary so a non-finite loss can never update model or EMA
-            // state. Named component diagnostics remain chunked because the finite total already
-            // covers the connected objective.
-            resolve_deferred_totals(
-                self.state.epoch,
-                &mut deferred_totals,
-                &mut events,
-                &mut loss_sum,
-            )?;
             let lr = self.scheduler.step();
             let optimizer_started = Instant::now();
             let gradients = direct_gradients.unwrap_or_else(|| accumulator.grads());
@@ -568,19 +568,21 @@ mod tests {
             linear: Linear,
         }
         impl TrainableTask for Probe {
-            type Batch = Rc<usize>;
+            type Batch = Rc<f32>;
             fn forward_loss(
                 &self,
                 batch: &Self::Batch,
                 _: LossContext,
             ) -> Result<LossOutput, String> {
-                let total = self.linear.weight.val().sum() * **batch as f32;
+                let total = self.linear.weight.val().sum() * **batch;
                 Ok(LossOutput {
-                    total_value: total.clone().into_scalar::<f32>(),
+                    total_value: f32::NAN,
+                    deferred: vec![crate::training::loss::common::DeferredScalar::total(
+                        total.clone(),
+                    )],
                     total,
                     finite: true,
                     backward_multiplier: None,
-                    deferred: vec![],
                     components: Default::default(),
                     targets: 0,
                     foreground: 0,
@@ -589,18 +591,23 @@ mod tests {
         }
         struct Source {
             remaining: usize,
-            previous: Weak<usize>,
+            previous: Weak<f32>,
+            non_finite: bool,
         }
-        impl EpochBatchSource<Rc<usize>> for Source {
+        impl EpochBatchSource<Rc<f32>> for Source {
             fn batch_count(&self) -> usize {
                 4
             }
-            fn next_batch(&mut self) -> Result<Option<Rc<usize>>, String> {
+            fn next_batch(&mut self) -> Result<Option<Rc<f32>>, String> {
                 assert!(self.previous.upgrade().is_none());
                 if self.remaining == 0 {
                     return Ok(None);
                 }
-                let batch = Rc::new(self.remaining);
+                let batch = Rc::new(if self.non_finite && self.remaining == 2 {
+                    f32::NAN
+                } else {
+                    self.remaining as f32
+                });
                 self.remaining -= 1;
                 self.previous = Rc::downgrade(&batch);
                 Ok(Some(batch))
@@ -615,25 +622,38 @@ mod tests {
             "montgomery-accumulation-{}-{nonce}",
             std::process::id()
         ));
-        for (available, micro, updates) in [(4, 4, 2), (3, 3, 1), (2, 0, 0)] {
+        for (available, non_finite, micro, updates) in [
+            (4, false, 4, 2),
+            (3, false, 3, 1),
+            (2, false, 0, 0),
+            (4, true, 0, 0),
+        ] {
             let mut config = TrainingConfig::yolox(spec.clone(), "data.yaml".into(), root.clone());
             config.accumulation = 3;
-            let mut trainer = Trainer::create(config, &format!("stream-{available}"), 4).unwrap();
+            let mut trainer =
+                Trainer::create(config, &format!("stream-{available}-{non_finite}"), 4).unwrap();
             let model = Probe {
                 linear: LinearConfig::new(1, 1).init(&burn::tensor::Device::flex().autodiff()),
             };
             let mut source = Source {
                 remaining: available,
                 previous: Weak::new(),
+                non_finite,
             };
+            let mut ema = crate::training::ema::EmaState::new(0.9999).unwrap();
             let result = trainer.train_epoch(
                 model,
                 SgdConfig::new().init(),
                 &mut source,
                 false,
-                |_, _| Ok(()),
+                |_, _| {
+                    ema.next_decay();
+                    Ok(())
+                },
             );
-            assert_eq!(result.is_ok(), available == 4);
+            assert_eq!(result.is_ok(), available == 4 && !non_finite);
+            assert_eq!(ema.updates, updates);
+            assert_eq!(trainer.scheduler.next_step, updates);
             assert_eq!(
                 (trainer.state.micro_step, trainer.state.optimizer_step),
                 (micro, updates)

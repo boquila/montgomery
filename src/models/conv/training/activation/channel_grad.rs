@@ -1,9 +1,12 @@
-use super::{BatchStats, Primitive};
+use super::{
+    BatchStats, Primitive,
+    channel_stats::{LANES, empty, pixel, spatial_offset, workgroup_sum},
+};
 use burn::tensor::{DType, Tensor as BurnTensor};
 use burn_fusion::custom::{
     CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
 };
-use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
+use burn_wgpu::{CubeBackend, Wgpu};
 use cubecl::prelude::*;
 
 const TILE: usize = 32;
@@ -36,7 +39,6 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
         return None;
     }
 
-    let inv = BurnTensor::<1>::from_primitive::<Wgpu>(stats.inv_std.clone());
     let inputs = [
         stats.input.clone(),
         upstream.clone(),
@@ -48,11 +50,11 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
     .map(|t| t.into_ir());
     let partial_shape = [2, channels, groups];
     let grad_shape = [batch, height, width, channels];
-    let partial_id = client.create_empty_handle();
-    let grad_id = client.create_empty_handle();
+    let ids = std::array::from_fn::<_, 3, _>(|_| client.create_empty_handle());
     let outputs = [
-        TensorIr::uninit(partial_id, partial_shape.into(), DType::F64),
-        TensorIr::uninit(grad_id, grad_shape.into(), DType::F32),
+        TensorIr::uninit(ids[0], stats.input.shape.clone(), DType::F32),
+        TensorIr::uninit(ids[1], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[2], [channels].into(), DType::F32),
     ];
     let op = CustomOpIr::new("montgomery::batch_norm_silu_grad", &inputs, &outputs);
     let run = OperationFn(move |handles: &mut HandleContainer<_>| {
@@ -60,76 +62,113 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
             .each_ref()
             .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
         let client = &x.client;
-        let partials = CubeTensor::new_contiguous(
-            client.clone(),
-            x.device.clone(),
-            partial_shape.into(),
-            client.empty(partial_bytes),
-            DType::F64,
-        );
-        let dz = CubeTensor::new_contiguous(
-            client.clone(),
-            x.device.clone(),
-            grad_shape.into(),
-            client.empty(grad_bytes),
-            DType::F32,
-        );
+        let partials = empty(&x, partial_shape, DType::F64);
+        let dz = empty(&x, grad_shape, DType::F32);
         let linear = [&x, &dy]
             .iter()
             .all(|t| t.meta.strides()[2] == width * t.meta.strides()[3]);
-        let dim = CubeDim::new_1d(128);
+        let dim = CubeDim::new_1d(LANES as u32);
         channel_partials::launch(
             client,
             cubecl::calculate_cube_count_elemwise(client, lanes, dim),
             dim,
             x.clone().into_tensor_arg(),
             dy.into_tensor_arg(),
-            mean.into_tensor_arg(),
-            inv.into_tensor_arg(),
-            gamma.into_tensor_arg(),
+            mean.clone().into_tensor_arg(),
+            inv.clone().into_tensor_arg(),
+            gamma.clone().into_tensor_arg(),
             beta.into_tensor_arg(),
             partials.clone().into_tensor_arg(),
             dz.clone().into_tensor_arg(),
             linear,
         );
-        handles.register_float_tensor::<CubeBackend>(&partial_id, partials);
-        handles.register_float_tensor::<CubeBackend>(&grad_id, dz);
+        let means = empty(&x, [2, channels], DType::F32);
+        let dg = empty(&x, [channels], DType::F32);
+        let db = empty(&x, [channels], DType::F32);
+        finish_partials::launch(
+            client,
+            cubecl::calculate_cube_count_elemwise(client, channels * LANES, dim),
+            dim,
+            partials.into_tensor_arg(),
+            means.clone().into_tensor_arg(),
+            dg.clone().into_tensor_arg(),
+            db.clone().into_tensor_arg(),
+            samples as f64,
+        );
+        input_grad::launch(
+            client,
+            cubecl::calculate_cube_count_elemwise(client, samples * channels, dim),
+            dim,
+            x.clone().into_tensor_arg(),
+            mean.into_tensor_arg(),
+            inv.into_tensor_arg(),
+            gamma.into_tensor_arg(),
+            means.into_tensor_arg(),
+            dz.clone().into_tensor_arg(),
+        );
+        let dx = burn_cubecl::ops::permute(dz, &[0, 3, 1, 2]);
+        for (id, value) in ids.iter().zip([dx, dg, db]) {
+            handles.register_float_tensor::<CubeBackend>(id, value);
+        }
         Ok(())
     });
-    let [partials, dz] = client
+    client
         .register(StreamId::current(), OperationIr::Custom(op), run)
         .try_into()
-        .ok()?;
-    let sums = BurnTensor::<3>::from_primitive::<Wgpu>(partials)
-        .sum_dim(2)
-        .reshape([2, channels]);
-    // The full parameter gradient can overflow FP32 even when its per-channel mean is finite.
-    let means = (sums.clone() / samples as f64).cast(DType::F32);
-    let shape = [1, channels, 1, 1];
-    let mean_dz = means.clone().slice_dim(0, 0..1).reshape(shape);
-    let mean_dz_norm = means.slice_dim(0, 1..2).reshape(shape);
-    let mean = BurnTensor::<1>::from_primitive::<Wgpu>(stats.mean.clone());
-    let gamma = BurnTensor::<1>::from_primitive::<Wgpu>(stats.gamma.clone());
-    let normalized = (x - mean.reshape(shape)) * inv.clone().reshape(shape);
-    let dz = BurnTensor::<4>::from_primitive::<Wgpu>(dz).permute([0, 3, 1, 2]);
-    let dx = (gamma * inv).reshape(shape) * (dz - mean_dz - normalized * mean_dz_norm);
-    let sums = sums.cast(DType::F32);
-    let dg = sums.clone().slice_dim(0, 1..2).reshape([channels]);
-    let db = sums.slice_dim(0, 0..1).reshape([channels]);
-    Some([
-        dx.try_into_primitive::<Wgpu>().ok()?,
-        dg.try_into_primitive::<Wgpu>().ok()?,
-        db.try_into_primitive::<Wgpu>().ok()?,
-    ])
+        .ok()
 }
 
-#[cube]
-pub(super) fn spatial_offset(t: &Tensor<f32>, flat: usize, #[comptime] linear: bool) -> usize {
-    if comptime!(linear) {
-        flat * t.stride(3)
-    } else {
-        (flat / t.shape(3)) * t.stride(2) + (flat % t.shape(3)) * t.stride(3)
+#[cube(launch)]
+fn finish_partials(
+    partials: &Tensor<f64>,
+    means: &mut Tensor<f32>,
+    dg: &mut Tensor<f32>,
+    db: &mut Tensor<f32>,
+    samples: f64,
+) {
+    let c = CUBE_POS;
+    let channels = partials.shape(1);
+    if c >= channels {
+        terminate!();
     }
+    let groups = partials.shape(2);
+    let mut group = UNIT_POS as usize;
+    let mut bias = 0.0f64;
+    let mut scale = 0.0f64;
+    while group < groups {
+        bias += partials[c * groups + group];
+        scale += partials[(channels + c) * groups + group];
+        group += LANES;
+    }
+    let bias = workgroup_sum(bias);
+    let scale = workgroup_sum(scale);
+    if UNIT_POS == 0 {
+        // Divide before narrowing. A finite mean may have an overflowing FP32 sum.
+        means[c] = f32::cast_from(bias / samples);
+        means[channels + c] = f32::cast_from(scale / samples);
+        dg[c] = f32::cast_from(scale);
+        db[c] = f32::cast_from(bias);
+    }
+}
+
+#[cube(launch)]
+fn input_grad(
+    x: &Tensor<f32>,
+    mean: &Tensor<f32>,
+    inv: &Tensor<f32>,
+    gamma: &Tensor<f32>,
+    means: &Tensor<f32>,
+    dz: &mut Tensor<f32>,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= dz.len() {
+        terminate!();
+    }
+    let (c, offset) = pixel(x, pos, true);
+    let scale = inv[c * inv.stride(0)];
+    let norm = (x[offset] - mean[c * mean.stride(0)]) * scale;
+    dz[pos] =
+        (gamma[c * gamma.stride(0)] * scale) * (dz[pos] - means[c] - norm * means[x.shape(1) + c]);
 }
 
 #[cube(launch)]

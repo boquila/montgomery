@@ -1,4 +1,4 @@
-use super::{Primitive, channel_grad::spatial_offset};
+use super::Primitive;
 use burn::tensor::{DType, Tensor as BurnTensor};
 use burn_fusion::custom::{
     CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
@@ -6,10 +6,15 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
 use cubecl::prelude::*;
 
-const LANES: usize = 128;
+pub(super) const LANES: usize = 128;
 
-/// Read each activation once. Only the tile means and variances need a second reduction.
-pub(super) fn moments(x: &Primitive) -> Option<(Primitive, Primitive)> {
+/// Reduce tile statistics in FP64, then normalize and apply SiLU in one pass.
+pub(super) fn forward(
+    x: &Primitive,
+    gamma: &Primitive,
+    beta: &Primitive,
+    epsilon: f64,
+) -> Option<[Primitive; 4]> {
     let [batch, channels, height, width] = x.shape.dims();
     let spatial = height.checked_mul(width)?;
     let samples = batch.checked_mul(spatial)?;
@@ -28,35 +33,32 @@ pub(super) fn moments(x: &Primitive) -> Option<(Primitive, Primitive)> {
         .checked_mul(channels)?
         .checked_mul(2 * size_of::<f64>())?;
     let client = &x.client;
-    if bytes as u64
-        > client
-            .device()
-            .client()
-            .properties()
-            .memory
-            .max_page_size
-            .min(u32::MAX as u64)
-    {
+    let elements = samples.checked_mul(channels)?;
+    let limit = client
+        .device()
+        .client()
+        .properties()
+        .memory
+        .max_page_size
+        .min(u32::MAX as u64);
+    if bytes.max(elements.checked_mul(size_of::<f32>())?) as u64 > limit {
         return None;
     }
-    let ids = [client.create_empty_handle(), client.create_empty_handle()];
-    let input = x.clone().into_ir();
-    let outputs = ids.map(|id| TensorIr::uninit(id, [channels].into(), DType::F32));
-    let op = CustomOpIr::new(
-        "montgomery::channel_moments",
-        std::slice::from_ref(&input),
-        &outputs,
-    );
+    let ids = std::array::from_fn::<_, 4, _>(|_| client.create_empty_handle());
+    let inputs = [x, gamma, beta].map(|t| t.clone().into_ir());
+    let outputs = [
+        TensorIr::uninit(ids[0], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[1], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[2], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[3], x.shape.clone(), DType::F32),
+    ];
+    let op = CustomOpIr::new("montgomery::batch_norm_silu", &inputs, &outputs);
     let run = OperationFn(move |handles: &mut HandleContainer<_>| {
-        let x = burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(&input));
+        let [x, gamma, beta] = inputs
+            .each_ref()
+            .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
         let client = &x.client;
-        let partials = CubeTensor::new_contiguous(
-            client.clone(),
-            x.device.clone(),
-            shape.into(),
-            client.empty(bytes),
-            DType::F64,
-        );
+        let partials = empty(&x, shape, DType::F64);
         let dim = CubeDim::new_1d(LANES as u32);
         tile_moments::launch(
             client,
@@ -68,15 +70,7 @@ pub(super) fn moments(x: &Primitive) -> Option<(Primitive, Primitive)> {
             x.meta.strides()[1] == 1,
             x.meta.strides()[2] == width * x.meta.strides()[3],
         );
-        let [mean, variance] = ids.map(|_| {
-            CubeTensor::new_contiguous(
-                client.clone(),
-                x.device.clone(),
-                [channels].into(),
-                client.empty(channels * size_of::<f32>()),
-                DType::F32,
-            )
-        });
+        let [mean, variance, inv] = std::array::from_fn(|_| empty(&x, [channels], DType::F32));
         finish_moments::launch(
             client,
             cubecl::calculate_cube_count_elemwise(client, channels * LANES, dim),
@@ -84,26 +78,118 @@ pub(super) fn moments(x: &Primitive) -> Option<(Primitive, Primitive)> {
             partials.into_tensor_arg(),
             mean.clone().into_tensor_arg(),
             variance.clone().into_tensor_arg(),
+            inv.clone().into_tensor_arg(),
+            epsilon as f32,
         );
-        handles.register_float_tensor::<CubeBackend>(&ids[0], mean);
-        handles.register_float_tensor::<CubeBackend>(&ids[1], variance);
+        let channels_last = x.meta.strides()[1] == 1;
+        let y = empty(
+            &x,
+            if channels_last {
+                [batch, height, width, channels]
+            } else {
+                [batch, channels, height, width]
+            },
+            DType::F32,
+        );
+        normalize_silu::launch(
+            client,
+            cubecl::calculate_cube_count_elemwise(client, elements, dim),
+            dim,
+            x.clone().into_tensor_arg(),
+            mean.clone().into_tensor_arg(),
+            inv.clone().into_tensor_arg(),
+            gamma.into_tensor_arg(),
+            beta.into_tensor_arg(),
+            y.clone().into_tensor_arg(),
+            channels_last,
+        );
+        let y = if channels_last {
+            burn_cubecl::ops::permute_nhwc_to_nchw(y)
+        } else {
+            y
+        };
+        for (id, value) in ids.iter().zip([mean, variance, inv, y]) {
+            handles.register_float_tensor::<CubeBackend>(id, value);
+        }
         Ok(())
     });
-    let [mean, variance] = client
+    client
         .register(StreamId::current(), OperationIr::Custom(op), run)
         .try_into()
-        .ok()?;
-    Some((mean, variance))
+        .ok()
+}
+
+pub(super) fn empty<const D: usize>(x: &CubeTensor, shape: [usize; D], dtype: DType) -> CubeTensor {
+    CubeTensor::new_contiguous(
+        x.client.clone(),
+        x.device.clone(),
+        shape.into(),
+        x.client
+            .empty(shape.iter().product::<usize>() * dtype.size()),
+        dtype,
+    )
 }
 
 #[cube]
-fn workgroup_sum(value: f64) -> f64 {
+pub(super) fn spatial_offset(t: &Tensor<f32>, flat: usize, #[comptime] linear: bool) -> usize {
+    if comptime!(linear) {
+        flat * t.stride(3)
+    } else {
+        (flat / t.shape(3)) * t.stride(2) + (flat % t.shape(3)) * t.stride(3)
+    }
+}
+
+#[cube]
+pub(super) fn pixel(
+    x: &Tensor<f32>,
+    pos: usize,
+    #[comptime] channels_last: bool,
+) -> (usize, usize) {
+    let spatial = x.shape(2) * x.shape(3);
+    let channels = x.shape(1);
+    let n = pos / (channels * spatial);
+    let (c, flat) = if comptime!(channels_last) {
+        (pos % channels, pos / channels % spatial)
+    } else {
+        (pos / spatial % channels, pos % spatial)
+    };
+    (
+        c,
+        n * x.stride(0)
+            + c * x.stride(1)
+            + flat / x.shape(3) * x.stride(2)
+            + flat % x.shape(3) * x.stride(3),
+    )
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn normalize_silu(
+    x: &Tensor<f32>,
+    mean: &Tensor<f32>,
+    inv: &Tensor<f32>,
+    gamma: &Tensor<f32>,
+    beta: &Tensor<f32>,
+    y: &mut Tensor<f32>,
+    #[comptime] channels_last: bool,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= y.len() {
+        terminate!();
+    }
+    let (c, offset) = pixel(x, pos, channels_last);
+    let z = (x[offset] - mean[c]) * inv[c] * gamma[c * gamma.stride(0)] + beta[c * beta.stride(0)];
+    y[pos] = z * (1.0 / (1.0 + f32::exp(-z)));
+}
+
+#[cube]
+pub(super) fn workgroup_sum(value: f64) -> f64 {
     let lane = UNIT_POS as usize;
     let mut shared = Shared::<[f64]>::new_slice(LANES);
     shared[lane] = value;
     sync_cube();
     #[unroll]
-    for level in 0..7usize {
+    for level in 0..comptime!(LANES.ilog2() as usize) {
         let half = LANES >> (level + 1);
         if lane < half {
             let left = shared[lane];
@@ -118,7 +204,13 @@ fn workgroup_sum(value: f64) -> f64 {
 }
 
 #[cube(launch)]
-fn finish_moments(partials: &Tensor<f64>, mean: &mut Tensor<f32>, variance: &mut Tensor<f32>) {
+fn finish_moments(
+    partials: &Tensor<f64>,
+    mean: &mut Tensor<f32>,
+    variance: &mut Tensor<f32>,
+    inv: &mut Tensor<f32>,
+    epsilon: f32,
+) {
     let channel = CUBE_POS;
     let channels = mean.len();
     if channel >= channels {
@@ -145,6 +237,7 @@ fn finish_moments(partials: &Tensor<f64>, mean: &mut Tensor<f32>, variance: &mut
     if UNIT_POS == 0 {
         mean[channel] = center;
         variance[channel] = var;
+        inv[channel] = 1.0 / f32::sqrt(var + epsilon);
     }
 }
 
