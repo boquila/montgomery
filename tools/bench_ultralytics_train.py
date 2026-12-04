@@ -12,10 +12,6 @@ import json
 import time
 from pathlib import Path
 
-import torch
-from ultralytics import YOLO, __version__ as ultralytics_version
-
-
 def no_validation_trainer(base_trainer: type) -> type:
     """Keep the benchmark's no-validation contract despite forced final-epoch validation.
 
@@ -36,6 +32,9 @@ def no_validation_trainer(base_trainer: type) -> type:
 
 
 def main() -> None:
+    import torch
+    from ultralytics import YOLO, __version__ as ultralytics_version
+
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("dataset", type=Path)
@@ -47,6 +46,7 @@ def main() -> None:
     parser.add_argument("--imgsz", type=int, required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--val", action="store_true")
     parser.add_argument("--plots", action="store_true")
     parser.add_argument("--save-period", type=int, default=1)
@@ -70,7 +70,7 @@ def main() -> None:
         device=0,
         workers=args.workers,
         optimizer="AdamW",
-        lr0=0.001,
+        lr0=args.learning_rate,
         lrf=0.05,
         momentum=0.9,
         weight_decay=0.0005,
@@ -112,6 +112,7 @@ def main() -> None:
                 "imgsz": args.imgsz,
                 "workers": args.workers,
                 "seed": args.seed,
+                "initial_lr": model.trainer.args.lr0,
                 "amp": bool(model.trainer.amp),
                 "float32_matmul_precision": torch.get_float32_matmul_precision(),
                 "cudnn_conv_fp32_precision": torch.backends.cudnn.conv.fp32_precision,

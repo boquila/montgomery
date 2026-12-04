@@ -117,6 +117,7 @@ a fresh run from a Burnpack, including one exported by an earlier run. Montgomer
 omitted training-only heads. Fine-tuning transfers compatible output weights and biases by class name,
 even when labels change order. New classes keep their initial weights. Matching ignores capitalization
 and surrounding whitespace when the name identifies a single class in each dataset.
+Use `--learning-rate` to set the initial optimizer learning rate for a new run.
 Use `--resume` with a full native checkpoint to restore the model, optimizer, EMA, and training progress.
 
 Every run contains:

@@ -45,8 +45,14 @@ class PerformanceReportTests(unittest.TestCase):
                                                   warm_epoch_seconds=70, wall_seconds=220,
                                                   peak_rss_bytes=2**32, peak_dedicated_vram_bytes=2**33))
         section = benchmark.larger_training_section(measurements)
-        self.assertIn("| Montgomery | 15.00 s | 51.00 s | 0.50 GiB | 4.00 GiB |", section)
-        self.assertIn("| Ultralytics | 10.00 s | 42.00 s | 6.00 GiB | 8.00 GiB |", section)
+        self.assertIn("| Montgomery | 15.00 s | 136.5 | 51.00 s | 0.50 GiB | 4.00 GiB |", section)
+        self.assertIn("| Ultralytics | 10.00 s | 204.8 | 42.00 s | 6.00 GiB | 8.00 GiB |", section)
+        # A fresh comparison can use the same Ultralytics revision as the archived runs.
+        measurements["featured_training_series"] = "latest"
+        for trial in measurements["training_trials"]:
+            trial["series"] = "latest"
+        measurements["training_trials"].append(dict(measurements["training_trials"][2], series="older", wall_seconds=120))
+        self.assertEqual(benchmark.larger_training_section(measurements), section)
         measurements["training_trials"][1]["peak_dedicated_vram_bytes"] = None
         with self.assertRaisesRegex(ValueError, "peak_dedicated_vram_bytes"):
             benchmark.larger_training_section(measurements)
@@ -65,6 +71,33 @@ class PerformanceReportTests(unittest.TestCase):
                 self.assertAlmostEqual(trial["warm_images_per_second"], 2 * trial["images"] / sum(times))
         report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
         self.assertIn(benchmark.larger_training_section(scaling), report)
+        extended = [t for t in scaling["training_trials"] if t["comparison"] == "twelve-epochs"
+                    and t["series"] == scaling["featured_training_series"]]
+        self.assertCountEqual([(t["task"], t["framework"]) for t in extended],
+                              [(task, engine) for task in ("detect", "segment")
+                               for engine in ("montgomery", "ultralytics")])
+        for trial in extended:
+            self.assertEqual(len(trial["epoch_seconds"]), 12)
+            self.assertEqual(trial["heldout_images"], 192)
+            self.assertAlmostEqual(trial["warm_epoch_seconds"], statistics.mean(trial["epoch_seconds"][1:]))
+            self.assertTrue(0 <= trial["heldout_box_map50_95"] <= 1)
+            if trial["task"] == "segment":
+                self.assertTrue(0 <= trial["heldout_mask_map50_95"] <= 1)
+        self.assertIn(benchmark.extended_training_section(scaling), report)
+        self.assertIn(benchmark.paired_accuracy_section(scaling).strip(), report)
+        self.assertIn(benchmark.fine_tuning_section(scaling).strip(), report)
+        alternative = scaling["fine_tuning"]["trials"][0]
+        with patch.dict(alternative, initial_lr=0.001), self.assertRaisesRegex(ValueError, "learning rates"):
+            benchmark.fine_tuning_section(scaling)
+        confirmation = scaling["fine_tuning"]["confirmation"][0]
+        with patch.dict(confirmation, checkpoint_sha256="wrong"), self.assertRaisesRegex(ValueError, "ten checkpoints"):
+            benchmark.fine_tuning_section(scaling)
+        latest = [r for r in scaling["training_trials"] if r.get("series") == scaling["featured_training_series"]]
+        missing_seed = next(r for r in latest if r["comparison"] == "accuracy-seeds")
+        with patch.dict(missing_seed, seed=0), self.assertRaisesRegex(ValueError, "paired seeds"):
+            benchmark.paired_accuracy_section(scaling)
+        with patch.dict(missing_seed, weights_sha256="wrong"), self.assertRaisesRegex(ValueError, "unmatched"):
+            benchmark.validate_featured(scaling, raw["training"], raw["inference"], raw["correctness"])
 
     def test_published_archive_redraws_every_linked_chart(self):
         docs = benchmark.ROOT / "docs"
@@ -106,6 +139,16 @@ class PerformanceReportTests(unittest.TestCase):
         with patch.dict(trainer, torch="different"):
             with self.assertRaisesRegex(ValueError, "different software"):
                 benchmark.validate(train, infer)
+        with patch.dict(trainer, amp=True):
+            with self.assertRaisesRegex(ValueError, "precision"):
+                benchmark.validate(train, infer)
+        with patch.dict(trainer, workers=1):
+            with self.assertRaisesRegex(ValueError, "unmatched training settings"):
+                benchmark.validate(train, infer)
+        native_meta = train["scenarios"][0]["prime"]["native"]["framework_metadata"]
+        with patch.dict(native_meta, adapter="different"):
+            with self.assertRaisesRegex(ValueError, "different GPU"):
+                benchmark.validate(train, infer)
         trial = model["trials"]["native"][1]
         with patch.dict(trial, measured_ms=[-1.0] * 16):
             with self.assertRaisesRegex(ValueError, "invalid inference samples"):
@@ -145,6 +188,10 @@ class PerformanceReportTests(unittest.TestCase):
             root = Path(work)
             with (patch.object(benchmark, "CACHE", root), patch.object(sys, "argv", ["benchmark_performance"]),
                   patch.object(benchmark, "prepare_inputs") as prepare, patch.object(benchmark, "publish") as publish,
+                  patch.object(benchmark.benchmark_correctness, "build_test_binary", return_value="test-binary"),
+                  patch.object(benchmark.benchmark_correctness, "check") as check,
+                  patch.object(benchmark, "prepare_larger_inputs") as larger,
+                  patch.object(benchmark.benchmark_scaling, "measure") as scaling,
                   patch.object(benchmark.subprocess, "run") as run,
                   patch.object(benchmark.subprocess, "check_output", return_value=json.dumps({"target_directory": work}))):
                 benchmark.main()
@@ -152,12 +199,15 @@ class PerformanceReportTests(unittest.TestCase):
                 first, second = [call.args[0] for call in prepare.call_args_list]
                 self.assertNotEqual(first, second)
                 self.assertEqual([call.args[0] for call in publish.call_args_list], [first, second])
-                for directory, start in ((first, 0), (second, 3)):
+                for stage in (check, larger, scaling):
+                    self.assertEqual([call.args[0] for call in stage.call_args_list], [first, second])
+                for directory, start in ((first, 0), (second, 4)):
                     inference, training = [c.args[0] for c in run.call_args_list[start + 1:start + 3]]
                     self.assertEqual(inference[-1], directory / "inference.json")
                     self.assertEqual(training[-1], directory / "training.json")
                     self.assertIn("--docs-matrix", training)
                     self.assertNotIn("--resume", inference + training)
+                    self.assertEqual(run.call_args_list[start + 3].args[0][-2:], [directory, directory])
 
 
 if __name__ == "__main__":

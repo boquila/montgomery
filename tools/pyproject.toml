@@ -3,6 +3,7 @@ name = "montgomery-tools"
 version = "0.0.0"
 requires-python = "==3.11.*"
 dependencies = [
+    "filelock",
     "matplotlib==3.11.1",
     "nvidia-ml-py==13.610.43",
     "psutil==7.2.2",
@@ -11,6 +12,9 @@ dependencies = [
     "torchvision==0.26.0",
     "ultralytics==8.4.117",
 ]
+
+[dependency-groups]
+benchmark-tests = ["filelock", "matplotlib", "pillow", "psutil", "pywin32; sys_platform == 'win32'"]
 
 [tool.uv]
 package = false

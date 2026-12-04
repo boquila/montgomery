@@ -303,6 +303,64 @@ mod tests {
     }
 
     #[test]
+    fn clipped_adamw_matches_pytorch_steps_and_moments() {
+        check_pytorch_steps(Device::flex());
+    }
+
+    fn check_pytorch_steps(device: Device) {
+        // PyTorch 2.11 CPU, clip_grad_norm_([weight], 1), then AdamW(lr=.01, weight_decay=.1).
+        // The clipped, unclipped, zero and sign-reversing steps exercise the persisted moments.
+        let cases = [
+            (
+                [3., -4.],
+                [0.989, -1.988],
+                [0.06, -0.08],
+                [0.00036, 0.00064],
+            ),
+            (
+                [0.02, 0.04],
+                [0.9810662, -1.9796916],
+                [0.056, -0.068],
+                [0.00036004, 0.00064096],
+            ),
+            (
+                [0., 0.],
+                [0.9747167, -1.9728262],
+                [0.0504, -0.0612],
+                [0.0003596799, 0.0006403188],
+            ),
+            (
+                [-8., 6.],
+                [0.9757558, -1.9711394],
+                [-0.03464, 0.00492],
+                [0.0009993201, 0.0009996785],
+            ),
+        ];
+        let optimizer = adamw_parameters(0.1, Some(1.));
+        let mut weight = Tensor::<2>::from_floats([[1., -2.]], &device);
+        let mut state = None;
+        for (i, (grad, values, first, second)) in cases.into_iter().enumerate() {
+            (weight, state) =
+                optimizer.step(0.01, weight, Tensor::from_floats([grad], &device), state);
+            let momentum = &state.as_ref().unwrap().momentum;
+            assert_eq!(momentum.time, i + 1);
+            for (tensor, expected, tolerance) in [
+                (&weight, values, 2e-6),
+                (&momentum.moment_1, first, 3e-7),
+                (&momentum.moment_2, second, 3e-8),
+            ] {
+                let data = tensor.to_data();
+                for (value, reference) in data.as_slice::<f32>().unwrap().iter().zip(expected) {
+                    assert!(
+                        (value - reference).abs() < tolerance,
+                        "step {i}: {value} vs {reference}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a WGPU device"]
     fn wgpu_clipped_adamw_matches_weights_and_resume_state() {
         use burn::{
@@ -311,6 +369,7 @@ mod tests {
         };
 
         let device = crate::default_wgpu_device().0;
+        check_pytorch_steps(device.clone());
         let limit = 0.7;
         let fused = adamw_parameters(0.25, Some(limit));
         let reference = adamw_parameters(0.25, None);
