@@ -142,6 +142,16 @@ macro_rules! fold_children {
     };
 }
 
+macro_rules! select_predictions {
+    ($($model:ty),+) => {$(
+        impl $model {
+            pub(crate) fn forward_selected(&self, input: Tensor<4>, threshold: f32, keep: usize) -> DecodedPredictions {
+                self.head.forward_selected(self.body.forward(input), Some((threshold, keep)))
+            }
+        }
+    )+}
+}
+
 mod conv;
 pub(crate) mod decode;
 pub use decode::FeatureLevelLayout;

@@ -15,6 +15,43 @@ pub struct MaskMatch {
     pub normalized_box: BoxXyxy,
 }
 
+pub(crate) trait InstanceMaskTargets {
+    fn loss(
+        &self,
+        coefficients: Tensor<3>,
+        prototypes: Tensor<4>,
+        matches: &[MaskMatch],
+    ) -> Result<Tensor<1>, &'static str>;
+}
+
+impl InstanceMaskTargets for Tensor<4> {
+    fn loss(
+        &self,
+        coefficients: Tensor<3>,
+        prototypes: Tensor<4>,
+        matches: &[MaskMatch],
+    ) -> Result<Tensor<1>, &'static str> {
+        instance_mask_loss(coefficients, prototypes, self.clone(), matches)
+    }
+}
+
+impl InstanceMaskTargets for crate::training::data::batch::PackedMaskTargets {
+    fn loss(
+        &self,
+        coefficients: Tensor<3>,
+        prototypes: Tensor<4>,
+        matches: &[MaskMatch],
+    ) -> Result<Tensor<1>, &'static str> {
+        mask_loss_rows(
+            coefficients,
+            prototypes,
+            self.rows.clone(),
+            &self.offsets,
+            matches,
+        )
+    }
+}
+
 /// Cropped prototype-mask BCE used by YOLOv8/YOLO11/YOLO26 segmentation.
 pub fn instance_mask_loss(
     coefficients: Tensor<3>,
@@ -22,11 +59,29 @@ pub fn instance_mask_loss(
     target_masks: Tensor<4>,
     matches: &[MaskMatch],
 ) -> Result<Tensor<1>, &'static str> {
+    let [batch, count, height, width] = target_masks.dims();
+    let offsets: Vec<_> = (0..=batch).map(|image| image * count).collect();
+    mask_loss_rows(
+        coefficients,
+        prototypes,
+        target_masks.reshape([batch * count, height, width]),
+        &offsets,
+        matches,
+    )
+}
+
+fn mask_loss_rows(
+    coefficients: Tensor<3>,
+    prototypes: Tensor<4>,
+    target_masks: Tensor<3>,
+    offsets: &[usize],
+    matches: &[MaskMatch],
+) -> Result<Tensor<1>, &'static str> {
     let [batch, masks, anchors] = coefficients.dims();
     let [proto_batch, proto_masks, height, width] = prototypes.dims();
-    let [target_batch, target_count, target_height, target_width] = target_masks.dims();
+    let [_, target_height, target_width] = target_masks.dims();
     if proto_batch != batch
-        || target_batch != batch
+        || offsets.len() != batch + 1
         || proto_masks != masks
         || target_height != height
         || target_width != width
@@ -42,7 +97,8 @@ pub fn instance_mask_loss(
     for matched in matches {
         if matched.batch_index >= batch
             || matched.anchor_index >= anchors
-            || matched.target_index >= target_count
+            || matched.target_index
+                >= offsets[matched.batch_index + 1] - offsets[matched.batch_index]
         {
             return Err("segmentation match index is outside tensors");
         }
@@ -87,7 +143,7 @@ pub fn instance_mask_loss(
             crop_x[i * width + xmin..i * width + xmax].fill(1.0);
             crop_y[i * height + ymin..i * height + ymax].fill(1.0);
             coefficient_indices[flat_slot] = (b * anchors + a) as i64;
-            target_indices.push((b * target_count + t) as i64);
+            target_indices.push((offsets[b] + t) as i64);
             valid_indices.push(flat_slot as i64);
             normalizers.push((1.0 / ((height * width) as f64 * normalized_area as f64)) as f32);
         }
@@ -118,10 +174,7 @@ pub fn instance_mask_loss(
             Tensor::from_data(TensorData::new(valid_indices, [matched_count]), &device),
         )
     };
-    let targets = target_masks
-        .reshape([batch * target_count, height, width])
-        .select(0, target_indices)
-        .unsqueeze_dim::<4>(1);
+    let targets = target_masks.select(0, target_indices).unsqueeze_dim::<4>(1);
     let crop_x = Tensor::<4>::from_data(
         TensorData::new(crop_x, [matched_count, 1, 1, width]),
         &device,
@@ -285,6 +338,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_masks_match_dense_loss_and_gradients_across_an_empty_image() {
+        use super::InstanceMaskTargets;
+        use crate::training::data::batch::PackedMaskTargets;
+
+        let device = burn::tensor::Device::flex().autodiff();
+        let coefficients = Tensor::<3>::from_data(
+            TensorData::new(vec![0.2f32, 0.4, 0.1, 0.3, -0.5, 0.8], [3, 1, 2]),
+            &device,
+        );
+        let prototypes = Tensor::<4>::from_data(
+            TensorData::new(vec![1.0f32, -0.5, 2.0], [3, 1, 1, 1]),
+            &device,
+        );
+        let bbox = BoxXyxy::new([0.0, 0.0, 1.0, 1.0]).unwrap();
+        let make_match = |batch_index, anchor_index, target_index| MaskMatch {
+            batch_index,
+            anchor_index,
+            target_index,
+            normalized_box: bbox,
+        };
+        let matches = [
+            make_match(0, 0, 0),
+            make_match(2, 0, 1),
+            make_match(2, 1, 0),
+        ];
+        let dense = Tensor::<4>::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0], [3, 2, 1, 1]),
+            &device,
+        );
+        let packed = PackedMaskTargets {
+            rows: Tensor::<3>::from_data(
+                TensorData::new(vec![1.0f32, 0.0, 1.0], [3, 1, 1]),
+                &device,
+            ),
+            offsets: vec![0, 1, 1, 3],
+        };
+        let evaluate = |targets: &dyn InstanceMaskTargets| {
+            let coefficients = coefficients.clone().detach().require_grad();
+            let prototypes = prototypes.clone().detach().require_grad();
+            let loss = targets
+                .loss(coefficients.clone(), prototypes.clone(), &matches)
+                .unwrap();
+            let value = loss.clone().into_data();
+            let grads = loss.backward();
+            (
+                value,
+                coefficients.grad(&grads).unwrap().into_data(),
+                prototypes.grad(&grads).unwrap().into_data(),
+            )
+        };
+        assert_eq!(evaluate(&packed), evaluate(&dense));
+        assert!(
+            packed
+                .loss(coefficients, prototypes, &[make_match(1, 0, 0)])
+                .is_err()
+        );
     }
 
     #[test]

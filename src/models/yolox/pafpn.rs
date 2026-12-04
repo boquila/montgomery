@@ -30,6 +30,8 @@ pub struct Pafpn {
     bu_conv2: Conv, // bottom-up conv
 }
 
+fold_children!(Pafpn => [backbone, lateral_conv0, c3_n3, c3_n4, c3_p3, c3_p4, reduce_conv1, bu_conv1, bu_conv2]);
+
 impl Pafpn {
     /// The CSPDarknet backbone, exposed for checkpoint parity tests.
     #[cfg(test)]

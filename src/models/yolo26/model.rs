@@ -167,6 +167,8 @@ pub struct Yolo26N {
     head: Yolo26Head,
 }
 
+select_predictions!(Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X);
+
 impl Yolo26N {
     pub fn forward(&self, input: Tensor<4>) -> DecodedPredictions {
         self.head.forward(self.body.forward(input))

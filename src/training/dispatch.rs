@@ -342,14 +342,39 @@ macro_rules! dual_detect_task {
 dual_detect_task!(dfl; Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X);
 dual_detect_task!(direct; Yolo26N, Yolo26S, Yolo26M, Yolo26L, Yolo26X);
 
-macro_rules! yolo11_segment_task {
-    ($($model:ty),+ $(,)?) => {$ (
+macro_rules! segment_batch_adapters {
+    ($model:ty) => {
         impl TrainableTask for $model {
             type Batch = SegmentationBatch;
-
             fn forward_loss(
                 &self,
                 batch: &Self::Batch,
+                context: LossContext,
+            ) -> Result<crate::training::loss::common::LossOutput, String> {
+                self.forward_segmentation_loss(batch, context)
+            }
+        }
+        impl crate::training::engine::BatchLoss<$model>
+            for crate::training::data::batch::PackedSegmentationBatch
+        {
+            fn loss(
+                &self,
+                model: &$model,
+                context: LossContext,
+            ) -> Result<crate::training::loss::common::LossOutput, String> {
+                model.forward_segmentation_loss(self, context)
+            }
+        }
+    };
+}
+
+macro_rules! yolo11_segment_task {
+    ($($model:ty),+ $(,)?) => {$ (
+        segment_batch_adapters!($model);
+        impl $model {
+            fn forward_segmentation_loss<Mask: segmentation::InstanceMaskTargets>(
+                &self,
+                batch: &SegmentationBatch<Mask>,
                 context: LossContext,
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.detection.images.dims();
@@ -362,10 +387,9 @@ macro_rules! yolo11_segment_task {
                     detection_targets(&batch.detection)?,
                     ultralytics_detect::DetectionLossConfig::dfl([height, width], 10),
                 ).map_err(str::to_string)?;
-                let mask = segmentation::instance_mask_loss(
+                let mask = batch.masks.loss(
                     output.coefficients,
                     output.prototypes,
-                    batch.masks.clone(),
                     &matches,
                 ).map_err(str::to_string)?;
                 detection.total =
@@ -385,12 +409,11 @@ yolo11_segment_task!(
 
 macro_rules! yolo26_segment_task {
     ($($model:ty),+ $(,)?) => {$ (
-        impl TrainableTask for $model {
-            type Batch = SegmentationBatch;
-
-            fn forward_loss(
+        segment_batch_adapters!($model);
+        impl $model {
+            fn forward_segmentation_loss<Mask: segmentation::InstanceMaskTargets>(
                 &self,
-                batch: &Self::Batch,
+                batch: &SegmentationBatch<Mask>,
                 context: LossContext,
             ) -> Result<crate::training::loss::common::LossOutput, String> {
                 let [_, _, height, width] = batch.detection.images.dims();
@@ -413,16 +436,14 @@ macro_rules! yolo26_segment_task {
                     &levels,
                     &targets,
                 ).map_err(str::to_string)?;
-                let many_mask = segmentation::instance_mask_loss(
+                let many_mask = batch.masks.loss(
                     output.one_to_many_coefficients,
                     output.one_to_many_prototypes,
-                    batch.masks.clone(),
                     &many_matches,
                 ).map_err(str::to_string)?;
-                let one_mask = segmentation::instance_mask_loss(
+                let one_mask = batch.masks.loss(
                     output.one_to_one_coefficients,
                     output.one_to_one_prototypes,
-                    batch.masks.clone(),
                     &one_matches,
                 ).map_err(str::to_string)?;
                 let (many_semantic, one_semantic) = segmentation::dual_semantic_bce_dice_loss(

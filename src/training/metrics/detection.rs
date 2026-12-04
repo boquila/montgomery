@@ -34,22 +34,86 @@ pub struct DetectionMetrics {
 }
 
 pub fn evaluate(predictions: &[MetricPrediction], targets: &[MetricTarget]) -> DetectionMetrics {
-    let mut evaluator = AveragePrecision::default();
-    evaluator.update(
+    evaluate_rows(
         predictions
             .iter()
             .map(|p| (p.image_id.as_str(), p.class_id, p.confidence, p.bbox)),
         targets
             .iter()
             .map(|t| (t.image_id.as_str(), t.class_id, t.crowd, t.bbox)),
-        iou,
-    );
+    )
+}
+
+fn evaluate_rows<'a>(
+    predictions: impl Iterator<Item = (&'a str, usize, f32, BoxXyxy)>,
+    targets: impl Iterator<Item = (&'a str, usize, bool, BoxXyxy)>,
+) -> DetectionMetrics {
+    let mut evaluator = AveragePrecision::default();
+    evaluator.update(predictions, targets, iou);
     evaluator.finish()
+}
+
+/// Validation retains one image ID for all of its boxes. Resolve the labels at evaluation
+/// so repeated IDs and equal-confidence ordering match the public metric exactly.
+#[derive(Default)]
+pub(crate) struct ValidationBoxes {
+    images: Vec<String>,
+    predictions: Vec<(usize, usize, f32, BoxXyxy)>,
+    targets: Vec<(usize, usize, bool, BoxXyxy)>,
+}
+
+impl ValidationBoxes {
+    pub(crate) fn add_image(
+        &mut self,
+        id: &str,
+        predictions: impl Iterator<Item = (usize, f32, BoxXyxy)>,
+        targets: impl Iterator<Item = (usize, bool, BoxXyxy)>,
+    ) {
+        let index = self.images.len();
+        self.images.push(id.to_owned());
+        self.predictions
+            .extend(predictions.map(|(class, score, bbox)| (index, class, score, bbox)));
+        self.targets
+            .extend(targets.map(|(class, crowd, bbox)| (index, class, crowd, bbox)));
+    }
+
+    pub(crate) fn finish(self) -> DetectionMetrics {
+        evaluate_rows(
+            self.predictions
+                .into_iter()
+                .map(|(i, c, s, b)| (self.images[i].as_str(), c, s, b)),
+            self.targets
+                .into_iter()
+                .map(|(i, c, t, b)| (self.images[i].as_str(), c, t, b)),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_groups_repeated_image_ids_like_public_metrics() {
+        let bbox = BoxXyxy::new([0., 0., 4., 4.]).unwrap();
+        let mut boxes = ValidationBoxes::default();
+        boxes.add_image("b", [(0, 0.9, bbox)].into_iter(), std::iter::empty());
+        boxes.add_image("a", [(0, 0.9, bbox)].into_iter(), std::iter::empty());
+        boxes.add_image("b", std::iter::empty(), [(0, false, bbox)].into_iter());
+        let predictions = ["b", "a"].map(|id| MetricPrediction {
+            image_id: id.into(),
+            class_id: 0,
+            confidence: 0.9,
+            bbox,
+        });
+        let targets = [MetricTarget {
+            image_id: "b".into(),
+            class_id: 0,
+            bbox,
+            crowd: false,
+        }];
+        assert_eq!(boxes.finish(), evaluate(&predictions, &targets));
+    }
 
     #[test]
     fn average_precision_reads_the_precision_envelope() {

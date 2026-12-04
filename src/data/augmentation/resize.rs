@@ -130,8 +130,10 @@ fn warp_pixels<const PERSPECTIVE: bool>(
     out: &mut ByteImage,
     inv: [[f32; 3]; 3],
 ) {
-    for y in 0..out.height() {
-        for x in 0..out.width() {
+    let channels = out.channels();
+    let stride = out.width() * channels;
+    for (y, row) in out.data_mut().chunks_exact_mut(stride).enumerate() {
+        for (x, pixel) in row.chunks_exact_mut(channels).enumerate() {
             let px = x as f32;
             let py = y as f32;
             let z = if PERSPECTIVE {
@@ -158,7 +160,7 @@ fn warp_pixels<const PERSPECTIVE: bool>(
             let wx = sx - x0 as f32;
             let wy = sy - y0 as f32;
             bilinear_pixel(
-                out.pixel_mut(x, y),
+                pixel,
                 [image.pixel(x0, y0), image.pixel(x1, y0)],
                 [image.pixel(x0, y1), image.pixel(x1, y1)],
                 wx,

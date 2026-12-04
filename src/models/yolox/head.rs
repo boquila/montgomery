@@ -61,6 +61,8 @@ pub(crate) fn decode_boxes<const D: usize>(
     Tensor::cat(vec![centers, sizes], D - 1)
 }
 
+fold_children!(Head => [stems, cls_convs, reg_convs]);
+
 impl Head {
     pub fn forward(&self, x: FpnFeatures) -> Tensor<3> {
         let raw = self.forward_train(x);

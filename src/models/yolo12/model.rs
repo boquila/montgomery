@@ -75,6 +75,8 @@ pub struct Yolo12N {
     head: Yolo11Head,
 }
 
+select_predictions!(Yolo12N, Yolo12S, Yolo12M, Yolo12L, Yolo12X);
+
 impl Yolo12N {
     pub fn forward(&self, input: Tensor<4>) -> DecodedPredictions {
         self.head.forward(self.body.forward(input))

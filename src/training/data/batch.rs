@@ -183,12 +183,18 @@ pub struct DetectionBatch {
     pub metadata: Vec<ImageMeta>,
 }
 
-pub struct SegmentationBatch {
+pub struct SegmentationBatch<M = Tensor<4>> {
     pub detection: DetectionBatch,
-    pub masks: Tensor<4>,
+    pub masks: M,
     /// Semantic class per pixel for the auxiliary head. Background is -1.
     pub semantic_labels: Option<Tensor<3, Int>>,
 }
+
+pub(crate) struct PackedMaskTargets {
+    pub(crate) rows: Tensor<3>,
+    pub(crate) offsets: Vec<usize>,
+}
+pub(crate) type PackedSegmentationBatch = SegmentationBatch<PackedMaskTargets>;
 
 pub struct ClassificationBatch {
     pub images: Tensor<4>,
@@ -302,8 +308,7 @@ fn normalize_pixels(pixels: Tensor<4, Int>, range: PixelRange) -> Tensor<4> {
     let device = pixels.device();
     let indices = pixels.flatten::<1>(0, 3);
     // A lookup preserves the exact host FP32 values even on GPUs that approximate division.
-    let normalized = std::array::from_fn::<_, 256, _>(|v| v as f32 / 255.0);
-    Tensor::<1>::from_data(normalized, &device)
+    Tensor::<1>::from_data(crate::data::UNIT_RGB, &device)
         .select(0, indices)
         .reshape(shape)
 }
@@ -362,7 +367,8 @@ pub fn segmentation_into_device(
 
 pub(crate) struct FormattedSegmentationBatch {
     pub(crate) detection: FormattedDetectionBatch,
-    pub(crate) mask_shape: [usize; 4],
+    pub(crate) mask_shape: [usize; 3],
+    pub(crate) mask_offsets: Vec<usize>,
     pub(crate) masks: Vec<u8>,
     labels: Option<Vec<i64>>,
 }
@@ -380,12 +386,12 @@ impl FormattedSegmentationBatch {
         use crate::data::augmentation::MaskTargets;
 
         let batch = samples.len();
-        let max_objects = samples
-            .iter()
-            .map(|sample| sample.classes.len())
-            .max()
-            .unwrap_or(0)
-            .max(1);
+        let mut mask_offsets = Vec::with_capacity(batch + 1);
+        mask_offsets.push(0);
+        for sample in samples {
+            mask_offsets.push(mask_offsets.last().unwrap() + sample.classes.len());
+        }
+        let total = mask_offsets[batch];
         let mask_shape = |masks: &MaskTargets| match masks {
             MaskTargets::OverlapU8 { shape, .. }
             | MaskTargets::OverlapU16 { shape, .. }
@@ -397,7 +403,7 @@ impl FormattedSegmentationBatch {
             .ok_or_else(|| "segmentation batch contains no mask targets".to_string())?;
         let [mask_height, mask_width] = shape;
         let pixels = mask_height * mask_width;
-        let mut masks = vec![0_u8; batch * max_objects * pixels];
+        let mut masks = vec![0_u8; total * pixels];
         let mut labels = semantic.then(|| vec![-1_i64; batch * pixels]);
         for (image, sample) in samples.iter().enumerate() {
             let Some(mask_targets) = &sample.masks else {
@@ -406,8 +412,7 @@ impl FormattedSegmentationBatch {
             if mask_shape(mask_targets) != shape {
                 return Err("segmentation mask shape mismatch".into());
             }
-            let masks =
-                &mut masks[image * max_objects * pixels..(image + 1) * max_objects * pixels];
+            let masks = &mut masks[mask_offsets[image] * pixels..mask_offsets[image + 1] * pixels];
             let labels = labels
                 .as_mut()
                 .map(|map| &mut map[image * pixels..(image + 1) * pixels]);
@@ -453,30 +458,83 @@ impl FormattedSegmentationBatch {
         }
         Ok(Self {
             detection: formatted,
-            mask_shape: [batch, max_objects, mask_height, mask_width],
+            mask_shape: [total, mask_height, mask_width],
+            mask_offsets,
             masks,
             labels,
         })
     }
 
     pub(crate) fn into_device(
-        self,
+        mut self,
         metadata: Vec<ImageMeta>,
         device: &Device,
     ) -> Result<SegmentationBatch, String> {
+        // Public callers receive [batch, max_objects, height, width]. Expand backwards in the
+        // existing byte allocation; native training and validation keep the compact rows.
+        let [total, height, width] = self.mask_shape;
+        let batch = self.mask_offsets.len() - 1;
+        let max_objects = self
+            .mask_offsets
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let rows = batch * max_objects;
+        if rows != total {
+            let pixels = height * width;
+            self.masks.resize(rows * pixels, 0);
+            for (image, span) in self.mask_offsets.windows(2).enumerate().rev() {
+                let start = image * max_objects * pixels;
+                let used = (span[1] - span[0]) * pixels;
+                self.masks
+                    .copy_within(span[0] * pixels..span[1] * pixels, start);
+                self.masks[start + used..start + max_objects * pixels].fill(0);
+            }
+            self.mask_shape[0] = rows;
+            for (image, offset) in self.mask_offsets.iter_mut().enumerate() {
+                *offset = image * max_objects;
+            }
+        }
+        let packed = self.into_packed_device(metadata, device)?;
+        Ok(SegmentationBatch {
+            detection: packed.detection,
+            masks: packed
+                .masks
+                .rows
+                .reshape([batch, max_objects, height, width]),
+            semantic_labels: packed.semantic_labels,
+        })
+    }
+
+    pub(crate) fn into_packed_device(
+        self,
+        metadata: Vec<ImageMeta>,
+        device: &Device,
+    ) -> Result<PackedSegmentationBatch, String> {
         let detection = self
             .detection
             .into_device(metadata, device, PixelRange::Unit)?;
-        let [batch, _, height, width] = self.mask_shape;
-        let masks = TensorData::new(self.masks, self.mask_shape);
-        let masks = if device.supports_dtype(DType::U8) {
-            Tensor::<4, Int>::from_data(masks, (device, DType::U8)).float()
+        let [total, height, width] = self.mask_shape;
+        let batch = self.mask_offsets.len() - 1;
+        // A single unused row keeps empty batches valid on backends without zero-sized buffers.
+        let rows = if total == 0 {
+            Tensor::zeros([1, height, width], device)
         } else {
-            Tensor::from_data(masks.convert::<f32>(), device)
+            let masks = TensorData::new(self.masks, self.mask_shape);
+            if device.supports_dtype(DType::U8) {
+                Tensor::<3, Int>::from_data(masks, (device, DType::U8)).float()
+            } else {
+                Tensor::from_data(masks.convert::<f32>(), device)
+            }
         };
         Ok(SegmentationBatch {
             detection,
-            masks,
+            masks: PackedMaskTargets {
+                rows,
+                offsets: self.mask_offsets,
+            },
             semantic_labels: self.labels.map(|labels| {
                 Tensor::from_data(TensorData::new(labels, [batch, height, width]), device)
             }),
@@ -621,6 +679,10 @@ mod formatted_tests {
             indexed.len()
         ];
         let device = Device::flex();
+        let packed = FormattedSegmentationBatch::collate(&indexed).unwrap();
+        assert_eq!(packed.mask_offsets, [0, 3, 259, 259, 262]);
+        assert_eq!(packed.mask_shape, [262, 2, 3]);
+        assert_eq!(packed.masks.len(), 262 * 6);
         let actual = segmentation_into_device(&indexed, metadata.clone(), &device).unwrap();
         let instances_only = FormattedSegmentationBatch::with_detection(
             &indexed,

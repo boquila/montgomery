@@ -17,7 +17,7 @@ pub(crate) enum Selection {
 pub(crate) type ScoredAnchor = (f32, usize, usize);
 
 /// Read the other head outputs and scores together. Packed rows carry every qualifying
-/// end-to-end class or explicitly request a full read when an anchor has more than two.
+/// end-to-end class or its anchor maximum when more than two classes qualify.
 pub(crate) fn read<const N: usize>(
     transaction: Transaction,
     scores: Tensor<3>,
@@ -84,27 +84,60 @@ pub(crate) fn read<const N: usize>(
             Selection::EndToEnd(limit) => {
                 let (pairs, remainder) = rows.as_chunks::<4>();
                 debug_assert!(remainder.is_empty());
-                if pairs.iter().any(|row| row[0] == gpu::OVERFLOW) {
-                    from_planes(scores.swap_dims(1, 2).into_data())
-                } else {
-                    (0..batch)
-                        .map(|image| {
-                            let pairs = &pairs[image * anchors..(image + 1) * anchors];
-                            let best = pairs
-                                .iter()
-                                .map(|row| f32::from_bits(row[1]).max(f32::from_bits(row[3])))
-                                .collect::<Vec<_>>();
-                            end_to_end(&best, threshold, limit, |anchor, push| {
-                                let row = pairs[anchor];
-                                for [class, bits] in [[row[0], row[1]], [row[2], row[3]]] {
-                                    if class != gpu::EMPTY {
-                                        push(f32::from_bits(bits), class as usize);
-                                    }
+                let mut pending = Vec::new();
+                let mut gather = Transaction::default();
+                let mut selected = Vec::with_capacity(batch);
+                for (image, rows) in pairs.chunks_exact(anchors).enumerate() {
+                    let best = rows
+                        .iter()
+                        .map(|row| f32::from_bits(row[1]).max(f32::from_bits(row[3])))
+                        .collect::<Vec<_>>();
+                    let keep = limit.min(anchors);
+                    let ranked = top_anchors(&best, threshold, keep);
+                    if ranked
+                        .iter()
+                        .any(|&anchor| rows[anchor][0] == gpu::OVERFLOW)
+                    {
+                        let indices = ranked.iter().map(|&i| i as i32).collect::<Vec<_>>();
+                        let indices = Tensor::<1, burn::tensor::Int>::from_data(
+                            TensorData::new(indices, [ranked.len()]),
+                            &scores.device(),
+                        );
+                        gather = gather.register(
+                            scores
+                                .clone()
+                                .slice_dim(0, image..image + 1)
+                                .squeeze_dim::<2>(0)
+                                .select(0, indices),
+                        );
+                        pending.push((image, ranked));
+                        selected.push(Vec::new());
+                    } else {
+                        selected.push(top_pairs(&ranked, keep, |pos, push| {
+                            let row = rows[ranked[pos]];
+                            for [class, bits] in [[row[0], row[1]], [row[2], row[3]]] {
+                                if class != gpu::EMPTY {
+                                    push(f32::from_bits(bits), class as usize);
                                 }
-                            })
-                        })
-                        .collect()
+                            }
+                        }));
+                    }
                 }
+                if !pending.is_empty() {
+                    for ((image, ranked), data) in pending.into_iter().zip(gather.execute()) {
+                        let data = into_floats(data);
+                        selected[image] = top_pairs(&ranked, limit.min(anchors), |pos, push| {
+                            for (class, &score) in
+                                data[pos * classes..(pos + 1) * classes].iter().enumerate()
+                            {
+                                if score >= threshold {
+                                    push(score, class);
+                                }
+                            }
+                        });
+                    }
+                }
+                selected
             }
         };
         return (outputs, selected);
@@ -151,6 +184,11 @@ fn end_to_end(
     collect: impl Fn(usize, &mut dyn FnMut(f32, usize)),
 ) -> Vec<ScoredAnchor> {
     let keep = limit.min(best.len());
+    let anchors = top_anchors(best, threshold, keep);
+    top_pairs(&anchors, keep, |pos, push| collect(anchors[pos], push))
+}
+
+fn top_anchors(best: &[f32], threshold: f32, keep: usize) -> Vec<usize> {
     let mut anchors = (0..best.len())
         .filter(|&i| best[i] >= threshold)
         .collect::<Vec<_>>();
@@ -159,9 +197,17 @@ fn end_to_end(
         anchors.truncate(keep);
     }
     anchors.sort_unstable_by(|&a, &b| best[b].total_cmp(&best[a]));
+    anchors
+}
+
+fn top_pairs(
+    anchors: &[usize],
+    keep: usize,
+    collect: impl Fn(usize, &mut dyn FnMut(f32, usize)),
+) -> Vec<ScoredAnchor> {
     let mut pairs = Vec::new();
-    for (selected, &anchor) in anchors.iter().enumerate() {
-        collect(anchor, &mut |score, class| {
+    for selected in 0..anchors.len() {
+        collect(selected, &mut |score, class| {
             pairs.push((score, selected, class))
         });
     }
@@ -205,20 +251,25 @@ mod tests {
                 }
             }
             let input = |device: &Device| {
-                Tensor::from_data(TensorData::new(data.clone(), [1, classes, anchors]), device)
+                let batch: Vec<_> = data.iter().chain(data.iter().rev()).copied().collect();
+                Tensor::from_data(TensorData::new(batch, [2, classes, anchors]), device)
                     .swap_dims(1, 2)
             };
             let host = input(&Device::flex());
             let device = input(&gpu);
             for selection in [Selection::Classic, Selection::EndToEnd(300)] {
                 assert!(super::gpu::compact(&device, selection, 0.25).is_some());
+                assert!(super::gpu::compact(&device, selection, 0.001).is_some());
                 for threshold in [0.25, 0.001, f32::NAN] {
                     let selected_bits = |tensor| {
                         read::<0>(Transaction::default(), tensor, selection, threshold)
                             .1
-                            .remove(0)
                             .into_iter()
-                            .map(|(score, anchor, class)| (score.to_bits(), anchor, class))
+                            .map(|rows| {
+                                rows.into_iter()
+                                    .map(|(score, anchor, class)| (score.to_bits(), anchor, class))
+                                    .collect::<Vec<_>>()
+                            })
                             .collect::<Vec<_>>()
                     };
                     assert_eq!(selected_bits(device.clone()), selected_bits(host.clone()));

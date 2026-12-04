@@ -55,12 +55,12 @@ use crate::{
             DatasetFormat, DatasetManifest,
             batch::{
                 ClassificationBatch, DetectionBatch, FormattedDetectionBatch,
-                FormattedSegmentationBatch, SegmentationBatch,
+                FormattedSegmentationBatch, PackedSegmentationBatch,
             },
             prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
-        engine::{EpochBatchSource, TrainableTask},
+        engine::{BatchLoss, EpochBatchSource, TrainableTask},
         report::ResultsRow,
     },
 };
@@ -858,19 +858,19 @@ impl<'a> SegmentationBatchSource<'a> {
     }
 }
 
-impl EpochBatchSource<SegmentationBatch> for SegmentationBatchSource<'_> {
+impl EpochBatchSource<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
     fn batch_count(&self) -> usize {
         self.formatter.batch_count()
     }
 
-    fn next_batch(&mut self) -> Result<Option<SegmentationBatch>, String> {
+    fn next_batch(&mut self) -> Result<Option<PackedSegmentationBatch>, String> {
         self.prepare()?
             .map(|host| Self::upload(host, self.device))
             .transpose()
     }
 }
 
-impl PrepareBatch<SegmentationBatch> for SegmentationBatchSource<'_> {
+impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
     type Host = (FormattedSegmentationBatch, Vec<ImageMeta>);
 
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
@@ -890,8 +890,11 @@ impl PrepareBatch<SegmentationBatch> for SegmentationBatchSource<'_> {
             .transpose()
     }
 
-    fn upload((batch, metadata): Self::Host, device: &Device) -> Result<SegmentationBatch, String> {
-        batch.into_device(metadata, device)
+    fn upload(
+        (batch, metadata): Self::Host,
+        device: &Device,
+    ) -> Result<PackedSegmentationBatch, String> {
+        batch.into_packed_device(metadata, device)
     }
 }
 
@@ -1824,7 +1827,7 @@ struct RunTaskOptions<'a> {
     device: &'a burn::tensor::Device,
 }
 
-fn run_task<M, F, S, V>(
+fn run_task<M, B, F, S, V>(
     model: M,
     trainer: Trainer,
     mut batches: S,
@@ -1835,15 +1838,16 @@ fn run_task<M, F, S, V>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: PrepareBatch<M::Batch>,
+    B: BatchLoss<M>,
+    S: PrepareBatch<B>,
     V: FnMut(M) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>,
 {
     if options.dry_run {
         let batch = batches
             .next_batch()?
             .ok_or("dry-run batch source produced no batches")?;
-        let output = model.forward_loss(
-            &batch,
+        let output = batch.loss(
+            &model,
             crate::training::engine::LossContext::from_state(
                 &trainer.state,
                 &mut Default::default(),
@@ -1929,7 +1933,7 @@ where
     }
 }
 
-fn probe_task_with_optimizer<M, F, S>(
+fn probe_task_with_optimizer<M, B, F, S>(
     mut model: M,
     mut trainer: Trainer,
     mut batches: S,
@@ -1940,7 +1944,8 @@ fn probe_task_with_optimizer<M, F, S>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: PrepareBatch<M::Batch>,
+    B: BatchLoss<M>,
+    S: PrepareBatch<B>,
 {
     let (mut optimizer, external_weight_decay) = optimizer;
     let mut ema_model = crate::training::ema::init_model(&model);
@@ -1967,7 +1972,7 @@ where
             options.device,
             Some(trainer.config.accumulation),
             |source| {
-                trainer.train_epoch(
+                trainer.train_batches(
                     model,
                     optimizer,
                     source,
@@ -1993,7 +1998,7 @@ where
     Ok(trainer.run.root)
 }
 
-fn run_task_with_optimizer<M, F, S, V>(
+fn run_task_with_optimizer<M, B, F, S, V>(
     mut model: M,
     mut trainer: Trainer,
     mut batches: S,
@@ -2005,7 +2010,8 @@ fn run_task_with_optimizer<M, F, S, V>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: PrepareBatch<M::Batch>,
+    B: BatchLoss<M>,
+    S: PrepareBatch<B>,
     V: FnMut(M) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>,
 {
     let (mut optimizer, external_weight_decay) = optimizer;
@@ -2024,7 +2030,7 @@ where
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
         let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
-            trainer.train_epoch(
+            trainer.train_batches(
                 model,
                 optimizer,
                 prefetched,
@@ -2751,8 +2757,7 @@ where
     M: burn::module::Module + DetectionForward,
     S: EpochBatchSource<DetectionBatch>,
 {
-    let mut predictions = Vec::new();
-    let mut targets = Vec::new();
+    let mut boxes = crate::training::metrics::detection::ValidationBoxes::default();
     let mut image_count = 0;
     while let Some(batch) = batches
         .next_batch()
@@ -2773,36 +2778,23 @@ where
                 .collect::<Vec<_>>();
             image_predictions.sort_unstable_by(|a, b| b.1.confidence.total_cmp(&a.1.confidence));
             image_predictions.truncate(validation.max_detections);
-            for (class_id, bbox) in image_predictions {
-                if let Some(source_bbox) =
-                    source_box(metadata, [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax])
-                {
-                    predictions.push(crate::training::metrics::detection::MetricPrediction {
-                        image_id: metadata.image_id.clone(),
-                        class_id,
-                        confidence: bbox.confidence,
-                        bbox: source_bbox,
-                    });
-                }
-            }
-            for (target, item) in batch.targets[image].iter().enumerate() {
-                if let Some(bbox) = source_box(
-                    metadata,
-                    [
-                        item.bbox.xmin,
-                        item.bbox.ymin,
-                        item.bbox.xmax,
-                        item.bbox.ymax,
-                    ],
-                ) {
-                    targets.push(crate::training::metrics::detection::MetricTarget {
-                        image_id: metadata.image_id.clone(),
-                        class_id: item.class_id,
+            let predictions = image_predictions.into_iter().filter_map(|(class, b)| {
+                let bbox = source_box(metadata, [b.xmin, b.ymin, b.xmax, b.ymax])?;
+                Some((class, b.confidence, bbox))
+            });
+            let targets = batch.targets[image]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let b = item.bbox;
+                    let bbox = source_box(metadata, [b.xmin, b.ymin, b.xmax, b.ymax])?;
+                    Some((
+                        item.class_id,
+                        metadata.crowd.get(index).copied().unwrap_or(false),
                         bbox,
-                        crowd: metadata.crowd.get(target).copied().unwrap_or(false),
-                    });
-                }
-            }
+                    ))
+                });
+            boxes.add_image(&metadata.image_id, predictions, targets);
         }
         image_count += batch_size;
     }
@@ -2813,10 +2805,7 @@ where
         mean_loss: None,
         top1_accuracy: None,
         top5_accuracy: None,
-        box_metrics: Some(crate::training::metrics::detection::evaluate(
-            &predictions,
-            &targets,
-        )),
+        box_metrics: Some(boxes.finish()),
         mask_metrics: None,
     })
 }
@@ -2897,8 +2886,7 @@ fn validate_segmentation_loaded<M>(
 where
     M: Module + SegmentationForward,
 {
-    let mut box_predictions = Vec::new();
-    let mut box_targets = Vec::new();
+    let mut boxes = crate::training::metrics::detection::ValidationBoxes::default();
     let mut mask_evaluator =
         crate::training::metrics::segmentation::SegmentationEvaluator::default();
     let mut image_count = 0;
@@ -2909,68 +2897,39 @@ where
             crate::training::dispatch::PixelRange::Unit,
         )?;
         let [batch_size, _, image_height, image_width] = detection.images.dims();
-        let [mask_batch, mask_count, mask_height, mask_width] = batch.mask_shape;
-        if mask_batch != batch_size
-            || detection
-                .targets
-                .iter()
-                .any(|targets| targets.len() > mask_count)
+        let [mask_count, mask_height, mask_width] = batch.mask_shape;
+        let offsets = &batch.mask_offsets;
+        if offsets.len() != batch_size + 1
+            || offsets.first() != Some(&0)
+            || offsets.last() != Some(&mask_count)
+            || offsets
+                .windows(2)
+                .zip(&detection.targets)
+                .any(|(span, targets)| span[1].checked_sub(span[0]) != Some(targets.len()))
         {
             return Err("segmentation target tensors disagree on batch/object shape".into());
         }
-        let masks = batch.masks;
+        let output = model.validation_segmentations(detection.images, validation);
+        let raster = crate::instance_mask::Raster::new(&output, image_width, image_height);
         for (image, metadata) in detection.metadata.iter().enumerate() {
-            let mut image_mask_predictions = Vec::new();
-            let mut image_mask_targets = Vec::new();
-            let input = detection.images.clone().slice([
-                image..image + 1,
-                0..3,
-                0..image_height,
-                0..image_width,
-            ]);
-            let mut output = model.validation_segmentations(input, validation);
-            output
-                .candidates
-                .sort_unstable_by(|a, b| b.bbox.confidence.total_cmp(&a.bbox.confidence));
-            output.candidates.truncate(validation.max_detections);
-            let mut raster = crate::instance_mask::Raster::new(&output, image_width, image_height);
             let prediction_grid = crate::instance_mask::SourceGrid::for_validation(
                 metadata,
                 image_width,
                 image_height,
             );
-            for candidate in &output.candidates {
-                let canvas_box = [
-                    candidate.bbox.xmin,
-                    candidate.bbox.ymin,
-                    candidate.bbox.xmax,
-                    candidate.bbox.ymax,
-                ];
-                let Some(bbox) = source_box(metadata, canvas_box) else {
-                    continue;
-                };
-                let Some(crop) = raster.render(&output, candidate.anchor, canvas_box) else {
-                    continue;
-                };
-                let source_mask = prediction_grid.project(crop).data;
-                if !source_mask.iter().any(|value| *value) {
-                    continue;
+            let mut rows: Vec<_> = output.candidates[image].iter().enumerate().collect();
+            rows.sort_unstable_by(|(_, a), (_, b)| b.bbox.confidence.total_cmp(&a.bbox.confidence));
+            rows.truncate(validation.max_detections);
+            let predictions = raster.candidates(&output, image, &rows, |candidate, crop| {
+                let b = &candidate.bbox;
+                let bbox = source_box(metadata, [b.xmin, b.ymin, b.xmax, b.ymax])?;
+                let mask = prediction_grid.project_metric(crop);
+                if mask.is_empty() {
+                    return None;
                 }
-                box_predictions.push(crate::training::metrics::detection::MetricPrediction {
-                    image_id: metadata.image_id.clone(),
-                    class_id: candidate.class_id,
-                    confidence: candidate.bbox.confidence,
-                    bbox,
-                });
-                image_mask_predictions.push(
-                    crate::training::metrics::segmentation::MetricMaskPrediction {
-                        image_id: metadata.image_id.clone(),
-                        class_id: candidate.class_id,
-                        confidence: candidate.bbox.confidence,
-                        mask: source_mask,
-                    },
-                );
-            }
+                Some((candidate.class_id, b.confidence, bbox, mask))
+            });
+            let mut image_mask_targets = Vec::new();
             let target_grid =
                 crate::instance_mask::SourceGrid::for_validation(metadata, mask_width, mask_height);
             for (target, item) in detection.targets[image].iter().enumerate() {
@@ -2985,25 +2944,31 @@ where
                 ) else {
                     continue;
                 };
-                let mask_start = (image * mask_count + target) * mask_height * mask_width;
+                let mask_start = (offsets[image] + target) * mask_height * mask_width;
                 let mask = target_grid.project_target(
-                    &masks[mask_start..mask_start + mask_height * mask_width],
+                    &batch.masks[mask_start..mask_start + mask_height * mask_width],
                     mask_width,
                 );
-                box_targets.push(crate::training::metrics::detection::MetricTarget {
-                    image_id: metadata.image_id.clone(),
-                    class_id: item.class_id,
-                    bbox,
-                    crowd: metadata.crowd.get(target).copied().unwrap_or(false),
-                });
-                image_mask_targets.push(crate::training::metrics::segmentation::MetricMaskTarget {
-                    image_id: metadata.image_id.clone(),
-                    class_id: item.class_id,
-                    mask,
-                    crowd: metadata.crowd.get(target).copied().unwrap_or(false),
-                });
+                let crowd = metadata.crowd.get(target).copied().unwrap_or(false);
+                image_mask_targets.push((item.class_id, crowd, bbox, mask));
             }
-            mask_evaluator.update(&image_mask_predictions, &image_mask_targets);
+            mask_evaluator.update_masks(
+                predictions.iter().map(|(class, score, _, mask)| {
+                    (metadata.image_id.as_str(), *class, *score, mask)
+                }),
+                image_mask_targets.iter().map(|(class, crowd, _, mask)| {
+                    (metadata.image_id.as_str(), *class, *crowd, mask)
+                }),
+            );
+            boxes.add_image(
+                &metadata.image_id,
+                predictions
+                    .into_iter()
+                    .map(|(class, score, bbox, _)| (class, score, bbox)),
+                image_mask_targets
+                    .into_iter()
+                    .map(|(class, crowd, bbox, _)| (class, crowd, bbox)),
+            );
         }
         image_count += batch_size;
     }
@@ -3014,10 +2979,7 @@ where
         mean_loss: None,
         top1_accuracy: None,
         top5_accuracy: None,
-        box_metrics: Some(crate::training::metrics::detection::evaluate(
-            &box_predictions,
-            &box_targets,
-        )),
+        box_metrics: Some(boxes.finish()),
         mask_metrics: Some(mask_evaluator.finish()),
     })
 }

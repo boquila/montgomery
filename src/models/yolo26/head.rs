@@ -152,16 +152,22 @@ impl Yolo26Head {
     }
 
     pub fn forward(&self, features: Yolo26Features) -> DecodedPredictions {
+        self.forward_selected(features, None)
+    }
+
+    pub(super) fn forward_selected(
+        &self,
+        features: Yolo26Features,
+        threshold: Option<(f32, usize)>,
+    ) -> DecodedPredictions {
         let p3_shape = features.p3.dims();
         let p4_shape = features.p4.dims();
         let p5_shape = features.p5.dims();
         let device = features.p3.device();
         let raw = self.forward_raw(features);
-        let [batch, _, anchors_count] = raw.boxes.dims();
 
         // End-to-end decoding is XYXY: the first two distances are the top-left offsets from the
         // anchor and the last two the bottom-right offsets, scaled to model-input pixels.
-        let distances = raw.boxes.swap_dims(1, 2);
         let grid = self.decode.grid(
             [
                 (p3_shape[2], p3_shape[3], 8),
@@ -170,6 +176,10 @@ impl Yolo26Head {
             ],
             &device,
         );
+        let (grid, boxes, scores) = grid.select_confident(raw.boxes, raw.scores, threshold);
+        let [batch, _, anchors_count] = boxes.dims();
+        let distances = boxes.swap_dims(1, 2);
+
         let anchors = grid.anchors;
         let strides = grid.strides;
         let left_top = distances.clone().slice([0..batch, 0..anchors_count, 0..2]);
@@ -179,7 +189,7 @@ impl Yolo26Head {
 
         DecodedPredictions {
             boxes,
-            scores: activation::sigmoid(raw.scores).swap_dims(1, 2),
+            scores: activation::sigmoid(scores).swap_dims(1, 2),
         }
     }
 }

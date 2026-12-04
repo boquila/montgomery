@@ -406,6 +406,7 @@ fn finish_prepared_detection_loss<const MASK_MATCHES: bool>(
     let mut dfl_distribution = Vec::new();
     let mut target_count = 0;
     let mut mask_matches = Vec::new();
+    let mut jobs = Vec::with_capacity(batch);
     let mut remaining_boxes = decoded_host;
     let mut remaining_scores = score_host;
     for (image, image_targets) in targets.iter().enumerate().take(batch) {
@@ -418,9 +419,12 @@ fn finish_prepared_detection_loss<const MASK_MATCHES: bool>(
         let ids = &class_ids[image];
         let (scores, rest) = remaining_scores.split_at(anchor_count * ids.len());
         remaining_scores = rest;
-        // DFL-free YOLO26 distances are raw signed outputs. Early in fine-tuning they can decode
-        // to inverted edges; those predictions have zero overlap and remain valid candidates.
+        // A DFL-free head can initially decode inverted edges. TAL treats them as zero overlap.
         let predictions = TalPredictions::for_target_classes(boxes, scores, ids)?;
+        jobs.push((image, predictions));
+    }
+    let assign = |(image, predictions): (usize, TalPredictions<'_>)| {
+        let image_targets = &targets[image];
         let matches = assign_inner(
             image_targets,
             predictions,
@@ -429,6 +433,17 @@ fn finish_prepared_detection_loss<const MASK_MATCHES: bool>(
             config.top_k,
             config.one_to_one && config.top_k > 1,
         )?;
+        Ok::<_, &'static str>((image, matches))
+    };
+    use rayon::prelude::*;
+    let assigned: Vec<_> = if jobs.len() >= 4 && anchor_count >= 1024 {
+        jobs.into_par_iter().map(assign).collect()
+    } else {
+        jobs.into_iter().map(assign).collect()
+    };
+    for result in assigned {
+        let (image, matches) = result?;
+        let image_targets = &targets[image];
         for matched in matches {
             let truth = &image_targets[matched.gt_index];
             if truth.class_id >= classes {
@@ -852,6 +867,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parallel_assignment_matches_single_images_when_a_batch_contains_empty_targets() {
+        let device = Device::flex();
+        let levels = [FeatureLevelLayout {
+            height: 32,
+            width: 32,
+            stride: 1,
+        }];
+        let config = DetectionLossConfig::direct([32, 32], 3);
+        let boxes = Tensor::<3>::ones([5, 4, 1024], &device) * 2.0;
+        let scores = Tensor::<3>::zeros([5, 2, 1024], &device);
+        let targets = (0..5)
+            .map(|image| {
+                let edge = (image * 4 + 1) as f32;
+                if image == 2 {
+                    Vec::new()
+                } else {
+                    vec![TalGroundTruth {
+                        class_id: image % 2,
+                        bbox: crate::training::geometry::BoxXyxy::new([
+                            edge,
+                            edge,
+                            edge + 4.,
+                            edge + 4.,
+                        ])
+                        .unwrap(),
+                    }]
+                }
+            })
+            .collect::<Vec<_>>();
+        let (_, actual) =
+            tensor_loss_with_matches(boxes.clone(), scores.clone(), &levels, &targets, config)
+                .unwrap();
+        let mut expected = Vec::new();
+        for (image, target) in targets.iter().enumerate() {
+            let (_, matches) = tensor_loss_with_matches(
+                boxes.clone().slice_dim(0, image..image + 1),
+                scores.clone().slice_dim(0, image..image + 1),
+                &levels,
+                std::slice::from_ref(target),
+                config,
+            )
+            .unwrap();
+            assert_eq!(matches.is_empty(), target.is_empty());
+            expected.extend(matches.into_iter().map(|mut matched| {
+                matched.batch_index = image;
+                matched
+            }));
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]

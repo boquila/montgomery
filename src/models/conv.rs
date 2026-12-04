@@ -14,6 +14,48 @@ mod dense_conv;
 #[cfg(feature = "training")]
 mod training;
 
+// Flex exposes the underlying storage, so a uniquely owned convolution output needs
+// one elementwise pass. Shared views retain Flex's copy-on-write semantics.
+fn flex_activation(
+    input: Tensor<4>,
+    activate: impl Fn(f32) -> f32 + Sync,
+    fallback: impl FnOnce(Tensor<4>) -> Tensor<4>,
+) -> Tensor<4> {
+    use burn_flex::Flex;
+    use rayon::prelude::*;
+    if input.dtype() != burn::tensor::DType::F32 {
+        return fallback(input);
+    }
+    let Ok(mut x) = input.clone().try_into_primitive::<Flex>() else {
+        return fallback(input);
+    };
+    let Some((start, end)) = x.layout().contiguous_offsets() else {
+        drop(x);
+        return fallback(input);
+    };
+    drop(input);
+    let values = &mut x.storage_mut::<f32>()[start..end];
+    let apply = |chunk: &mut [f32]| {
+        for value in chunk {
+            *value = activate(*value);
+        }
+    };
+    if values.len() < 32_768 {
+        apply(values);
+    } else {
+        values.par_chunks_mut(16_384).for_each(apply);
+    }
+    Tensor::from_primitive::<Flex>(x)
+}
+
+fn prepared_silu(input: Tensor<4>) -> Tensor<4> {
+    flex_activation(
+        input,
+        |x| x / (1. + (-x).exp()),
+        |x| x.clone() / ((-x).exp() + 1.),
+    )
+}
+
 pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
     #[cfg(feature = "training")]
     if input.device().is_autodiff()
@@ -22,7 +64,19 @@ pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
     {
         return output;
     }
-    burn::tensor::activation::silu(input)
+    flex_activation(
+        input,
+        |x| {
+            let sigmoid = if x >= 0. {
+                1. / (1. + (-x).exp())
+            } else {
+                let e = x.exp();
+                e / (1. + e)
+            };
+            x * sigmoid
+        },
+        burn::tensor::activation::silu,
+    )
 }
 
 pub(super) fn batch_norm_silu(bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
@@ -107,7 +161,7 @@ impl Conv {
             #[cfg(all(feature = "pretrained", feature = "gpu"))]
             return dense_activation::silu(x);
             #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
-            return x.clone() / ((-x).exp() + 1.0);
+            return prepared_silu(x);
         }
         if self.act {
             batch_norm_silu(&self.bn, x)
@@ -292,8 +346,13 @@ impl ConvConfig {
         }
     }
 
-    pub fn depthwise(mut self) -> Self {
-        self.groups = self.out_channels;
+    pub fn depthwise(self) -> Self {
+        let groups = self.out_channels;
+        self.with_groups(groups)
+    }
+
+    pub(super) fn with_groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
         self
     }
 
@@ -384,6 +443,14 @@ pub(crate) mod inference {
             #[cfg(not(feature = "gpu"))]
             let wide = false;
             self.prepare_conv(wide, policy);
+        }
+    }
+
+    impl<T: PrepareForInference> PrepareForInference for Option<T> {
+        fn prepare_for_inference(&mut self, policy: KernelPolicy) {
+            if let Some(block) = self {
+                block.prepare_for_inference(policy);
+            }
         }
     }
 

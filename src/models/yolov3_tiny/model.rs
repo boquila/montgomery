@@ -25,6 +25,8 @@ pub struct Yolov3Tiny {
     head: DetectHead,
 }
 
+select_predictions!(Yolov3Tiny);
+
 impl Yolov3Tiny {
     pub fn forward(&self, input: Tensor<4>) -> DecodedPredictions {
         self.head.forward(self.body.forward(input))

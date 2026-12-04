@@ -1,12 +1,9 @@
-use crate::models::conv::batch_norm_silu;
+pub use crate::models::conv::Conv as BaseConv;
+use crate::models::conv::ConvConfig as SharedConvConfig;
 use alloc::vec;
 use burn::{
     config::Config,
     module::Module,
-    nn::{
-        BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
-    },
     tensor::{Device, Tensor},
 };
 
@@ -73,28 +70,10 @@ impl ConvConfig {
     }
 }
 
-/// A Conv2d -> BatchNorm -> activation block.
-#[derive(Module, Debug)]
-pub struct BaseConv {
-    conv: Conv2d,
-    bn: BatchNorm,
-}
-
-impl BaseConv {
-    pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let x = crate::models::conv::spatial_conv(&self.conv, x);
-        batch_norm_silu(&self.bn, x)
-    }
-}
-
-/// [Base convolution block](BaseConv) configuration.
-pub struct BaseConvConfig {
-    conv: Conv2dConfig,
-    bn: BatchNormConfig,
-}
+/// Configuration for a YOLOX convolution with its checkpoint's grouped channels.
+pub struct BaseConvConfig(SharedConvConfig);
 
 impl BaseConvConfig {
-    /// Create a new instance of the base convolution block [config](BaseConvConfig).
     pub fn new(
         in_channels: usize,
         out_channels: usize,
@@ -102,26 +81,23 @@ impl BaseConvConfig {
         stride: usize,
         groups: usize,
     ) -> Self {
-        // Same padding
-        let pad = (kernel_size - 1) / 2;
-
-        let conv = Conv2dConfig::new([in_channels, out_channels], [kernel_size, kernel_size])
-            .with_stride([stride, stride])
-            .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
-            .with_groups(groups)
-            .with_bias(false);
-        let bn = BatchNormConfig::new(out_channels)
-            .with_epsilon(1e-3)
-            .with_momentum(0.03);
-
-        Self { conv, bn }
+        Self(
+            SharedConvConfig::new(in_channels, out_channels, kernel_size, stride)
+                .with_groups(groups),
+        )
     }
 
-    /// Initialize a new [base convolution block](BaseConv) module.
     pub fn init(&self, device: &Device) -> BaseConv {
-        BaseConv {
-            conv: self.conv.init(device),
-            bn: self.bn.init(device),
+        self.0.init(device)
+    }
+}
+
+#[cfg(feature = "pretrained")]
+impl crate::models::PrepareForInference for Conv {
+    fn prepare_for_inference(&mut self, policy: crate::models::KernelPolicy) {
+        match self {
+            Self::BaseConv(conv) => conv.prepare_for_inference(policy),
+            Self::DwsConv(conv) => conv.prepare_for_inference(policy),
         }
     }
 }
@@ -133,6 +109,8 @@ pub struct DwsConv {
     dconv: BaseConv,
     pconv: BaseConv,
 }
+
+fold_children!(DwsConv => [dconv, pconv]);
 
 impl DwsConv {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
@@ -172,6 +150,8 @@ impl DwsConvConfig {
 pub struct Focus {
     conv: BaseConv,
 }
+
+fold_children!(Focus => [conv]);
 
 impl Focus {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
@@ -238,6 +218,8 @@ pub struct ConvBlock {
     conv0: Conv,
     conv1: Conv,
 }
+
+fold_children!(ConvBlock => [conv0, conv1]);
 
 impl ConvBlock {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {

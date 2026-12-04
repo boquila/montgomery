@@ -5,6 +5,7 @@ use fast_image_resize as fir;
 #[cfg(test)]
 use image::ImageBuffer;
 use image::{DynamicImage, Rgb, RgbImage, imageops};
+use rayon::prelude::*;
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -33,79 +34,79 @@ fn dense_gpu_buffers_fit(source: [u32; 2], canvas: [u32; 2], max_page_bytes: u64
 #[cfg(any(feature = "gpu", test))]
 fn resize_opencv_linear(source: &DynamicImage, width: u32, height: u32) -> RgbImage {
     let mut image = RgbImage::new(width, height);
-    resize_opencv_linear_into(source, width, height, |x, y, rgb| {
-        image.put_pixel(x as u32, y as u32, Rgb(rgb));
-    });
+    if width != 0 {
+        let sampler = LinearResize::new(source, width, height);
+        image
+            .as_mut()
+            .par_chunks_exact_mut(width as usize * 3)
+            .with_min_len(32)
+            .enumerate()
+            .for_each(|(y, row)| {
+                sampler.row(y, |x, rgb| row[3 * x..3 * x + 3].copy_from_slice(&rgb));
+            });
+    }
     image
 }
 
-fn resize_opencv_linear_into(
-    source: &DynamicImage,
-    width: u32,
-    height: u32,
-    mut write: impl FnMut(usize, usize, [u8; 3]),
-) {
-    let source = rgb8(source);
-    let source_raw = source.as_raw();
-    let (source_width, source_height) = source.dimensions();
-    if source_width == width && source_height == height {
-        if width != 0 {
-            for (y, row) in source_raw
-                .chunks_exact(width as usize * 3)
-                .take(height as usize)
+/// The RGB upload and the planar CPU tensor use exactly the same f64 sampling grid.
+struct LinearResize<'a> {
+    source: Cow<'a, RgbImage>,
+    columns: Vec<(usize, usize, f64)>,
+    scale_y: f64,
+}
+
+impl<'a> LinearResize<'a> {
+    fn new(source: &'a DynamicImage, width: u32, height: u32) -> Self {
+        let source = rgb8(source);
+        let (sw, sh) = source.dimensions();
+        let scale_x = sw as f64 / width as f64;
+        let columns = if (sw, sh) == (width, height) {
+            Vec::new()
+        } else {
+            (0..width)
+                .map(|x| {
+                    let pos = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, sw as f64 - 1.0);
+                    let lo = pos as usize;
+                    (lo * 3, (lo + 1).min(sw as usize - 1) * 3, pos - lo as f64)
+                })
+                .collect()
+        };
+        Self {
+            source,
+            columns,
+            scale_y: sh as f64 / height as f64,
+        }
+    }
+
+    fn row(&self, y: usize, mut write: impl FnMut(usize, [u8; 3])) {
+        let stride = self.source.width() as usize * 3;
+        let bytes = self.source.as_raw();
+        if self.columns.is_empty() {
+            for (x, &rgb) in bytes[y * stride..][..stride]
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .enumerate()
             {
-                for (x, &rgb) in row.as_chunks::<3>().0.iter().enumerate() {
-                    write(x, y, rgb);
-                }
+                write(x, rgb);
             }
+            return;
         }
-        return;
-    }
-    let scale_x = source_width as f64 / width as f64;
-    let scale_y = source_height as f64 / height as f64;
-    let max_x = source_width as f64 - 1.0;
-    let max_y = source_height as f64 - 1.0;
-
-    // Hoist the per-column and per-row sampling math out of the inner loop. The formulas are
-    // unchanged from the per-pixel version; only the evaluation points move.
-    let width = width as usize;
-    let height = height as usize;
-    let source_width = source_width as usize;
-    let columns: Vec<_> = (0..width)
-        .map(|x| {
-            let source_x = (x as f64 + 0.5) * scale_x - 0.5;
-            let x0 = source_x.floor().clamp(0.0, max_x) as usize;
-            (
-                x0,
-                (x0 + 1).min(source_width - 1),
-                source_x.clamp(0.0, max_x) - x0 as f64,
-            )
-        })
-        .collect();
-    for y in 0..height {
-        let source_y = (y as f64 + 0.5) * scale_y - 0.5;
-        let top = source_y.floor().clamp(0.0, max_y) as usize;
-        let weight_y = source_y.clamp(0.0, max_y) - top as f64;
-        let inv_weight_y = 1.0 - weight_y;
-        let y0 = top * source_width;
-        let y1 = (top + 1).min(source_height as usize - 1) * source_width;
-        for (x, &(x0, x1, weight_x)) in columns.iter().enumerate() {
-            let inv_weight_x = 1.0 - weight_x;
-            let tl = y0 + x0;
-            let tr = y0 + x1;
-            let bl = y1 + x0;
-            let br = y1 + x1;
-            let rgb = std::array::from_fn(|channel| {
-                let top = source_raw[tl * 3 + channel] as f64 * inv_weight_x
-                    + source_raw[tr * 3 + channel] as f64 * weight_x;
-                let bottom = source_raw[bl * 3 + channel] as f64 * inv_weight_x
-                    + source_raw[br * 3 + channel] as f64 * weight_x;
-                (top * inv_weight_y + bottom * weight_y)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            });
-            write(x, y, rgb);
+        let last = self.source.height() as usize - 1;
+        let pos = ((y as f64 + 0.5) * self.scale_y - 0.5).clamp(0.0, last as f64);
+        let lo = pos as usize;
+        let fy = pos - lo as f64;
+        let top = &bytes[lo * stride..][..stride];
+        let bottom = &bytes[(lo + 1).min(last) * stride..][..stride];
+        for (x, &(a, b, fx)) in self.columns.iter().enumerate() {
+            write(
+                x,
+                std::array::from_fn(|c| {
+                    let t = f64::from(top[a + c]) * (1.0 - fx) + f64::from(top[b + c]) * fx;
+                    let b = f64::from(bottom[a + c]) * (1.0 - fx) + f64::from(bottom[b + c]) * fx;
+                    (t * (1.0 - fy) + b * fy).round() as u8
+                }),
+            );
         }
     }
 }
@@ -254,18 +255,46 @@ impl LetterboxedImage {
         let _ = allow_gpu_resize;
         let (canvas_w, canvas_h) = (canvas_w as usize, canvas_h as usize);
         let plane = canvas_w * canvas_h;
-        let mut chw = vec![114.0_f32; 3 * plane];
-        let (red, green_blue) = chw.split_at_mut(plane);
-        let (green, blue) = green_blue.split_at_mut(plane);
-        let origin = prepared.pad_y as usize * canvas_w + prepared.pad_x as usize;
-        resize_opencv_linear_into(source, width, height, |x, y, rgb| {
-            let i = origin + y * canvas_w + x;
-            red[i] = f32::from(rgb[0]);
-            green[i] = f32::from(rgb[1]);
-            blue[i] = f32::from(rgb[2]);
-        });
+        let normalize = matches!(device.as_dispatch(), burn::backend::DispatchDevice::Flex(_))
+            && device.settings().float_dtype == burn::tensor::FloatDType::F32;
+        // Other backend and dtype combinations must keep their own division rounding.
+        static RAW: [f32; 256] = super::rgb_values(1.0);
+        let table = if normalize { &super::UNIT_RGB } else { &RAW };
+        let mut chw = vec![0.0; 3 * plane];
+        if plane != 0 {
+            let sampler = LinearResize::new(source, width, height);
+            let (left, top) = (prepared.pad_x as usize, prepared.pad_y as usize);
+            let end = left + width as usize;
+            let (red, rest) = chw.split_at_mut(plane);
+            let (green, blue) = rest.split_at_mut(plane);
+            (
+                red.par_chunks_exact_mut(canvas_w),
+                green.par_chunks_exact_mut(canvas_w),
+                blue.par_chunks_exact_mut(canvas_w),
+            )
+                .into_par_iter()
+                .with_min_len(32)
+                .enumerate()
+                .for_each(|(y, (r, g, b))| {
+                    if !(top..top + height as usize).contains(&y) {
+                        for row in [r, g, b] {
+                            row.fill(table[114]);
+                        }
+                        return;
+                    }
+                    for row in [&mut *r, &mut *g, &mut *b] {
+                        row[..left].fill(table[114]);
+                        row[end..].fill(table[114]);
+                    }
+                    sampler.row(y - top, |x, [rv, gv, bv]| {
+                        r[left + x] = table[usize::from(rv)];
+                        g[left + x] = table[usize::from(gv)];
+                        b[left + x] = table[usize::from(bv)];
+                    });
+                });
+        }
         let input = Tensor::from_data(TensorData::new(chw, [1, 3, canvas_h, canvas_w]), device);
-        (prepared, input / 255.0)
+        (prepared, if normalize { input } else { input / 255.0 })
     }
 
     fn ultralytics_geometry(
@@ -359,25 +388,78 @@ pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicI
     } else {
         (new_long, size as u32)
     };
-    let mut resized = resize_fir(
+    let crop = size as u32;
+    let left = (resized_width - crop) / 2;
+    let top = (resized_height - crop) / 2;
+    // A fractional source window can change FIR's coefficient rounding by one byte.
+    // Keep its full resize grid and compact the center rows in the same allocation.
+    if (source_width, source_height) == (resized_width, resized_height) {
+        return DynamicImage::ImageRgb8(
+            imageops::crop_imm(rgb8(source).as_ref(), left, top, crop, crop).to_image(),
+        );
+    }
+    let resized = resize_fir(
         source,
         resized_width,
         resized_height,
         fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
     );
-    let crop = size.min(resized.width().min(resized.height()) as usize) as u32;
-    if resized.dimensions() == (crop, crop) {
+    if resized_width == crop && resized_height == crop {
         return DynamicImage::ImageRgb8(resized);
     }
-    let left = (resized.width() - crop) / 2;
-    let top = (resized.height() - crop) / 2;
-    DynamicImage::ImageRgb8(imageops::crop(&mut resized, left, top, crop, crop).to_image())
+    let mut bytes = resized.into_raw();
+    let row = crop as usize * 3;
+    for y in 0..crop as usize {
+        let start = ((y + top as usize) * resized_width as usize + left as usize) * 3;
+        bytes.copy_within(start..start + row, y * row);
+    }
+    bytes.truncate(row * crop as usize);
+    DynamicImage::ImageRgb8(
+        RgbImage::from_raw(crop, crop, bytes).expect("center crop has three channels"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn classification_crop_matches_full_resize() {
+        for (w, h) in [
+            (665, 26),
+            (211, 84),
+            (640, 427),
+            (107, 193),
+            (113, 113),
+            (224, 400),
+            (1, 21),
+            (83, 16),
+        ] {
+            let image = DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
+                Rgb([
+                    (x * 17 + y * 3) as u8,
+                    (x * 7 + y * 13) as u8,
+                    (x ^ y) as u8,
+                ])
+            }));
+            for size in [9_u32, 32, 224] {
+                let long = (f64::from(size) * f64::from(w.max(h)) / f64::from(w.min(h))) as u32;
+                let (rw, rh) = if w <= h { (size, long) } else { (long, size) };
+                let full = resize_fir(
+                    &image,
+                    rw,
+                    rh,
+                    fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
+                );
+                let expected =
+                    imageops::crop_imm(&full, (rw - size) / 2, (rh - size) / 2, size, size)
+                        .to_image();
+                let actual = classify_transform(&image, size as usize).into_rgb8();
+                assert!(expected == actual, "crop differs at {w}x{h} -> {size}");
+            }
+        }
+    }
 
     #[test]
     fn preserves_aspect_ratio_and_pads_with_yolox_value() {

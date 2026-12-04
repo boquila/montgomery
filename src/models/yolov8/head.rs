@@ -110,6 +110,14 @@ impl Yolov8Head {
     }
 
     pub fn forward(&self, features: Yolov8Features) -> DecodedPredictions {
+        self.forward_selected(features, None)
+    }
+
+    pub(super) fn forward_selected(
+        &self,
+        features: Yolov8Features,
+        threshold: Option<(f32, usize)>,
+    ) -> DecodedPredictions {
         let p3_shape = features.p3.dims();
         let p4_shape = features.p4.dims();
         let p5_shape = features.p5.dims();
@@ -124,9 +132,11 @@ impl Yolov8Head {
             ],
             &device,
         );
+        let (grid, boxes, scores) = grid.select_confident(raw.boxes, raw.scores, threshold);
+
         DecodedPredictions {
-            boxes: grid.dfl_xywh(raw.boxes),
-            scores: activation::sigmoid(raw.scores).swap_dims(1, 2),
+            boxes: grid.dfl_xywh(boxes),
+            scores: activation::sigmoid(scores).swap_dims(1, 2),
         }
     }
 }

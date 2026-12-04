@@ -44,7 +44,7 @@ fn merge(
         classes.extend(s.classes);
         sources.push(s.source.primary_index);
     }
-    let mut instances = Instances::concatenate(&groups)?;
+    let mut instances = Instances::concatenate_owned(groups)?;
     instances.clip(canvas.width() as f32, canvas.height() as f32);
     let keep = instances.remove_zero_area();
     source

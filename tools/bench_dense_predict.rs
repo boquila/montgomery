@@ -3,6 +3,10 @@ use std::{env, fs, path::PathBuf, time::Instant};
 
 use montgomery::{Prediction, Predictor};
 
+#[cfg(windows)]
+#[path = "../src/windows_allocator.rs"]
+mod windows_allocator;
+
 fn main() -> montgomery::Result<()> {
     let mut args = env::args_os().skip(1);
     let weights = PathBuf::from(args.next().ok_or("expected Burnpack")?);

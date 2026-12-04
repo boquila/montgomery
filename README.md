@@ -62,6 +62,7 @@ fn main() -> montgomery::Result<()> {
 
 ```console
 montgomery predict --model best.bpk --source image.jpg --json
+montgomery predict --device gpu --model best.bpk --source photos/ --batch 4 --output predictions/
 ```
 
 Benchmark cold-start and steady-state inference without loading an image:

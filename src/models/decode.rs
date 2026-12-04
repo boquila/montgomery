@@ -104,6 +104,75 @@ impl DecodeGrid {
         }
     }
 
+    /// On Flex, bound each anchor by its largest class logit before evaluating the
+    /// distributional boxes and all individual class probabilities. Keep NaNs so the
+    /// ordinary backend postprocess still decides their treatment.
+    pub(super) fn select_confident(
+        mut self,
+        boxes: Tensor<3>,
+        logits: Tensor<3>,
+        threshold: Option<(f32, usize)>,
+    ) -> (Self, Tensor<3>, Tensor<3>) {
+        use burn::tensor::{DType, Int, activation::sigmoid};
+        let [batch, classes, anchors] = logits.dims();
+        let device = logits.device();
+        let Some((threshold, min_rows)) = threshold.filter(|&(score, _)| score > 0.) else {
+            return (self, boxes, logits);
+        };
+        if batch != 1
+            || classes == 0
+            || anchors == 0
+            || logits.dtype() != DType::F32
+            || device.is_autodiff()
+            || !matches!(device.as_dispatch(), burn::backend::DispatchDevice::Flex(_))
+        {
+            return (self, boxes, logits);
+        }
+        let data = logits.into_data();
+        let planes = data.as_slice::<f32>().expect("FP32 logits");
+        let mut maximum = planes[..anchors].to_vec();
+        for plane in planes[anchors..].chunks_exact(anchors) {
+            for (best, &score) in maximum.iter_mut().zip(plane) {
+                if score > *best || score.is_nan() {
+                    *best = score;
+                }
+            }
+        }
+        let best = sigmoid(Tensor::<1>::from_data(
+            TensorData::new(maximum, [anchors]),
+            &device,
+        ))
+        .into_data();
+        let best = best.as_slice::<f32>().expect("FP32 class probabilities");
+        let mut indices = best
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s >= threshold || s.is_nan())
+            .map(|(i, _)| i as i64)
+            .collect::<Vec<_>>();
+        let logits = Tensor::from_data(data, &device);
+        if indices.len() == anchors {
+            return (self, boxes, logits);
+        }
+        // The end-to-end cap is min(original anchors, max detections), even when
+        // several winning classes belong to the same anchor.
+        let min_rows = min_rows.max(1).min(anchors);
+        if indices.len() < min_rows {
+            indices.extend(
+                best.iter()
+                    .enumerate()
+                    .filter(|(_, s)| **s < threshold)
+                    .take(min_rows - indices.len())
+                    .map(|(i, _)| i as i64),
+            );
+        }
+        let count = indices.len();
+        let ids = Tensor::<1, Int>::from_data(TensorData::new(indices, [count]), &device);
+        self.anchors = self.anchors.select(1, ids.clone());
+        self.strides = self.strides.select(1, ids.clone());
+        (self, boxes.select(2, ids.clone()), logits.select(2, ids))
+    }
+
     pub(super) fn dfl_xywh(&self, boxes: Tensor<3>) -> Tensor<3> {
         let distances = self.dfl_distances(boxes);
         let left_top = distances.clone().slice_dim(2, 0..2);
@@ -131,6 +200,57 @@ impl DecodeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confidence_filter_preserves_saturation_nan_threshold_and_topk_capacity() {
+        let device = Device::flex();
+        // Both saturated classes tie, NaN handling belongs to postprocess, and
+        // zero is exactly at sigmoid threshold 0.5.
+        let logits = Tensor::<3>::from_data(
+            [[
+                [30., -30., f32::NAN, 0., -30., -30.],
+                [29., -31., -1., -30., -30., -30.],
+            ]],
+            &device,
+        );
+        let boxes = Tensor::<3>::zeros([1, 4, 6], &device);
+        let grid = DecodeGrid::new([(1, 6, 8)], 6, 1, 0.5, &device);
+        let (grid, _, subset) = grid.select_confident(boxes, logits, Some((0.5, 4)));
+        assert_eq!(subset.dims(), [1, 2, 4]);
+        let anchors = grid.anchors.into_data();
+        assert_eq!(
+            anchors.as_slice::<f32>().unwrap(),
+            &[0.5, 0.5, 2.5, 0.5, 3.5, 0.5, 1.5, 0.5]
+        );
+        let scores = burn::tensor::activation::sigmoid(subset).into_data();
+        let scores = scores.as_slice::<f32>().unwrap();
+        assert_eq!(scores[0], scores[4]);
+        assert!(scores[1].is_nan());
+        assert_eq!(scores[2], 0.5);
+    }
+
+    #[test]
+    fn survivor_dfl_matches_full_decode_across_rectangular_feature_levels() {
+        use burn::tensor::Int;
+        let device = Device::flex();
+        let grid = DecodeGrid::new([(2, 3, 8), (1, 2, 16)], 8, 16, 0.5, &device);
+        let values = (0..64 * 8)
+            .map(|i| (i * 37 % 101) as f32 / 17. - 2.)
+            .collect::<Vec<_>>();
+        let boxes = Tensor::from_data(TensorData::new(values, [1, 64, 8]), &device);
+        let scores = Tensor::from_data([[[-4., 1., -4., -4., -4., -4., 2., -4.]]], &device);
+        let expected = grid
+            .clone()
+            .dfl_xywh(boxes.clone())
+            .select(1, Tensor::<1, Int>::from_data([1, 6], &device));
+        let (grid, kept, _) = grid.select_confident(boxes, scores, Some((0.5, 1)));
+        assert_eq!(kept.dims(), [1, 64, 2]);
+        let error = (grid.dfl_xywh(kept) - expected)
+            .abs()
+            .max()
+            .into_scalar::<f32>();
+        assert!(error < 1e-5, "DFL error {error}");
+    }
 
     #[test]
     fn rectangular_anchor_grids_preserve_level_and_pixel_order() {

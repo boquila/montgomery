@@ -103,6 +103,7 @@ pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Augmentat
     }
     let source = sample.image.clone();
     let radius = (kernel / 2) as isize;
+    let dest = sample.image.data_mut();
     for y in 0..source.height() {
         for x in 0..source.width() {
             for c in 0..source.channels() {
@@ -116,7 +117,7 @@ pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Augmentat
                         count += 1;
                     }
                 }
-                sample.image.pixel_mut(x, y)[c] = ((sum as f32 / count as f32).round()) as u8;
+                dest[source.offset(x, y, c)] = ((sum as f32 / count as f32).round()) as u8;
             }
         }
     }
@@ -135,6 +136,7 @@ pub fn median_blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Au
     let source = sample.image.clone();
     let r = (kernel / 2) as isize;
     let mut values = Vec::with_capacity(kernel * kernel);
+    let dest = sample.image.data_mut();
     for y in 0..source.height() {
         for x in 0..source.width() {
             for c in 0..source.channels() {
@@ -147,7 +149,7 @@ pub fn median_blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Au
                     }
                 }
                 values.sort_unstable();
-                sample.image.pixel_mut(x, y)[c] = values[values.len() / 2];
+                dest[source.offset(x, y, c)] = values[values.len() / 2];
             }
         }
     }

@@ -1,6 +1,8 @@
 //! Rasterize instance masks only inside the detection window. All candidates of an image
-//! share the sampling geometry and two scratch buffers.
+//! share sampling geometry. Each worker reuses its own buffers.
+use crate::SegmentationCandidate;
 use crate::{InstanceMask, LetterboxedImage, SegmentationOutputCpu};
+use rayon::prelude::*;
 use std::ops::Range;
 
 struct Sample {
@@ -27,6 +29,10 @@ fn samples(proto: usize, canvas: usize) -> Vec<Sample> {
 pub(super) struct Raster {
     x: Vec<Sample>,
     y: Vec<Sample>,
+}
+
+#[derive(Default)]
+struct Scratch {
     logits: Vec<f64>,
     horizontal: [Vec<f64>; 2],
     pixels: Vec<bool>,
@@ -44,20 +50,67 @@ impl Raster {
         Self {
             x: samples(output.proto_width, width),
             y: samples(output.proto_height, height),
-            logits: Vec::new(),
-            horizontal: [Vec::new(), Vec::new()],
-            pixels: Vec::new(),
+        }
+    }
+
+    pub(super) fn candidates<T: Send>(
+        &self,
+        output: &SegmentationOutputCpu,
+        image: usize,
+        candidates: &[(usize, &SegmentationCandidate)],
+        assemble: impl Fn(&SegmentationCandidate, Crop<'_>) -> Option<T> + Sync,
+    ) -> Vec<T> {
+        let render = |scratch: &mut Scratch,
+                      &(column, candidate): &(usize, &SegmentationCandidate)| {
+            let b = &candidate.bbox;
+            self.render(
+                scratch,
+                output,
+                image,
+                column,
+                [b.xmin, b.ymin, b.xmax, b.ymax],
+            )
+            .and_then(|crop| assemble(candidate, crop))
+        };
+        // One large mask still has a single ordered accumulation. Split independent candidates
+        // only when there is enough pixel work to amortize scheduling and worker scratch.
+        let canvas = (self.x.len() * self.y.len()) as f32;
+        let area = || {
+            candidates
+                .iter()
+                .map(|(_, c)| {
+                    let b = &c.bbox;
+                    (b.xmax.min(self.x.len() as f32) - b.xmin.max(0.0)).max(0.0)
+                        * (b.ymax.min(self.y.len() as f32) - b.ymin.max(0.0)).max(0.0)
+                })
+                .sum::<f32>()
+        };
+        if candidates.len() >= 4 && area() >= canvas {
+            candidates
+                .par_iter()
+                .with_min_len(2)
+                .map_init(Scratch::default, render)
+                .flatten()
+                .collect()
+        } else {
+            let mut scratch = Scratch::default();
+            candidates
+                .iter()
+                .filter_map(|row| render(&mut scratch, row))
+                .collect()
         }
     }
 
     /// Blend the exact prototype footprint needed by this crop (including bilinear neighbors).
     /// Accumulate channels in checkpoint order and retain the original f64 interpolation.
-    pub(super) fn render(
-        &mut self,
+    fn render<'a>(
+        &self,
+        scratch: &'a mut Scratch,
         output: &SegmentationOutputCpu,
-        anchor: usize,
+        image: usize,
+        column: usize,
         bbox: [f32; 4],
-    ) -> Option<Crop<'_>> {
+    ) -> Option<Crop<'a>> {
         let edge =
             |coord: f32, limit: usize| (coord.ceil().clamp(0.0, limit as f32) as usize).min(limit);
         let left = edge(bbox[0], self.x.len());
@@ -74,12 +127,15 @@ impl Raster {
         let width = xs[xs.len() - 1].hi + 1 - px;
         let height = ys[ys.len() - 1].hi + 1 - py;
         let plane = output.proto_width * output.proto_height;
-        self.logits.clear();
-        self.logits.resize(width * height, 0.0);
+        scratch.logits.clear();
+        scratch.logits.resize(width * height, 0.0);
+        let coefficients = &output.coefficients[image];
+        let columns = coefficients.len() / output.proto_channels;
         for channel in 0..output.proto_channels {
-            let coefficient = f64::from(output.coefficients[channel * output.anchors + anchor]);
-            let start = channel * plane + py * output.proto_width + px;
-            for (row, logits) in self.logits.chunks_exact_mut(width).enumerate() {
+            let coefficient = f64::from(coefficients[channel * columns + column]);
+            let start =
+                (image * output.proto_channels + channel) * plane + py * output.proto_width + px;
+            for (row, logits) in scratch.logits.chunks_exact_mut(width).enumerate() {
                 let offset = start + row * output.proto_width;
                 let proto = &output.prototypes[offset..offset + width];
                 for (sum, &value) in logits.iter_mut().zip(proto) {
@@ -88,36 +144,41 @@ impl Raster {
             }
         }
 
-        self.pixels.clear();
-        self.pixels.reserve(xs.len() * ys.len());
+        scratch.pixels.clear();
+        scratch.pixels.reserve(xs.len() * ys.len());
         // Neighboring prototype rows occupy opposite slots. During upsampling most
         // consecutive canvas rows blend the same horizontal interpolants.
         let mut cached = [usize::MAX; 2];
+        let mut any = false;
         for y in ys {
             for row in [y.lo, y.hi] {
                 let slot = row % 2;
                 if cached[slot] != row {
                     cached[slot] = row;
                     let start = (row - py) * width;
-                    let logits = &self.logits[start..start + width];
-                    self.horizontal[slot].clear();
-                    self.horizontal[slot].extend(xs.iter().map(|x| {
+                    let logits = &scratch.logits[start..start + width];
+                    scratch.horizontal[slot].clear();
+                    scratch.horizontal[slot].extend(xs.iter().map(|x| {
                         logits[x.lo - px] * (1.0 - x.fraction) + logits[x.hi - px] * x.fraction
                     }));
                 }
             }
-            self.pixels.extend(
-                self.horizontal[y.lo % 2]
+            scratch.pixels.extend(
+                scratch.horizontal[y.lo % 2]
                     .iter()
-                    .zip(&self.horizontal[y.hi % 2])
-                    .map(|(top, bottom)| top * (1.0 - y.fraction) + bottom * y.fraction > 0.0),
+                    .zip(&scratch.horizontal[y.hi % 2])
+                    .map(|(top, bottom)| {
+                        let covered = top * (1.0 - y.fraction) + bottom * y.fraction > 0.0;
+                        any |= covered;
+                        covered
+                    }),
             );
         }
-        self.pixels.contains(&true).then_some(Crop {
+        any.then_some(Crop {
             left,
             top,
             width: xs.len(),
-            pixels: &self.pixels,
+            pixels: &scratch.pixels,
         })
     }
 }
@@ -179,42 +240,85 @@ impl SourceGrid {
     }
 
     #[cfg(feature = "training")]
-    pub(super) fn project_target(&self, mask: &[u8], stride: usize) -> Vec<bool> {
-        if mask.is_empty() || stride == 0 {
-            return Vec::new();
+    pub(super) fn project_target(
+        &self,
+        mask: &[u8],
+        stride: usize,
+    ) -> crate::training::metrics::segmentation::MetricMask {
+        use crate::training::metrics::segmentation::MetricMask;
+        let width = self.columns.len();
+        let mut runs = MetricMask::new(width * self.rows.len());
+        if stride == 0 || mask.is_empty() {
+            return runs;
         }
-        let mut pixels = Vec::with_capacity(self.columns.len() * self.rows.len());
-        for &y in &self.rows {
-            let row = &mask[y * stride..(y + 1) * stride];
-            pixels.extend(self.columns.iter().map(|&x| row[x] != 0));
+        for (y, &source_y) in self.rows.iter().enumerate() {
+            let row = &mask[source_y * stride..(source_y + 1) * stride];
+            let Some(left) = row.iter().position(|&v| v != 0) else {
+                continue;
+            };
+            let right = row.iter().rposition(|&v| v != 0).unwrap() + 1;
+            let xs = Self::visible(&self.columns, left..right);
+            runs.push_row(
+                y * width + xs.start,
+                self.columns[xs].iter().map(|&x| row[x] != 0),
+            );
         }
-        pixels
+        runs
+    }
+
+    fn visible(axis: &[usize], range: Range<usize>) -> Range<usize> {
+        axis.partition_point(|&p| p < range.start)..axis.partition_point(|&p| p < range.end)
+    }
+
+    fn crop_rows(&self, crop: Crop<'_>, mut visit: impl FnMut(usize, &[usize], &[bool])) {
+        let xs = Self::visible(&self.columns, crop.left..crop.left + crop.width);
+        if xs.is_empty() {
+            return;
+        }
+        let ys = Self::visible(
+            &self.rows,
+            crop.top..crop.top + crop.pixels.len() / crop.width,
+        );
+        for y in ys {
+            let origin = (self.rows[y] - crop.top) * crop.width;
+            visit(
+                y * self.columns.len() + xs.start,
+                &self.columns[xs.clone()],
+                &crop.pixels[origin..origin + crop.width],
+            );
+        }
+    }
+
+    #[cfg(feature = "training")]
+    pub(super) fn project_metric(
+        &self,
+        crop: Crop<'_>,
+    ) -> crate::training::metrics::segmentation::MetricMask {
+        use crate::training::metrics::segmentation::MetricMask;
+        let left = crop.left;
+        let mut runs = MetricMask::new(self.columns.len() * self.rows.len());
+        self.crop_rows(crop, |start, columns, row| {
+            runs.push_row(start, columns.iter().map(|&x| row[x - left]));
+        });
+        runs
     }
 
     pub(super) fn project(&self, crop: Crop<'_>) -> InstanceMask {
         let width = self.columns.len();
         let height = self.rows.len();
-        let visible = |axis: &[usize], origin: usize, length: usize| -> Range<usize> {
-            axis.partition_point(|&p| p < origin)..axis.partition_point(|&p| p < origin + length)
-        };
-        let xs = visible(&self.columns, crop.left, crop.width);
-        let ys = visible(&self.rows, crop.top, crop.pixels.len() / crop.width);
+        let left = crop.left;
         let mut data = vec![false; width * height];
-        if !xs.is_empty() {
-            for y in ys {
-                let origin = (self.rows[y] - crop.top) * crop.width;
-                let row = &crop.pixels[origin..origin + crop.width];
-                let dest = &mut data[y * width + xs.start..y * width + xs.end];
-                if self.contiguous_columns {
-                    let start = self.columns[xs.start] - crop.left;
-                    dest.copy_from_slice(&row[start..start + xs.len()]);
-                } else {
-                    for (&x, pixel) in self.columns[xs.clone()].iter().zip(dest) {
-                        *pixel = row[x - crop.left];
-                    }
+        self.crop_rows(crop, |start, columns, row| {
+            let dest = &mut data[start..start + columns.len()];
+            if self.contiguous_columns {
+                let x = columns[0] - left;
+                dest.copy_from_slice(&row[x..x + columns.len()]);
+            } else {
+                for (pixel, &x) in dest.iter_mut().zip(columns) {
+                    *pixel = row[x - left];
                 }
             }
-        }
+        });
         InstanceMask {
             width: width as u32,
             height: height as u32,
@@ -227,6 +331,63 @@ impl SourceGrid {
 mod tests {
     use super::*;
     use image::DynamicImage;
+
+    #[test]
+    fn raster_preserves_a_positive_mask_logit_after_channel_cancellation() {
+        let head = SegmentationOutputCpu {
+            candidates: vec![],
+            prototypes: vec![16_777_216.0, 1.0, -16_777_216.0],
+            proto_width: 1,
+            proto_height: 1,
+            proto_channels: 3,
+            coefficients: vec![vec![1.0; 3]],
+        };
+        let raster = Raster::new(&head, 1, 1);
+        let mut scratch = Scratch::default();
+        let mask = raster
+            .render(&mut scratch, &head, 0, 0, [0.0, 0.0, 1.0, 1.0])
+            .unwrap();
+        assert_eq!(mask.pixels, [true]);
+    }
+
+    #[test]
+    fn raster_uses_each_images_planes_and_keeps_parallel_candidate_order() {
+        let candidates = || {
+            (0..4)
+                .map(|anchor| SegmentationCandidate {
+                    anchor,
+                    class_id: 0,
+                    bbox: crate::BoundingBox {
+                        xmin: 0.0,
+                        ymin: 0.0,
+                        xmax: 32.0,
+                        ymax: 16.0,
+                        confidence: 1.0,
+                    },
+                })
+                .collect()
+        };
+        let head = SegmentationOutputCpu {
+            candidates: vec![candidates(), candidates()],
+            prototypes: vec![1.0, -1.0],
+            proto_width: 1,
+            proto_height: 1,
+            proto_channels: 1,
+            coefficients: vec![vec![1.0, -2.0, 3.0, -4.0], vec![1.0, 2.0, -3.0, -4.0]],
+        };
+        let raster = Raster::new(&head, 32, 16);
+        for (image, expected) in [(0, [0, 2]), (1, [2, 3])] {
+            let rows = head.candidates[image]
+                .iter()
+                .enumerate()
+                .collect::<Vec<_>>();
+            let actual = raster.candidates(&head, image, &rows, |candidate, crop| {
+                assert!(crop.pixels.iter().all(|&pixel| pixel));
+                Some(candidate.anchor)
+            });
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[cfg(feature = "training")]
     #[test]
@@ -257,7 +418,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let grid = SourceGrid::for_validation(&meta, width, height);
-            assert_eq!(grid.project_target(&mask, width), reference);
+            let projected = grid.project_target(&mask, width);
+            assert_eq!(
+                projected,
+                crate::training::metrics::segmentation::MetricMask::from_dense(&reference)
+            );
             assert_eq!(
                 grid.project(Crop {
                     left: 0,
@@ -284,7 +449,10 @@ mod tests {
         let ph = output.proto_height;
         let mut logits = vec![0.0_f64; pw * ph];
         for chn in 0..output.proto_channels {
-            let coeff = f64::from(output.coefficients[chn * output.anchors + anchor]);
+            let coeff = f64::from(
+                output.coefficients[0]
+                    [chn * (output.coefficients[0].len() / output.proto_channels) + anchor],
+            );
             for (p, value) in logits.iter_mut().enumerate() {
                 *value += coeff * f64::from(output.prototypes[chn * pw * ph + p]);
             }
@@ -322,8 +490,7 @@ mod tests {
             prototypes: (0..3 * 13 * 7)
                 .map(|p| ((p * 491 % 31) as f32 - 15.0) / 17.0)
                 .collect(),
-            coefficients: vec![0.1, -2.0, 0.0, 1.3, 1.9, 0.0, -0.75, 2.1, 0.0],
-            anchors: 3,
+            coefficients: vec![vec![0.1, -2.0, 0.0, 1.3, 1.9, 0.0, -0.75, 2.1, 0.0]],
         };
         for (sw, sh) in [(64, 64), (173, 113), (17, 11), (1, 23)] {
             let geometry = LetterboxedImage::ultralytics(&DynamicImage::new_rgb8(sw, sh), 64, 32);
@@ -332,7 +499,8 @@ mod tests {
                 geometry.image().height() as usize,
             );
             let source = SourceGrid::new(&geometry, cw, ch);
-            let mut raster = Raster::new(&head, cw, ch);
+            let raster = Raster::new(&head, cw, ch);
+            let mut scratch = Scratch::default();
             for bbox in [
                 [-2.0, -1.0, 90.0, 80.0],
                 [15.2, 0.9, 15.9, 15.1],
@@ -343,7 +511,7 @@ mod tests {
             ] {
                 for anchor in 0..3 {
                     let expected = reference(&head, anchor, cw, ch, bbox);
-                    let Some(crop) = raster.render(&head, anchor, bbox) else {
+                    let Some(crop) = raster.render(&mut scratch, &head, 0, anchor, bbox) else {
                         assert!(!expected.contains(&true));
                         continue;
                     };
@@ -360,7 +528,19 @@ mod tests {
                             );
                         }
                     }
+                    #[cfg(feature = "training")]
+                    let packed = source.project_metric(Crop {
+                        left: crop.left,
+                        top: crop.top,
+                        width: crop.width,
+                        pixels: crop.pixels,
+                    });
                     let mask = source.project(crop);
+                    #[cfg(feature = "training")]
+                    assert_eq!(
+                        packed,
+                        crate::training::metrics::segmentation::MetricMask::from_dense(&mask.data)
+                    );
                     let (scale, px, py) = geometry.letterbox_geometry();
                     assert_eq!((mask.width, mask.height), (sw, sh));
                     for y in 0..sh {

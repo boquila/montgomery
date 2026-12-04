@@ -17,6 +17,8 @@ pub struct Bottleneck {
     shortcut: bool,
 }
 
+fold_children!(Bottleneck => [conv1, conv2]);
+
 impl Bottleneck {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let identity = x.clone();
@@ -72,6 +74,8 @@ pub struct SppBottleneck {
     conv2: BaseConv,
     m: Vec<MaxPool2d>,
 }
+
+fold_children!(SppBottleneck => [conv1, conv2]);
 
 impl SppBottleneck {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
@@ -138,6 +142,8 @@ pub struct CspBottleneck {
     conv3: BaseConv,
     m: Vec<Bottleneck>,
 }
+
+fold_children!(CspBottleneck => [conv1, conv2, conv3, m]);
 
 impl CspBottleneck {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {

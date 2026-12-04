@@ -21,7 +21,7 @@ pub fn apply(
     {
         *a = ((*a as f32 * ratio + *b as f32 * (1.0 - ratio)).clamp(0., 255.)) as u8;
     }
-    primary.instances = Instances::concatenate(&[primary.instances, secondary.instances])?;
+    primary.instances = Instances::concatenate_owned([primary.instances, secondary.instances])?;
     primary.classes.extend(secondary.classes);
     primary
         .source

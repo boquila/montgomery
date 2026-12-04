@@ -41,6 +41,17 @@ pub trait TrainableTask: Module {
     -> Result<LossOutput, String>;
 }
 
+/// Native sources may provide a compact batch while public callers use the model's standard batch.
+pub(crate) trait BatchLoss<M: TrainableTask> {
+    fn loss(&self, model: &M, context: LossContext) -> Result<LossOutput, String>;
+}
+
+impl<M: TrainableTask> BatchLoss<M> for M::Batch {
+    fn loss(&self, model: &M, context: LossContext) -> Result<LossOutput, String> {
+        model.forward_loss(self, context)
+    }
+}
+
 /// Bounded, epoch-scoped batch producer. Implementations may decode and prefetch lazily, but must
 /// yield exactly `batch_count` batches in deterministic order.
 pub trait EpochBatchSource<Batch> {
@@ -162,6 +173,22 @@ impl Trainer {
 
     pub fn train_epoch<M, F, S>(
         &mut self,
+        model: M,
+        optimizer: ModuleOptimizer,
+        batches: &mut S,
+        external_weight_decay: bool,
+        after_step: F,
+    ) -> Result<(M, ModuleOptimizer, EpochSummary), EngineError>
+    where
+        M: TrainableTask,
+        F: FnMut(&M, u64) -> Result<(), String>,
+        S: EpochBatchSource<M::Batch> + ?Sized,
+    {
+        self.train_batches(model, optimizer, batches, external_weight_decay, after_step)
+    }
+
+    pub(crate) fn train_batches<M, B, F, S>(
+        &mut self,
         mut model: M,
         mut optimizer: ModuleOptimizer,
         batches: &mut S,
@@ -171,7 +198,8 @@ impl Trainer {
     where
         M: TrainableTask,
         F: FnMut(&M, u64) -> Result<(), String>,
-        S: EpochBatchSource<M::Batch> + ?Sized,
+        B: BatchLoss<M>,
+        S: EpochBatchSource<B> + ?Sized,
     {
         let batch_count = batches.batch_count();
         if batch_count == 0 {
@@ -211,8 +239,8 @@ impl Trainer {
                     data_time += data_started.elapsed();
                 }
                 let forward_started = Instant::now();
-                let mut output = model
-                    .forward_loss(&batch, LossContext::from_state(&self.state, &mut anchors))
+                let mut output = batch
+                    .loss(&model, LossContext::from_state(&self.state, &mut anchors))
                     .map_err(EngineError)?;
                 let device = output.total.device();
                 if profile {

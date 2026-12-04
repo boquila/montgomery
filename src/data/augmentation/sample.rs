@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, sync::Arc};
 
 use super::Instances;
 use super::{BBox, BoxFormat, Interpolation, resize};
@@ -20,7 +20,7 @@ pub struct ByteImage {
     height: usize,
     channels: usize,
     color: ColorOrder,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
 }
 
 impl ByteImage {
@@ -59,7 +59,7 @@ impl ByteImage {
             height,
             channels,
             color,
-            data,
+            data: Arc::new(data),
         })
     }
 
@@ -99,10 +99,10 @@ impl ByteImage {
         &self.data
     }
     pub fn data_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+        Arc::make_mut(&mut self.data).as_mut_slice()
     }
     pub(super) fn into_data(self) -> Vec<u8> {
-        self.data
+        Arc::unwrap_or_clone(self.data)
     }
     pub fn offset(&self, x: usize, y: usize, channel: usize) -> usize {
         (y * self.width + x) * self.channels + channel
@@ -113,16 +113,19 @@ impl ByteImage {
     }
     pub fn pixel_mut(&mut self, x: usize, y: usize) -> &mut [u8] {
         let start = self.offset(x, y, 0);
-        &mut self.data[start..start + self.channels]
+        let end = start + self.channels;
+        &mut self.data_mut()[start..end]
     }
 
     pub(super) fn flip_horizontal(&mut self) {
-        for row in self.data.chunks_exact_mut(self.width * self.channels) {
-            match self.channels {
+        let channels = self.channels;
+        let width = self.width;
+        for row in self.data_mut().chunks_exact_mut(width * channels) {
+            match channels {
                 1 => row.reverse(),
                 3 => row.as_chunks_mut::<3>().0.reverse(),
                 channels => {
-                    let (left, right) = row.split_at_mut(self.width / 2 * channels);
+                    let (left, right) = row.split_at_mut(width / 2 * channels);
                     for (a, b) in left
                         .chunks_exact_mut(channels)
                         .zip(right.rchunks_exact_mut(channels))
@@ -136,12 +139,14 @@ impl ByteImage {
 
     pub(super) fn flip_vertical(&mut self) {
         let stride = self.width * self.channels;
-        for y in 0..self.height / 2 {
-            let top = y * stride;
-            let bottom = (self.height - 1 - y) * stride;
-            for offset in 0..stride {
-                self.data.swap(top + offset, bottom + offset);
-            }
+        let height = self.height;
+        let pixels = self.data_mut();
+        let (top, bottom) = pixels.split_at_mut(height / 2 * stride);
+        for (a, b) in top
+            .chunks_exact_mut(stride)
+            .zip(bottom.rchunks_exact_mut(stride))
+        {
+            a.swap_with_slice(b);
         }
     }
 
@@ -164,10 +169,13 @@ impl ByteImage {
         }
         assert_eq!(self.channels, source.channels);
         let bytes = width * self.channels;
+        let start = self.offset(dx, dy, 0);
+        let stride = self.width * self.channels;
+        let pixels = self.data_mut();
         for row in 0..height {
             let from = source.offset(sx, sy + row, 0);
-            let to = self.offset(dx, dy + row, 0);
-            self.data[to..to + bytes].copy_from_slice(&source.data[from..from + bytes]);
+            let to = start + row * stride;
+            pixels[to..to + bytes].copy_from_slice(&source.data[from..from + bytes]);
         }
     }
 }
@@ -380,6 +388,19 @@ impl Error for AugmentationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_pixels_are_shared_until_mutated() {
+        let image = ByteImage::filled(2, 1, 3, ColorOrder::Bgr, 17);
+        let mut partner = image.clone();
+        assert_eq!(image.data().as_ptr(), partner.data().as_ptr());
+        partner.data_mut()[0] = 23;
+        assert_eq!(image.data()[0], 17);
+        assert_eq!(partner.data()[0], 23);
+        let unique = partner.data().as_ptr();
+        let owned = partner.into_data();
+        assert_eq!(owned.as_ptr(), unique);
+    }
 
     #[test]
     fn rectangle_copy_clips_both_images_and_preserves_every_channel() {

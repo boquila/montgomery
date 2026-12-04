@@ -111,11 +111,9 @@ impl Instances {
         if self.format == format {
             return;
         }
-        self.boxes = self
-            .boxes
-            .iter()
-            .map(|b| BBox::from_xyxy(b.xyxy(self.format), format))
-            .collect();
+        for bbox in &mut self.boxes {
+            *bbox = BBox::from_xyxy(bbox.xyxy(self.format), format);
+        }
         self.format = format;
     }
     pub fn denormalize(&mut self, width: f32, height: f32) {
@@ -230,6 +228,9 @@ impl Instances {
         }
     }
     pub fn select(&mut self, indexes: &[usize]) {
+        if indexes.len() == self.len() && indexes.iter().copied().eq(0..self.len()) {
+            return;
+        }
         self.boxes = indexes.iter().map(|&i| self.boxes[i]).collect();
         if let Some(segments) = &mut self.segments {
             *segments = indexes.iter().map(|&i| segments[i].clone()).collect();
@@ -249,26 +250,33 @@ impl Instances {
         keep
     }
     pub fn concatenate(items: &[Self]) -> Result<Self, AugmentationError> {
-        if items.is_empty() {
+        Self::concatenate_owned(items.iter().cloned())
+    }
+
+    pub(super) fn concatenate_owned(
+        items: impl IntoIterator<Item = Self>,
+    ) -> Result<Self, AugmentationError> {
+        let mut items = items.into_iter();
+        let Some(mut merged) = items.next() else {
             return Ok(Self::empty());
-        }
-        let with_segments = items[0].segments.is_some();
-        if items.iter().any(|i| i.segments.is_some() != with_segments) {
-            return Err(AugmentationError::new(
-                "cannot concatenate mixed polygon presence",
-            ));
-        }
-        let mut boxes = Vec::new();
-        let mut segments = with_segments.then(Vec::new);
-        for item in items {
-            let mut item = item.clone();
+        };
+        merged.convert(BoxFormat::Xyxy);
+        merged.normalized = false;
+        for mut item in items {
             item.convert(BoxFormat::Xyxy);
-            boxes.extend(item.boxes);
-            if let (Some(out), Some(value)) = (&mut segments, item.segments) {
-                out.extend(value);
+            merged.boxes.extend(item.boxes);
+            match (&mut merged.segments, item.segments) {
+                (Some(output), Some(segments)) => output.extend(segments),
+                (None, None) => {}
+                _ => {
+                    return Err(AugmentationError::new(
+                        "cannot concatenate mixed polygon presence",
+                    ));
+                }
             }
         }
-        Self::new(boxes, BoxFormat::Xyxy, false, segments)
+        merged.validate()?;
+        Ok(merged)
     }
 }
 
@@ -284,10 +292,15 @@ mod tests {
             None,
         )
         .unwrap();
+        let allocation = i.boxes().as_ptr();
         i.denormalize(100.0, 50.0);
+        assert_eq!(i.boxes().as_ptr(), allocation);
+        i.convert(BoxFormat::Ltwh);
+        assert_eq!(i.boxes()[0].0, [0.0, 0.0, 100.0, 50.0]);
         i.clip(100.0, 50.0);
         i.normalize(100.0, 50.0);
         i.convert(BoxFormat::Xywh);
         assert_eq!(i.boxes()[0].0, [0.5, 0.5, 1.0, 1.0]);
+        assert_eq!(i.boxes().as_ptr(), allocation);
     }
 }
