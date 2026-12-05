@@ -124,6 +124,26 @@ On a saved checkpoint or Burnpack,
 `val --point-radius R --confidence C --json` reports precision, recall, F1, and median matched
 distance at the specified settings. An extra prediction counts as a false positive. With zero matches the median distance is `null`.
 
+## Import and ONNX export
+
+Train directly from a YOLO26 detector Burnpack to initialize the shared layers. For a complete
+PyTorch point head, `pack-weights` accepts a tensor-only `.pt` with a `model` state dict matching
+the [point export graph](../tools/onnx/point.py). Supply the trained stride and input size to reproduce the original predictions. Strides 8 and
+16 have identical weight shapes. The packer checks the backbone, decoder and projections.
+
+```console
+montgomery pack-weights --architecture yolo26s-point --point-stride 2 --imgsz 512 --state point-state.pt --output points.bpk
+montgomery export --model <run>/exports/best.bpk --format onnx --output points.onnx
+```
+
+Set up the [ONNX export environment](../tools/onnx/README.md) once. The portable FP32 graph
+uses the trained input size by default. Override with `--imgsz H,W` for another fixed canvas
+with sides divisible by 32. For input `[N,3,H,W]` and trained stride S, the outputs are
+`heatmap [N,1,H/S,W/S]` (logits) and `offsets [N,2,H/S,W/S]` (dx, dy in cells).
+The ONNX metadata and JSON sidecar record S. To obtain source-image XY coordinates, use the
+same letterbox and peak decoding described above. Export verifies both tensors against Burn
+and ONNX Runtime.
+
 ## Release check results
 
 Release-mode WGPU training on an NVIDIA GeForce RTX 5080 used a pretrained YOLO26n detector

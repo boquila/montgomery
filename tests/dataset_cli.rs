@@ -187,6 +187,78 @@ fn exported_yolo26n_starts_a_new_training_run() {
     );
 }
 
+#[cfg(feature = "training")]
+#[test]
+#[ignore = "runs native WGPU training; use --release"]
+fn native_xy_selects_point_training_and_exports_a_usable_artifact() {
+    let f = Fixture::new();
+    f.file(
+        "points.yaml",
+        "task: point-detect\ntrain: images/train\nval: images/val\n",
+    );
+    for split in ["train", "val"] {
+        f.image(&format!("images/{split}/center.png"), [64, 48]);
+        f.file(&format!("labels/{split}/center.txt"), "0.5 0.5\n");
+    }
+    f.image("images/train/background.png", [48, 64]);
+    let train = f.run(&[
+        "train",
+        "--architecture",
+        "yolo26n",
+        "--data",
+        "points.yaml",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--imgsz",
+        "64",
+        "--point-stride",
+        "2",
+        "--project",
+        "runs",
+    ]);
+    assert!(
+        train.status.success(),
+        "{}",
+        String::from_utf8_lossy(&train.stderr)
+    );
+    let run = fs::read_dir(f.root.join("runs/point-detect"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let checkpoint = run.join("checkpoints/last");
+    let manifest: montgomery::training::checkpoint::CheckpointManifest =
+        serde_json::from_slice(&fs::read(checkpoint.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest.state.optimizer_step, 1);
+    assert_eq!(manifest.config.model.point_stride.unwrap().pixels(), 2);
+    let pack = run.join("exports/best.bpk");
+    let pack = pack.to_str().unwrap();
+    let val = f.json(&["val", "--model", pack, "--data", "points.yaml", "--json"]);
+    assert_eq!(val["point_metrics"]["labels"], 1);
+    let points = f.json(&[
+        "predict",
+        "--model",
+        pack,
+        "--source",
+        "images/val/center.png",
+        "--confidence",
+        "0",
+        "--output",
+        "result.png",
+        "--json",
+    ]);
+    let points = points.as_array().unwrap();
+    assert!(!points.is_empty());
+    assert!(
+        points
+            .iter()
+            .all(|p| p.as_array().is_some_and(|xy| xy.len() == 2))
+    );
+}
+
 #[test]
 fn inspect_and_segmentation_box_classification_pipeline() {
     let f = Fixture::new();

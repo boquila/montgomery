@@ -568,31 +568,31 @@ impl ExportSpec {
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
                 "n",
-                "yolo26n-point",
+                "yolo26n.yaml",
             ),
             Yolo26SPoint => (
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
                 "s",
-                "yolo26s-point",
+                "yolo26s.yaml",
             ),
             Yolo26MPoint => (
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
                 "m",
-                "yolo26m-point",
+                "yolo26m.yaml",
             ),
             Yolo26LPoint => (
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
                 "l",
-                "yolo26l-point",
+                "yolo26l.yaml",
             ),
             Yolo26XPoint => (
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
                 "x",
-                "yolo26x-point",
+                "yolo26x.yaml",
             ),
         };
 
@@ -673,12 +673,11 @@ impl ExportSpec {
     }
 
     pub fn supports_profile(self, profile: OnnxProfile) -> bool {
-        if self.task == ExportTask::PointDetect {
-            return false;
-        }
         match profile {
             OnnxProfile::Portable => true,
-            OnnxProfile::Ultralytics => self.family != ExportFamily::Yolox,
+            OnnxProfile::Ultralytics => {
+                self.family != ExportFamily::Yolox && self.task != ExportTask::PointDetect
+            }
             OnnxProfile::End2end => false,
         }
     }
@@ -704,6 +703,15 @@ mod tests {
             if spec.task == ExportTask::PointDetect {
                 assert_eq!(spec.family, ExportFamily::Yolo26);
                 assert_eq!(spec.model_id.task(), crate::ModelTask::PointDetection);
+                assert!(spec.supports_profile(OnnxProfile::Portable));
+                assert!(!spec.supports_profile(OnnxProfile::Ultralytics));
+                assert_eq!(
+                    spec.outputs
+                        .iter()
+                        .map(|output| output.name)
+                        .collect::<Vec<_>>(),
+                    ["heatmap", "offsets"]
+                );
             }
         }
     }

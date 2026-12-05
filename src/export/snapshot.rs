@@ -38,6 +38,12 @@ struct SemanticReference {
 }
 
 #[derive(Module, Debug)]
+struct PointReference {
+    heatmap: Param<Tensor<4>>,
+    offsets: Param<Tensor<4>>,
+}
+
+#[derive(Module, Debug)]
 struct DepthReference {
     depth: Param<Tensor<4>>,
 }
@@ -83,9 +89,7 @@ pub(crate) fn write_snapshot(
         };
     }
     match &predictor.model {
-        RuntimeModel::PointDetection(_) => {
-            return Err("point-detect supports native Burnpack export only".into());
-        }
+        RuntimeModel::PointDetection(model) => model.save_snapshot(&mut store)?,
         RuntimeModel::Yolox(model) => save!(model.as_ref()),
         RuntimeModel::Yolov3Tiny(model) => save!(model.as_ref()),
         RuntimeModel::Yolov10N(model) => save!(model.as_ref()),
@@ -298,8 +302,15 @@ pub(crate) fn write_references(
             }};
         }
         match &predictor.model {
-            RuntimeModel::PointDetection(_) => {
-                return Err("point-detect supports native Burnpack export only".into());
+            RuntimeModel::PointDetection(model) => {
+                let output = model.forward_points(input);
+                save_reference(
+                    &PointReference {
+                        heatmap: Param::from_tensor(output.heatmap),
+                        offsets: Param::from_tensor(output.offsets),
+                    },
+                    &path,
+                )?;
             }
             RuntimeModel::Yolox(model) => {
                 let output = model.forward(input);

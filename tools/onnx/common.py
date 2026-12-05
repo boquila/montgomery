@@ -74,6 +74,9 @@ def _metadata(manifest: dict) -> dict[str, str]:
         "model_license": manifest["license"],
         "model_notice": manifest["notice"],
     }
+    if manifest["task"] == "point-detect":
+        result["montgomery.point-stride"] = str(manifest["point_stride"])
+        result["montgomery.graph_source"] += f'+montgomery@{manifest["montgomery_git_commit"]}'
     if manifest.get("box_format"):
         result["montgomery.box.format"] = manifest["box_format"]
         result["montgomery.box.space"] = "model-input-pixels"
@@ -102,7 +105,7 @@ def _set_metadata(model: onnx.ModelProto, metadata: dict[str, str]) -> None:
 def _expected_ranks(manifest: dict, names: list[str]) -> dict[str, int]:
     if manifest["profile"] == "ultralytics":
         return {name: (4 if name == "output1" else 3 if manifest["task"] != "classify" else 2) for name in names}
-    ranks = {"boxes": 3, "scores": 3, "coefficients": 3, "prototypes": 4,
+    ranks = {"heatmap": 4, "offsets": 4, "boxes": 3, "scores": 3, "coefficients": 3, "prototypes": 4,
              "logits": 2, "probabilities": 2}
     return {name: ranks[name] for name in names}
 
@@ -124,6 +127,13 @@ def validate_model(path: Path, manifest: dict, output_names: list[str]) -> tuple
             raise RuntimeError(f"{item.name}: expected float32 output")
         if len(tensor_type.shape.dim) != ranks[item.name]:
             raise RuntimeError(f"{item.name}: expected rank {ranks[item.name]}")
+        if manifest["task"] == "point-detect":
+            batch, _, height, width = manifest["input"]["shape"]
+            stride = manifest["point_stride"]
+            expected = [batch, 1 if item.name == "heatmap" else 2, height // stride, width // stride]
+            actual = [dim.dim_value for dim in tensor_type.shape.dim]
+            if actual != expected:
+                raise RuntimeError(f"{item.name}: expected point grid {expected}, got {actual}")
     initializers = [item.name for item in model.graph.initializer]
     if len(initializers) != len(set(initializers)):
         raise RuntimeError("ONNX initializer names are not unique")
@@ -350,6 +360,8 @@ def export_and_validate(
         "artifacts": artifacts,
         "reproducibility": {"timestamp_omitted": bool(manifest["reproducible"]), "dirty_source": manifest["montgomery_git_dirty"]},
     }
+    if manifest["task"] == "point-detect":
+        final["point_stride"] = manifest["point_stride"]
     if not manifest["reproducible"]:
         final["exported_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
     sidecar.write_text(json.dumps(final, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -357,6 +369,14 @@ def export_and_validate(
 
 def postprocessing(manifest: dict) -> list[str]:
     family = manifest["family"]
+    if manifest["task"] == "point-detect":
+        return [
+            "sigmoid heatmap logits and apply the confidence floor",
+            "add offsets (dx, dy) to (column, row) and multiply by point_stride",
+            "invert the letterbox and exclude coordinates outside the source",
+            "select local 3x3 peaks among valid cells, breaking ties in row-major order",
+            "keep up to 300 peaks per image by descending score and return source-pixel XY",
+        ]
     if manifest["task"] == "semantic":
         return ["bilinear upsample logits to the letterboxed canvas with align_corners=false", "crop letterbox padding", "bilinear resize to the source image", "per-pixel argmax over classes"]
     if manifest["task"] == "depth":

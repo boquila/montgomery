@@ -26,8 +26,8 @@ use montgomery::training::runtime::{
 };
 use montgomery::{
     BenchmarkOptions, InferenceBenchmark, ModelId, ModelTask, PredictOptions, Prediction,
-    Predictor, annotate, annotate_depth, annotate_segmentation, annotate_semantic, pack_weights,
-    pack_weights_to,
+    Predictor, annotate, annotate_depth, annotate_segmentation, annotate_semantic,
+    pack_weights_to_with_options,
 };
 use serde::Serialize;
 
@@ -328,6 +328,14 @@ struct PackWeightsArgs {
     /// Tensor-only state produced by tools/export_checkpoint_state.py.
     #[arg(long, value_name = "STATE.pt")]
     state: PathBuf,
+
+    /// Trained heatmap stride for a point state (1, 2, 4, 8, or 16).
+    #[arg(long)]
+    point_stride: Option<montgomery::PointStride>,
+
+    /// Square input side for an imported point state (defaults to the catalog size).
+    #[arg(long, requires = "point_stride")]
+    imgsz: Option<usize>,
 
     /// Native output artifact (defaults to <model>.bpk); must not already exist.
     #[arg(long)]
@@ -692,10 +700,21 @@ fn main() -> montgomery::Result<ExitCode> {
         Command::Predict(args) => predict(args),
         Command::Bench(args) => bench(args),
         Command::PackWeights(args) => {
-            let packed = match args.output {
-                Some(output) => pack_weights_to(args.architecture, &args.state, output)?,
-                None => pack_weights(args.architecture, &args.state)?,
-            };
+            let output = args
+                .output
+                .unwrap_or_else(|| args.architecture.artifact_filename().into());
+            let packed = pack_weights_to_with_options(
+                args.architecture,
+                &args.state,
+                output,
+                args.point_stride
+                    .map(|stride| montgomery::PointPackOptions {
+                        stride,
+                        input_size: args
+                            .imgsz
+                            .unwrap_or_else(|| args.architecture.default_input_size()),
+                    }),
+            )?;
             eprintln!(
                 "Packed {} weights into {} ({} bytes, SHA-256 {})",
                 args.architecture,
@@ -855,11 +874,10 @@ fn export_command(args: ExportArgs) -> montgomery::Result<()> {
 #[cfg(feature = "onnx")]
 fn export_onnx_command(args: ExportArgs) -> montgomery::Result<()> {
     let weights = args.model;
-    let model = ModelId::from_burnpack(&weights)?;
     let output = args
         .output
         .unwrap_or_else(|| weights.with_extension("onnx"));
-    let mut options = OnnxExportOptions::for_model(model, output);
+    let (model, mut options) = OnnxExportOptions::from_burnpack(&weights, output)?;
     if let Some(imgsz) = &args.imgsz {
         let (height, width) = parse_imgsz(imgsz)?;
         options.input_shape = [args.batch, 3, height, width];
@@ -1053,7 +1071,12 @@ fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<(
     if args.tiles.tile_size.is_some() && predictor.task() != ModelTask::PointDetection {
         return Err("--tile-size requires a point-detection model".into());
     }
-    if args.masks && predictor.task() == ModelTask::Detection {
+    if args.masks
+        && matches!(
+            predictor.task(),
+            ModelTask::Detection | ModelTask::PointDetection
+        )
+    {
         return Err("--masks requires a segmentation model".into());
     }
     eprintln!(
@@ -1248,21 +1271,7 @@ fn report_points(
             println!("{x:.2} {y:.2}");
         }
     }
-    let mut annotated = image.to_rgb8();
-    let w = i64::from(annotated.width());
-    let h = i64::from(annotated.height());
-    for &[x, y] in points {
-        let x = (x.round() as i64).min(w - 1);
-        let y = (y.round() as i64).min(h - 1);
-        for delta in -3..=3 {
-            for (px, py) in [(x + delta, y), (x, y + delta)] {
-                if (0..w).contains(&px) && (0..h).contains(&py) {
-                    annotated.put_pixel(px as u32, py as u32, image::Rgb([255, 64, 32]));
-                }
-            }
-        }
-    }
-    annotated.save(output)?;
+    montgomery::annotate_points(image, points).save(output)?;
     Ok(())
 }
 

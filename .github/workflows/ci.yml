@@ -141,8 +141,10 @@ jobs:
       - name: WGPU training and inference parity
         run: cargo test --release --features training --lib wgpu_ -- --ignored --test-threads 1
 
-      - name: Train from an exported YOLO26n Burnpack
-        run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
+      - name: Train and reload exported artifacts
+        run: |
+          cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
+          cargo test --release --features training --test dataset_cli native_xy_selects_point_training_and_exports_a_usable_artifact -- --ignored --exact
         env:
           # Chrome on the hosted runner includes SwiftShader. Mesa's llvmpipe
           # segfaults during the full detector workload on Ubuntu 26.04.

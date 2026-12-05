@@ -57,6 +57,21 @@ pub enum CheckpointState {
 }
 
 impl OnnxExportOptions {
+    /// Resolve the model identity and trained input size from the artifact before exporting.
+    pub fn from_burnpack(path: &Path, output: PathBuf) -> Result<(ModelId, Self)> {
+        let metadata = Predictor::model_metadata(path)?;
+        let model = metadata
+            .model_id
+            .expect("model_metadata requires a model ID");
+        let mut options = Self::for_model(model, output);
+        if model.task() != crate::ModelTask::Classification
+            && let Some(side) = metadata.input_size
+        {
+            options.input_shape = [1, 3, side, side];
+        }
+        Ok((model, options))
+    }
+
     pub fn for_model(model_id: ModelId, output: PathBuf) -> Self {
         Self {
             output,
@@ -188,25 +203,31 @@ fn export_staged(
     let snapshot_for_worker = snapshot_path.clone();
     let input_shape = options.input_shape;
     let write_burn_references = options.verify && options.profile == OnnxProfile::Portable;
-    let (tensor_audit, burn_reference_files, class_names) = std::thread::Builder::new()
-        .name("montgomery-onnx-snapshot".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || -> Result<_> {
-            let predictor = load_export_model(model_id, checkpoint)?;
-            let audit = snapshot::write_snapshot(&predictor, &snapshot_for_worker, spec)?;
-            let references = if write_burn_references {
-                snapshot::write_references(
-                    &predictor,
-                    snapshot_for_worker.parent().unwrap(),
-                    input_shape,
-                )?
-            } else {
-                Vec::new()
-            };
-            Ok((audit, references, predictor.class_names))
-        })?
-        .join()
-        .map_err(|_| "snapshot materialization worker panicked")??;
+    let (tensor_audit, burn_reference_files, point_stride, class_names) =
+        std::thread::Builder::new()
+            .name("montgomery-onnx-snapshot".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || -> Result<_> {
+                let predictor = load_export_model(model_id, checkpoint)?;
+                let audit = snapshot::write_snapshot(&predictor, &snapshot_for_worker, spec)?;
+                let references = if write_burn_references {
+                    snapshot::write_references(
+                        &predictor,
+                        snapshot_for_worker.parent().unwrap(),
+                        input_shape,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    audit,
+                    references,
+                    predictor.point_stride(),
+                    predictor.class_names,
+                ))
+            })?
+            .join()
+            .map_err(|_| "snapshot materialization worker panicked")??;
     let weights_file_sha256 = sha256_file(&snapshot_path)?;
     let weights_sha256 = tensor_audit.content_sha256.clone();
     let burn_references = burn_reference_files
@@ -266,6 +287,7 @@ fn export_staged(
         num_classes: class_names.len(),
         class_names,
         stride: spec.stride,
+        point_stride,
         box_format: spec.box_format,
         nms: spec.nms,
         graph_config: spec.graph_config.into(),
@@ -457,7 +479,7 @@ fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf> {
         });
     if !candidate.is_file() {
         return Err(format!(
-            "Python environment preflight: {} is missing. Create the export environment with:\n  uv venv --python 3.13 target/.venv\n  uv pip sync --python {} tools/onnx/requirements.lock.txt\nNo packages were installed automatically.",
+            "Python environment preflight: {} is missing. Create the export environment with:\n  uv venv --python 3.13 target/.venv\n  uv pip install --python {} -r tools/onnx/requirements.lock.txt\nNo packages were installed automatically.",
             candidate.display(),
             candidate.display()
         )
@@ -477,7 +499,7 @@ fn run_python(
         .args(args)
         .env("MONTGOMERY_ONNX_NO_NETWORK", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::from(std::io::stderr()))
         .stderr(Stdio::inherit())
         .status()
         .map_err(|error| format!("{layer}: failed to launch {}: {error}", python.display()))?;

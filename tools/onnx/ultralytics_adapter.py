@@ -34,6 +34,11 @@ def _construct(manifest: dict, root: Path) -> torch.nn.Module:
     task = manifest["task"]
     cfg = manifest["graph_config"]
     classes = int(manifest["num_classes"])
+    if task == "point-detect":
+        from point import PointGraph
+
+        body = DetectionModel(cfg=cfg, ch=3, verbose=False).model
+        return PointGraph(body, manifest["point_stride"])
     if task == "classify":
         model = ClassificationModel(cfg=cfg, ch=3, nc=classes, verbose=False)
     elif task == "segment":
@@ -53,6 +58,8 @@ def _construct(manifest: dict, root: Path) -> torch.nn.Module:
 
 
 def _allowed_missing(key: str, manifest: dict) -> bool:
+    if manifest["task"] == "point-detect":
+        return key.endswith(".num_batches_tracked")
     if key.endswith("num_batches_tracked") or key.endswith("dfl.conv.weight"):
         return True
     if manifest["family"] in {"yolov10", "yolo26"}:
@@ -111,7 +118,9 @@ def build(manifest: dict, workdir: Path) -> tuple[torch.nn.Module, list[str]]:
     model = _construct(manifest, source).eval().float()
     weights = (workdir / manifest["weights_file"]).resolve(strict=True)
     _load_strict(model, weights, manifest, workdir)
-    if manifest["profile"] == "portable":
+    if manifest["task"] == "point-detect":
+        wrapper = model
+    elif manifest["profile"] == "portable":
         wrapper = UltralyticsPortable(
             model,
             manifest["task"],

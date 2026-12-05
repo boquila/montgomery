@@ -5,7 +5,7 @@
 //! YOLOv8 (n/s/m/l/x), and YOLO12 (n/s/m/l/x) inference paths, plus YOLO11-seg (n/s/m/l/x),
 //! YOLO26-seg (n/s/m/l/x), and YOLOv8-seg (n/s/m/l/x) instance segmentation, the
 //! YOLO26-sem (n/s/m/l/x) semantic segmentation, the YOLO26-depth (n/s/m/l/x) monocular
-//! depth estimation, the YOLO26n-point class-agnostic point detection, and the
+//! depth estimation, class-agnostic point detection on all YOLO26 scales, and the
 //! YOLO26-cls/YOLO11-cls/YOLOv8-cls (n/s/m/l/x) ImageNet-1k classification. Model inference and
 //! post-processing run from Rust, on the Flex CPU backend by default, or on the Wgpu GPU backend
 //! (Vulkan/DX12/Metal) when built with the `gpu` feature. No Python runtime or ONNX runtime is
@@ -994,6 +994,20 @@ fn benchmark_percentile(sorted: &[f64], percentile: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * percentile).round() as usize]
 }
 
+trait PointRuntime: crate::models::point::PointForward {
+    #[cfg(feature = "onnx")]
+    fn save_snapshot(&self, store: &mut burn_store::SafetensorsStore) -> Result<()>;
+}
+
+impl<M: burn::module::Module + crate::models::point::PointForward> PointRuntime for M {
+    #[cfg(feature = "onnx")]
+    fn save_snapshot(&self, store: &mut burn_store::SafetensorsStore) -> Result<()> {
+        use burn_store::ModuleSnapshot;
+        self.save_into(store)?;
+        Ok(())
+    }
+}
+
 #[cfg_attr(not(feature = "pretrained"), allow(dead_code))]
 enum RuntimeModel {
     Yolox(Box<Yolox>),
@@ -1064,7 +1078,7 @@ enum RuntimeModel {
     Yolo26ClsM(Box<crate::models::yolo26::Yolo26ClsM>),
     Yolo26ClsL(Box<crate::models::yolo26::Yolo26ClsL>),
     Yolo26ClsX(Box<crate::models::yolo26::Yolo26ClsX>),
-    PointDetection(Box<dyn crate::models::point::PointForward>),
+    PointDetection(Box<dyn PointRuntime>),
 }
 
 /// A ready-to-run detection, segmentation, point, depth, or classification model on a Burn device.
@@ -3129,6 +3143,28 @@ pub fn pack_weights_to(
     input: impl Into<PathBuf>,
     output: impl Into<PathBuf>,
 ) -> Result<PackedWeights> {
+    pack_weights_to_with_options(model_id, input, output, None)
+}
+
+/// Point model geometry supplied alongside a plain PyTorch state dict.
+#[derive(Clone, Copy, Debug)]
+#[cfg(feature = "pretrained")]
+pub struct PointPackOptions {
+    /// Output heatmap stride used in training.
+    pub stride: PointStride,
+    /// Square input side used for native preprocessing.
+    pub input_size: usize,
+}
+
+/// Pack a tensor-only state, supplying the trained output stride for a point head.
+/// Strides 8 and 16 have identical weight shapes, so a plain state dict cannot distinguish them.
+#[cfg(feature = "pretrained")]
+pub fn pack_weights_to_with_options(
+    model_id: ModelId,
+    input: impl Into<PathBuf>,
+    output: impl Into<PathBuf>,
+    point: Option<PointPackOptions>,
+) -> Result<PackedWeights> {
     let input = input.into();
     let output = output.into();
     if input.extension().and_then(|value| value.to_str()) != Some("pt") {
@@ -3154,6 +3190,21 @@ pub fn pack_weights_to(
         std::fs::create_dir_all(parent)?;
     }
 
+    match (model_id.task(), point) {
+        (ModelTask::PointDetection, None) => {
+            return Err(
+                "point weight import requires the trained --point-stride (1, 2, 4, 8, or 16)"
+                    .into(),
+            );
+        }
+        (ModelTask::PointDetection, Some(options))
+            if options.input_size == 0 || !options.input_size.is_multiple_of(32) =>
+        {
+            return Err("point input size must be a positive multiple of 32".into());
+        }
+        (ModelTask::PointDetection, Some(_)) | (_, None) => {}
+        _ => return Err("--point-stride is only valid for point detection".into()),
+    }
     let packed_path = output.clone();
     let worker = std::thread::Builder::new()
         .name("montgomery-weight-packer".into())
@@ -3165,6 +3216,19 @@ pub fn pack_weights_to(
                     let mut model = <$config>::default().init(&device);
                     model.load_pytorch_weights(&input)?;
                     model.save_burnpack_weights(&output)?;
+                }};
+            }
+            macro_rules! pack_point {
+                ($config:ident) => {{
+                    let options = point.expect("validated point options");
+                    let mut model = $config.init_with_stride(options.stride, &device);
+                    crate::models::yolo26::weights::pack_point_state(
+                        &mut model,
+                        &input,
+                        &output,
+                        model_id,
+                        options.input_size,
+                    )?;
                 }};
             }
             macro_rules! pack_yolox {
@@ -3248,10 +3312,11 @@ pub fn pack_weights_to(
                 ModelId::Yolo26MCls => pack_variant!(Yolo26ClsMConfig),
                 ModelId::Yolo26LCls => pack_variant!(Yolo26ClsLConfig),
                 ModelId::Yolo26XCls => pack_variant!(Yolo26ClsXConfig),
-                // A point model is trained natively; it has no upstream checkpoint to pack.
-                ModelId::Yolo26NPoint | ModelId::Yolo26SPoint | ModelId::Yolo26MPoint | ModelId::Yolo26LPoint | ModelId::Yolo26XPoint => {
-                    return Err(format!("{model_id} is trained natively; use montgomery train --architecture {model_id} and the run's exported .bpk").into());
-                }
+                ModelId::Yolo26NPoint => pack_point!(Yolo26NPointConfig),
+                ModelId::Yolo26SPoint => pack_point!(Yolo26SPointConfig),
+                ModelId::Yolo26MPoint => pack_point!(Yolo26MPointConfig),
+                ModelId::Yolo26LPoint => pack_point!(Yolo26LPointConfig),
+                ModelId::Yolo26XPoint => pack_point!(Yolo26XPointConfig),
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })?;
@@ -3440,6 +3505,28 @@ pub fn annotate(image: &DynamicImage, detections: &[Detection]) -> DynamicImage 
         );
     }
     DynamicImage::ImageRgb8(output)
+}
+
+/// Mark each detected source-image XY position with a cross on a copy of the image.
+pub fn annotate_points(image: &DynamicImage, points: &[[f32; 2]]) -> DynamicImage {
+    let mut annotated = image.to_rgb8();
+    let w = i64::from(annotated.width());
+    let h = i64::from(annotated.height());
+    for &[x, y] in points {
+        if !(0.0..=w as f32).contains(&x) || !(0.0..=h as f32).contains(&y) {
+            continue;
+        }
+        let x = (x.round() as i64).min(w - 1);
+        let y = (y.round() as i64).min(h - 1);
+        for delta in -3..=3 {
+            for (px, py) in [(x + delta, y), (x, y + delta)] {
+                if (0..w).contains(&px) && (0..h).contains(&py) {
+                    annotated.put_pixel(px as u32, py as u32, image::Rgb([255, 64, 32]));
+                }
+            }
+        }
+    }
+    DynamicImage::ImageRgb8(annotated)
 }
 
 /// Draw instance-mask outlines and labeled detection rectangles on a copy of the image.
