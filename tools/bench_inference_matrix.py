@@ -22,8 +22,8 @@ from PIL import Image
 from bench_training_matrix import ROOT, SCENARIOS, run_observed, sha256
 
 
-def observe(command, pixels, task, size, monitor=False):
-    process, _, resources = run_observed(command, 0.1 if monitor else None)
+def observe(command, pixels, task, size, monitor=False, *, env=None):
+    process, _, resources = run_observed(command, 0.1 if monitor else None, env=env)
     if process.returncode:
         raise RuntimeError(process.stdout + process.stderr)
     times = json.loads(process.stdout.splitlines()[-1])

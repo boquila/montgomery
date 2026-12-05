@@ -102,6 +102,58 @@ pub struct ResolvedDataset {
     pub(crate) class_folders: BTreeMap<PathBuf, usize>,
 }
 
+/// Resolve labels using declared class directories, including images nested below them.
+pub(crate) struct ClassificationLabels<'a> {
+    dataset: &'a ResolvedDataset,
+    names: BTreeMap<&'a str, usize>,
+    split_dirs: BTreeSet<&'a Path>,
+}
+
+impl ResolvedDataset {
+    pub(crate) fn classification_labels(&self) -> ClassificationLabels<'_> {
+        ClassificationLabels {
+            dataset: self,
+            names: self
+                .class_names
+                .iter()
+                .enumerate()
+                .map(|(id, name)| (name.as_str(), id))
+                .collect(),
+            split_dirs: self
+                .class_folders
+                .keys()
+                .filter_map(|path| path.parent())
+                .collect(),
+        }
+    }
+}
+
+impl ClassificationLabels<'_> {
+    pub(crate) fn class_id(&self, image: &Path) -> Option<usize> {
+        let mut from_name = None;
+        for folder in image.ancestors().skip(1) {
+            if let Some(&id) = self.dataset.class_folders.get(folder) {
+                return Some(id);
+            }
+            if self.split_dirs.contains(folder) {
+                return None;
+            }
+            if folder == self.dataset.root {
+                break;
+            }
+            // An image list has no declared split directory. Its outermost class folder wins.
+            if let Some(id) = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| self.names.get(n))
+            {
+                from_name = Some(*id);
+            }
+        }
+        from_name
+    }
+}
+
 impl DatasetManifest {
     pub fn load(path: impl AsRef<Path>) -> Result<ResolvedDataset, DatasetError> {
         let manifest = fs::canonicalize(path.as_ref()).map_err(|error| {

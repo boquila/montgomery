@@ -1,9 +1,95 @@
 //! Typed native equivalents of the pinned default Albumentations photometric set.
 
 use super::{
-    ColorOrder,
+    ByteImage, ColorOrder, round_pixel,
     sample::{AugSample, AugmentationError},
 };
+
+/// Apply the same intensity curve to each byte in the image.
+pub(super) fn map_intensities(image: &mut ByteImage, curve: impl Fn(f32) -> f32) {
+    let bytes = image.data_mut();
+    let map = |byte: u8| round_pixel(curve(f32::from(byte)));
+    if bytes.len() < 256 {
+        for byte in bytes {
+            *byte = map(*byte);
+        }
+        return;
+    }
+    let table = std::array::from_fn::<_, 256, _>(|i| map(i as u8));
+    for byte in bytes {
+        *byte = table[usize::from(*byte)];
+    }
+}
+
+/// Keep three rows of horizontal results so the vertical pass can overwrite the input.
+fn filter_3x3<T: Copy + Default>(
+    image: &mut ByteImage,
+    horizontal: impl Fn(u8, u8, u8) -> T,
+    vertical: impl Fn(u8, T, T, T) -> u8,
+) {
+    let channels = image.channels();
+    let stride = image.width() * channels;
+    let prepare = |row: &[u8], output: &mut [T]| {
+        let last = stride - channels;
+        // Replicate the two edge pixels, then filter the contiguous interior.
+        let neighbor = channels.min(last);
+        for c in 0..channels {
+            output[c] = horizontal(row[c], row[c], row[neighbor + c]);
+            output[last + c] = horizontal(row[last - neighbor + c], row[last + c], row[last + c]);
+        }
+        let middle = row.iter().skip(channels);
+        let right = row.iter().skip(2 * channels);
+        for (((out, &a), &b), &c) in output
+            .iter_mut()
+            .skip(channels)
+            .zip(row)
+            .zip(middle)
+            .zip(right)
+        {
+            *out = horizontal(a, b, c);
+        }
+    };
+    let mut current = vec![T::default(); stride];
+    prepare(&image.data()[..stride], &mut current);
+    let mut previous = current.clone();
+    let mut next = vec![T::default(); stride];
+    for y in 0..image.height() {
+        let below = (y + 1).min(image.height() - 1) * stride;
+        prepare(&image.data()[below..below + stride], &mut next);
+        let row = &mut image.data_mut()[y * stride..(y + 1) * stride];
+        for (((byte, &a), &b), &c) in row.iter_mut().zip(&previous).zip(&current).zip(&next) {
+            *byte = vertical(*byte, a, b, c);
+        }
+        std::mem::swap(&mut previous, &mut current);
+        std::mem::swap(&mut current, &mut next);
+    }
+}
+
+/// Apply a transform to each byte and the mean of its 3×3 neighborhood.
+pub(super) fn box_filter_3x3(image: &mut ByteImage, filter: impl Fn(u8, f32) -> u8) {
+    filter_3x3(
+        image,
+        |a, b, c| u16::from(a) + u16::from(b) + u16::from(c),
+        |byte, a, b, c| filter(byte, f32::from(a + b + c) / 9.0),
+    );
+}
+
+fn median_filter_3x3(image: &mut ByteImage) {
+    fn median(a: u8, b: u8, c: u8) -> u8 {
+        a.min(b).max(a.max(b).min(c))
+    }
+    filter_3x3(
+        image,
+        |a, b, c| [a.min(b).min(c), median(a, b, c), a.max(b).max(c)],
+        |_, top, mid, bottom| {
+            // Each row is sorted. The fifth of nine is the median of these three candidates.
+            let low = top[0].max(mid[0]).max(bottom[0]);
+            let middle = median(top[1], mid[1], bottom[1]);
+            let high = top[2].min(mid[2]).min(bottom[2]);
+            median(low, middle, high)
+        },
+    );
+}
 
 pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, AugmentationError> {
     if kernel == 0 || kernel.is_multiple_of(2) {
@@ -11,8 +97,13 @@ pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Augmentat
             "blur kernel must be positive and odd",
         ));
     }
+    if kernel == 3 {
+        box_filter_3x3(&mut sample.image, |_, mean| round_pixel(mean));
+        return Ok(sample);
+    }
     let source = sample.image.clone();
     let radius = (kernel / 2) as isize;
+    let dest = sample.image.data_mut();
     for y in 0..source.height() {
         for x in 0..source.width() {
             for c in 0..source.channels() {
@@ -26,7 +117,7 @@ pub fn blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Augmentat
                         count += 1;
                     }
                 }
-                sample.image.pixel_mut(x, y)[c] = ((sum as f32 / count as f32).round()) as u8;
+                dest[source.offset(x, y, c)] = ((sum as f32 / count as f32).round()) as u8;
             }
         }
     }
@@ -38,9 +129,14 @@ pub fn median_blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Au
             "median blur kernel must be positive and odd",
         ));
     }
+    if kernel == 3 {
+        median_filter_3x3(&mut sample.image);
+        return Ok(sample);
+    }
     let source = sample.image.clone();
     let r = (kernel / 2) as isize;
     let mut values = Vec::with_capacity(kernel * kernel);
+    let dest = sample.image.data_mut();
     for y in 0..source.height() {
         for x in 0..source.width() {
             for c in 0..source.channels() {
@@ -53,7 +149,7 @@ pub fn median_blur(mut sample: AugSample, kernel: usize) -> Result<AugSample, Au
                     }
                 }
                 values.sort_unstable();
-                sample.image.pixel_mut(x, y)[c] = values[values.len() / 2];
+                dest[source.offset(x, y, c)] = values[values.len() / 2];
             }
         }
     }
@@ -76,17 +172,11 @@ pub fn grayscale(mut sample: AugSample) -> Result<AugSample, AugmentationError> 
     Ok(sample)
 }
 pub fn brightness_contrast(mut sample: AugSample, alpha: f32, beta: f32) -> AugSample {
-    for v in sample.image.data_mut() {
-        *v = (*v as f32 * alpha + beta * 255.).round().clamp(0., 255.) as u8;
-    }
+    map_intensities(&mut sample.image, |value| value * alpha + beta * 255.);
     sample
 }
 pub fn gamma(mut sample: AugSample, gamma: f32) -> AugSample {
-    for v in sample.image.data_mut() {
-        *v = (255. * (*v as f32 / 255.).powf(gamma))
-            .round()
-            .clamp(0., 255.) as u8;
-    }
+    map_intensities(&mut sample.image, |value| 255. * (value / 255.).powf(gamma));
     sample
 }
 
@@ -171,4 +261,54 @@ pub fn clahe(sample: AugSample, clip_limit: f32) -> Result<AugSample, Augmentati
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_median_selects_the_middle_of_every_binary_neighborhood() {
+        for mask in 0..512u16 {
+            let pixels = (0..9).map(|i| ((mask >> i) & 1) as u8).collect();
+            let mut image = ByteImage::new(3, 3, 1, ColorOrder::Gray, pixels).unwrap();
+            median_filter_3x3(&mut image);
+            assert_eq!(image.pixel(1, 1)[0], u8::from(mask.count_ones() >= 5));
+        }
+    }
+
+    #[test]
+    fn rolling_box_filter_matches_replicated_edges() {
+        for (w, h) in [(1usize, 1usize), (1, 4), (5, 1), (2, 2), (7, 5)] {
+            for channels in [1, 3, 4] {
+                let source = ByteImage::new(
+                    w,
+                    h,
+                    channels,
+                    ColorOrder::MultiChannel,
+                    (0..w * h * channels).map(|i| (i * 117) as u8).collect(),
+                )
+                .unwrap();
+                let mut actual = source.clone();
+                box_filter_3x3(&mut actual, |byte, mean| {
+                    round_pixel(2.0 * f32::from(byte) - mean)
+                });
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..channels {
+                            let mut sum = 0u16;
+                            for yy in [y.saturating_sub(1), y, (y + 1).min(h - 1)] {
+                                for xx in [x.saturating_sub(1), x, (x + 1).min(w - 1)] {
+                                    sum += u16::from(source.pixel(xx, yy)[c]);
+                                }
+                            }
+                            let expected =
+                                2.0 * f32::from(source.pixel(x, y)[c]) - f32::from(sum) / 9.0;
+                            assert_eq!(actual.pixel(x, y)[c], expected.round() as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

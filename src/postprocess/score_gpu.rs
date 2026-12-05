@@ -50,8 +50,9 @@ fn reduce(
                     second = class as u32;
                     second_score = bits;
                 } else {
+                    // Keep the true row maximum for the first top-k when more classes qualify.
                     first = 0xfffffffeu32;
-                    break;
+                    first_score = first_score.max(second_score).max(bits);
                 }
             }
         }
@@ -87,11 +88,10 @@ pub(super) fn compact(
     let width = if end_to_end { 4 } else { 2 };
     let count = batch.checked_mul(anchors)?;
     let elements = count.checked_mul(classes)?;
-    // Small matrices cost less to read directly. At low confidence, dense rows often
-    // need all classes and a second read would defeat compaction.
+    // Below this size the full matrix is cheaper to read directly.
     if elements < 65_536
         || classes <= width
-        || (end_to_end && (threshold < 0.1 || threshold.is_nan()))
+        || (end_to_end && (threshold <= 0.0 || threshold.is_nan()))
         || elements > u32::MAX as usize / 4
         || scores.dtype() != DType::F32
         || scores.device().is_autodiff()

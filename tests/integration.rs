@@ -301,6 +301,33 @@ fn benchmarks_without_a_source() {
 }
 
 #[test]
+fn folder_prediction_writes_one_json_record_per_image() {
+    let output = montgomery(&[
+        "predict",
+        "--model",
+        "tests/assets/hot-dog-classifier.bpk",
+        "--source",
+        "tests/assets",
+        "--batch",
+        "3",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1);
+    let source = std::path::Path::new(records[0]["source"].as_str().unwrap());
+    assert_eq!(source.file_name().unwrap(), "hot-dog.jpg");
+    assert_eq!(
+        records[0]["prediction"]["classes"][0]["class_name"],
+        "hot_dog"
+    );
+}
+
+#[test]
 fn prediction_options_enforce_the_public_threshold_contract() {
     for value in [0.0, 0.25, 1.0] {
         assert!(

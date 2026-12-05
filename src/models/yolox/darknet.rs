@@ -24,6 +24,8 @@ pub struct CspDarknet {
     dark5: CspBlock,
 }
 
+fold_children!(CspDarknet => [stem, dark2, dark3, dark4, dark5]);
+
 impl CspDarknet {
     pub fn forward(&self, x: Tensor<4>) -> DarknetFeatures {
         let x = self.stem.forward(x);
@@ -120,6 +122,8 @@ pub struct CspBlock {
     c3: CspBottleneck,
     spp: Option<SppBottleneck>,
 }
+
+fold_children!(CspBlock => [conv, c3, spp]);
 
 impl CspBlock {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {

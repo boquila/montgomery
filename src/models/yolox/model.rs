@@ -25,6 +25,8 @@ pub struct Yolox {
     head: Head,
 }
 
+fold_children!(Yolox => [backbone, head]);
+
 impl Yolox {
     pub fn forward(&self, x: Tensor<4>) -> Tensor<3> {
         let features = self.backbone.forward(x);

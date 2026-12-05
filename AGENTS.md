@@ -1,11 +1,21 @@
 # Montgomery agent guide
 
 This directory is the active Rust/Burn crate. Work from the repository root unless a task
-explicitly targets a sibling vendored project. Development checkpoints, fixtures, datasets,
-images, reports, and build output belong under `target/` and must not be committed. User-facing
-Burnpacks use the short `<model>.bpk` name in the repository root and are gitignored.
+explicitly targets a sibling vendored project. Use `target/` for disposable build and test output.
+Store local worktrees, datasets, fixtures, benchmark results, and review drafts that must survive
+`cargo clean` in the gitignored `.montgomery-local/` directory. User-facing Burnpacks use the
+short `<model>.bpk` name in the repository root and are gitignored.
+
+For ongoing performance work in this checkout, start with `.montgomery-local/HANDOFF.md` when present.
 
 For a new family, scale, or task, follow [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) end to end.
+
+## Code reuse
+
+Before fixing a bug or optimizing an operation, trace its callers across model families, scales,
+and tasks. Make the change in the shared implementation. If several callers duplicate the affected
+logic, route them through one implementation so they all receive the fix. Keep family-specific
+math explicit where the architecture or checkpoint requires it.
 
 ## Repository map
 

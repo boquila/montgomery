@@ -13,7 +13,7 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
 use cubecl::{
     ir::{ElemType, FloatKind},
-    prelude::AddressType,
+    prelude::{AddressType, TensorBinding},
 };
 use cubek::{
     convolution::{
@@ -195,6 +195,12 @@ pub(super) fn prepared_conv(
     Some(Tensor::from_primitive::<Wgpu>(output))
 }
 
+pub(super) fn nhwc_binding(tensor: &CubeTensor) -> Option<TensorBinding> {
+    let mut tensor = tensor.clone();
+    tensor.meta.permute(&[0, 2, 3, 1]).ok()?;
+    Some(tensor.binding())
+}
+
 /// CubeK accepts NHWC/OHWI and returns NHWC. Permuting these bindings only changes metadata.
 fn launch(
     x: &CubeTensor,
@@ -218,13 +224,8 @@ fn launch(
         return None;
     }
     let dtype = ElemType::Float(FloatKind::F32);
-    let nhwc = |t: &CubeTensor| {
-        let mut t = t.clone();
-        t.meta.permute(&[0, 2, 3, 1]).ok()?;
-        Some(InputBinding::new(t.binding(), dtype))
-    };
-    let input = nhwc(x)?;
-    let weight = nhwc(w)?;
+    let input = InputBinding::new(nhwc_binding(x)?, dtype);
+    let weight = InputBinding::new(nhwc_binding(w)?, dtype);
     let mut output = CubeTensor::new_contiguous(
         client.clone(),
         x.device.clone(),
@@ -233,7 +234,7 @@ fn launch(
         DType::F32,
     );
     launch_ref(
-        &Strategy::Unit(UnitStrategy::Fixed(UnitTiling::BALANCED)),
+        &Strategy::Unit(UnitStrategy::Fixed(UnitTiling::NARROW)),
         client,
         ConvolutionInputs::Forward {
             input,

@@ -41,6 +41,17 @@ pub trait TrainableTask: Module {
     -> Result<LossOutput, String>;
 }
 
+/// Native sources may provide a compact batch while public callers use the model's standard batch.
+pub(crate) trait BatchLoss<M: TrainableTask> {
+    fn loss(&self, model: &M, context: LossContext) -> Result<LossOutput, String>;
+}
+
+impl<M: TrainableTask> BatchLoss<M> for M::Batch {
+    fn loss(&self, model: &M, context: LossContext) -> Result<LossOutput, String> {
+        model.forward_loss(self, context)
+    }
+}
+
 /// Bounded, epoch-scoped batch producer. Implementations may decode and prefetch lazily, but must
 /// yield exactly `batch_count` batches in deterministic order.
 pub trait EpochBatchSource<Batch> {
@@ -48,21 +59,26 @@ pub trait EpochBatchSource<Batch> {
     fn next_batch(&mut self) -> Result<Option<Batch>, String>;
 }
 
-/// Epoch-dependent criterion switches. Keeping this value outside model modules makes restart
-/// semantics explicit and lets the engine persist the exact loss recipe in [`TrainingState`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LossContext {
+/// Epoch-dependent loss settings and reusable detection geometry. The loss schedule is
+/// restored from [`TrainingState`], and the grid is rebuilt on demand.
+#[derive(Debug)]
+pub struct LossContext<'a> {
+    pub anchors: &'a mut super::geometry::AnchorCache,
     pub yolox_l1: bool,
     pub one_to_many: f32,
     pub one_to_one: f32,
 }
 
-impl LossContext {
-    fn from_state(state: &TrainingState) -> Self {
+impl<'a> LossContext<'a> {
+    pub(crate) fn from_state(
+        state: &TrainingState,
+        anchors: &'a mut super::geometry::AnchorCache,
+    ) -> Self {
         let (one_to_many, one_to_one) = state.dual_loss.as_ref().map_or((1.0, 1.0), |schedule| {
             (schedule.one_to_many, schedule.one_to_one)
         });
         Self {
+            anchors,
             yolox_l1: state.yolox_l1,
             one_to_many,
             one_to_one,
@@ -104,11 +120,15 @@ impl Trainer {
             .checked_mul(config.epochs)
             .ok_or_else(|| EngineError("optimizer step count overflow".into()))?
             as u64;
+        let warmup_steps = match config.schedule {
+            crate::training::config::ScheduleKind::YoloxWarmCosine => config.warmup_steps,
+            _ => config.warmup_steps.min(total_steps.saturating_sub(1)),
+        };
         let scheduler = LrScheduler::new(
             config.schedule,
             config.initial_lr,
             config.final_lr_ratio,
-            config.warmup_steps.min(total_steps.saturating_sub(1)),
+            warmup_steps,
             total_steps,
         )
         .map_err(|error| EngineError(error.into()))?;
@@ -153,6 +173,22 @@ impl Trainer {
 
     pub fn train_epoch<M, F, S>(
         &mut self,
+        model: M,
+        optimizer: ModuleOptimizer,
+        batches: &mut S,
+        external_weight_decay: bool,
+        after_step: F,
+    ) -> Result<(M, ModuleOptimizer, EpochSummary), EngineError>
+    where
+        M: TrainableTask,
+        F: FnMut(&M, u64) -> Result<(), String>,
+        S: EpochBatchSource<M::Batch> + ?Sized,
+    {
+        self.train_batches(model, optimizer, batches, external_weight_decay, after_step)
+    }
+
+    pub(crate) fn train_batches<M, B, F, S>(
+        &mut self,
         mut model: M,
         mut optimizer: ModuleOptimizer,
         batches: &mut S,
@@ -162,7 +198,8 @@ impl Trainer {
     where
         M: TrainableTask,
         F: FnMut(&M, u64) -> Result<(), String>,
-        S: EpochBatchSource<M::Batch>,
+        B: BatchLoss<M>,
+        S: EpochBatchSource<B> + ?Sized,
     {
         let batch_count = batches.batch_count();
         if batch_count == 0 {
@@ -175,8 +212,9 @@ impl Trainer {
         let mut events = Vec::with_capacity(diagnostic_capacity);
         let mut deferred = Vec::<DeferredDiagnostic>::with_capacity(diagnostic_capacity);
         let mut deferred_totals =
-            Vec::<DeferredDiagnostic>::with_capacity(self.config.accumulation);
+            Vec::<DeferredDiagnostic>::with_capacity(self.config.accumulation.min(batch_count));
         let mut optimizer_steps = 0;
+        let mut anchors = Default::default();
         let mut group_start = 0;
         let profile = std::env::var_os("MONTGOMERY_PROFILE_TRAINING").is_some();
         let mut data_time = Duration::ZERO;
@@ -184,29 +222,25 @@ impl Trainer {
         let mut backward_time = Duration::ZERO;
         let mut optimizer_time = Duration::ZERO;
         let mut after_step_time = Duration::ZERO;
-        let mut group = Vec::with_capacity(self.config.accumulation);
         while group_start < batch_count {
-            let group_end = (group_start + self.config.accumulation).min(batch_count);
-            let group_len = group_end - group_start;
-            group.clear();
+            let group_len = self.config.accumulation.min(batch_count - group_start);
+            let group_end = group_start + group_len;
             deferred_totals.clear();
             let mut direct_gradients = None;
-            let data_started = Instant::now();
+            let mut group_device = None;
             for batch_index in group_start..group_end {
-                group.push(batches.next_batch().map_err(EngineError)?.ok_or_else(|| {
+                let data_started = Instant::now();
+                let batch = batches.next_batch().map_err(EngineError)?.ok_or_else(|| {
                     EngineError(format!(
                         "epoch batch source ended at batch {batch_index} of {batch_count}"
                     ))
-                })?);
-            }
-            if profile {
-                data_time += data_started.elapsed();
-            }
-            let mut group_device = None;
-            for (offset, batch) in group.iter().enumerate() {
+                })?;
+                if profile {
+                    data_time += data_started.elapsed();
+                }
                 let forward_started = Instant::now();
-                let mut output = model
-                    .forward_loss(batch, LossContext::from_state(&self.state))
+                let mut output = batch
+                    .loss(&model, LossContext::from_state(&self.state, &mut anchors))
                     .map_err(EngineError)?;
                 let device = output.total.device();
                 if profile {
@@ -220,8 +254,7 @@ impl Trainer {
                 if !output.finite || (!has_deferred_total && !total_value.is_finite()) {
                     return Err(EngineError(format!(
                         "non-finite loss at epoch {} batch {}",
-                        self.state.epoch,
-                        group_start + offset
+                        self.state.epoch, batch_index
                     )));
                 }
                 if !has_deferred_total {
@@ -229,6 +262,41 @@ impl Trainer {
                 }
                 let output_deferred = std::mem::take(&mut output.deferred);
                 let backward_loss = output.backward_loss(group_len);
+                let event_index = events.len();
+                events.push(StepEvent {
+                    epoch: self.state.epoch,
+                    micro_step: self.state.micro_step + (batch_index - group_start + 1) as u64,
+                    optimizer_step: self.state.optimizer_step,
+                    learning_rate: self.scheduler.current_lr(),
+                    total_loss: total_value,
+                    components: output.components,
+                    targets: output.targets,
+                    foreground: output.foreground,
+                });
+                for value in output_deferred {
+                    let diagnostic = DeferredDiagnostic {
+                        event_index,
+                        batch_index,
+                        component: value.component,
+                        total: value.total,
+                        value: value.value,
+                    };
+                    if diagnostic.total {
+                        deferred_totals.push(diagnostic);
+                    } else {
+                        deferred.push(diagnostic);
+                    }
+                }
+                // Read the group losses while the final backward pass is still unqueued.
+                // A failed group cannot update the optimizer, scheduler, or EMA.
+                if batch_index + 1 == group_end {
+                    resolve_deferred_totals(
+                        self.state.epoch,
+                        &mut deferred_totals,
+                        &mut events,
+                        &mut loss_sum,
+                    )?;
+                }
                 let backward_started = Instant::now();
                 let gradients = GradientsParams::from_grads(backward_loss.backward(), &model);
                 if profile {
@@ -246,45 +314,7 @@ impl Trainer {
                 } else {
                     accumulator.accumulate(&model, gradients);
                 }
-                self.state.micro_step += 1;
-                self.state.next_batch = group_start + offset + 1;
-                self.state.accumulation_position = offset + 1;
-                let event_index = events.len();
-                events.push(StepEvent {
-                    epoch: self.state.epoch,
-                    micro_step: self.state.micro_step,
-                    optimizer_step: self.state.optimizer_step,
-                    learning_rate: self.scheduler.current_lr(),
-                    total_loss: total_value,
-                    components: output.components,
-                    targets: output.targets,
-                    foreground: output.foreground,
-                });
-                for value in output_deferred {
-                    let diagnostic = DeferredDiagnostic {
-                        event_index,
-                        batch_index: group_start + offset,
-                        component: value.component,
-                        total: value.total,
-                        value: value.value,
-                    };
-                    if diagnostic.total {
-                        deferred_totals.push(diagnostic);
-                    } else {
-                        deferred.push(diagnostic);
-                    }
-                }
             }
-            // A detached total is still a safety guard, not merely reporting data. Resolve every
-            // total at the optimizer boundary so a non-finite loss can never update model or EMA
-            // state. Named component diagnostics remain chunked because the finite total already
-            // covers the connected objective.
-            resolve_deferred_totals(
-                self.state.epoch,
-                &mut deferred_totals,
-                &mut events,
-                &mut loss_sum,
-            )?;
             let lr = self.scheduler.step();
             let optimizer_started = Instant::now();
             let gradients = direct_gradients.unwrap_or_else(|| accumulator.grads());
@@ -304,6 +334,9 @@ impl Trainer {
                     .map_err(|error| EngineError(error.to_string()))?;
                 optimizer_time += optimizer_started.elapsed();
             }
+            // Advance persisted progress only after the complete group has updated the model.
+            self.state.micro_step += group_len as u64;
+            self.state.next_batch = group_end;
             self.state.optimizer_step += 1;
             self.state.accumulation_position = 0;
             let after_step_started = Instant::now();
@@ -541,6 +574,118 @@ mod tests {
             .unwrap();
             assert_eq!(resolved.warmup_steps, expected);
             assert_eq!(trainer.scheduler.warmup_steps, expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn accumulation_releases_each_batch_and_commits_only_complete_groups() {
+        use super::{EpochBatchSource, LossContext, TrainableTask};
+        use crate::{
+            ModelId,
+            training::{ModelSpec, TrainingConfig, loss::common::LossOutput},
+        };
+        use burn::{
+            nn::{Linear, LinearConfig},
+            optim::SgdConfig,
+        };
+        use std::rc::{Rc, Weak};
+
+        #[derive(burn::module::Module, Debug)]
+        struct Probe {
+            linear: Linear,
+        }
+        impl TrainableTask for Probe {
+            type Batch = Rc<f32>;
+            fn forward_loss(
+                &self,
+                batch: &Self::Batch,
+                _: LossContext,
+            ) -> Result<LossOutput, String> {
+                let total = self.linear.weight.val().sum() * **batch;
+                Ok(LossOutput {
+                    total_value: f32::NAN,
+                    deferred: vec![crate::training::loss::common::DeferredScalar::total(
+                        total.clone(),
+                    )],
+                    total,
+                    finite: true,
+                    backward_multiplier: None,
+                    components: Default::default(),
+                    targets: 0,
+                    foreground: 0,
+                })
+            }
+        }
+        struct Source {
+            remaining: usize,
+            previous: Weak<f32>,
+            non_finite: bool,
+        }
+        impl EpochBatchSource<Rc<f32>> for Source {
+            fn batch_count(&self) -> usize {
+                4
+            }
+            fn next_batch(&mut self) -> Result<Option<Rc<f32>>, String> {
+                assert!(self.previous.upgrade().is_none());
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                let batch = Rc::new(if self.non_finite && self.remaining == 2 {
+                    f32::NAN
+                } else {
+                    self.remaining as f32
+                });
+                self.remaining -= 1;
+                self.previous = Rc::downgrade(&batch);
+                Ok(Some(batch))
+            }
+        }
+        let spec = ModelSpec::new(ModelId::YoloxNano, vec!["object".into()], None).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "montgomery-accumulation-{}-{nonce}",
+            std::process::id()
+        ));
+        for (available, non_finite, micro, updates) in [
+            (4, false, 4, 2),
+            (3, false, 3, 1),
+            (2, false, 0, 0),
+            (4, true, 0, 0),
+        ] {
+            let mut config = TrainingConfig::yolox(spec.clone(), "data.yaml".into(), root.clone());
+            config.accumulation = 3;
+            let mut trainer =
+                Trainer::create(config, &format!("stream-{available}-{non_finite}"), 4).unwrap();
+            let model = Probe {
+                linear: LinearConfig::new(1, 1).init(&burn::tensor::Device::flex().autodiff()),
+            };
+            let mut source = Source {
+                remaining: available,
+                previous: Weak::new(),
+                non_finite,
+            };
+            let mut ema = crate::training::ema::EmaState::new(0.9999).unwrap();
+            let result = trainer.train_epoch(
+                model,
+                SgdConfig::new().init(),
+                &mut source,
+                false,
+                |_, _| {
+                    ema.next_decay();
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), available == 4 && !non_finite);
+            assert_eq!(ema.updates, updates);
+            assert_eq!(trainer.scheduler.next_step, updates);
+            assert_eq!(
+                (trainer.state.micro_step, trainer.state.optimizer_step),
+                (micro, updates)
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }

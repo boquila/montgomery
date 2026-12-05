@@ -93,17 +93,7 @@ fn paste(
         image.clone()
     } else {
         let mut image = primary.image.clone();
-        let w = image.width();
-        for y in 0..image.height() {
-            for x in 0..w / 2 {
-                let other = w - 1 - x;
-                for c in 0..image.channels() {
-                    let a = image.offset(x, y, c);
-                    let b = image.offset(other, y, c);
-                    image.data_mut().swap(a, b);
-                }
-            }
-        }
+        image.flip_horizontal();
         image
     };
     let polygons = candidates
@@ -118,14 +108,16 @@ fn paste(
             mask[j] |= v;
         }
     }
-    for y in 0..primary.image.height() {
-        for x in 0..primary.image.width() {
-            if mask[y * primary.image.width() + x] != 0 {
-                primary
-                    .image
-                    .pixel_mut(x, y)
-                    .copy_from_slice(source_image.pixel(x, y));
-            }
+    let channels = primary.image.channels();
+    for ((dst, src), covered) in primary
+        .image
+        .data_mut()
+        .chunks_exact_mut(channels)
+        .zip(source_image.data().chunks_exact(channels))
+        .zip(mask)
+    {
+        if covered != 0 {
+            dst.copy_from_slice(src);
         }
     }
     candidates.select(&indexes);
@@ -135,7 +127,7 @@ fn paste(
     } else {
         indexes.iter().map(|&i| primary.classes[i]).collect()
     };
-    primary.instances = Instances::concatenate(&[primary.instances, candidates])?;
+    primary.instances = Instances::concatenate_owned([primary.instances, candidates])?;
     primary.classes.extend(classes);
     primary.geometry.reversible = false;
     let _ = flipped;

@@ -4,9 +4,12 @@
 
 use super::{
     AugRng, AugmentationTrace, AutoAugmentPolicy, ByteImage, ColorOrder, Interpolation,
-    ResolvedAugmentationConfig, SeedKey, TraceEvent, TraceValue,
-    resize::{mat_mul, resize, warp},
+    ResolvedAugmentationConfig, SeedKey, TraceValue,
+    photometric::map_intensities,
+    resize::{mat_mul, resize, resize_region, warp},
+    round_pixel,
     sample::AugmentationError,
+    trace::record_event,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,15 +38,78 @@ impl ClassificationPipeline {
         class_id: u32,
         key: SeedKey<'_>,
     ) -> Result<FormattedClassificationSample, AugmentationError> {
-        self.apply_traced(image, class_id, key).map(|value| value.0)
+        self.apply_formatted(image, class_id, key, None)
     }
 
     pub fn apply_traced(
         &self,
-        mut image: ByteImage,
+        image: ByteImage,
         class_id: u32,
         key: SeedKey<'_>,
     ) -> Result<(FormattedClassificationSample, AugmentationTrace), AugmentationError> {
+        let mut trace = AugmentationTrace::new(format!("class-{class_id}"));
+        let sample = self.apply_formatted(image, class_id, key, Some(&mut trace))?;
+        Ok((sample, trace))
+    }
+
+    fn apply_formatted(
+        &self,
+        image: ByteImage,
+        class_id: u32,
+        key: SeedKey<'_>,
+        trace: Option<&mut AugmentationTrace>,
+    ) -> Result<FormattedClassificationSample, AugmentationError> {
+        Ok(FormattedClassificationSample {
+            image_chw_f32: self.apply_pixels(image, key, trace, |image| {
+                let mut out = vec![0.; image.data().len()];
+                self.write_normalized_chw(image, &mut out)?;
+                Ok(out)
+            })?,
+            image_shape: self.image_shape(),
+            class_id,
+        })
+    }
+
+    pub(crate) fn image_shape(&self) -> [usize; 3] {
+        let side = self.config.config.imgsz;
+        [3, side, side]
+    }
+
+    pub(crate) fn write_normalized_chw(
+        &self,
+        image: ByteImage,
+        out: &mut [f32],
+    ) -> Result<(), AugmentationError> {
+        let config = &self.config.config;
+        let (mean, std) = (config.classification_mean, config.classification_std);
+        if std.iter().any(|v| *v <= 0. || !v.is_finite()) {
+            return Err(AugmentationError::new(
+                "normalization standard deviations must be positive",
+            ));
+        }
+        let pixels = image.data().as_chunks::<3>().0;
+        if out.len() != image.data().len() {
+            return Err(AugmentationError::new("batch slot and image sizes differ"));
+        }
+        for (channel, plane) in out.chunks_exact_mut(pixels.len()).enumerate() {
+            let values = std::array::from_fn::<_, 256, _>(|v| {
+                (v as f32 / 255. - mean[channel]) / std[channel]
+            });
+            for (dst, rgb) in plane.iter_mut().zip(pixels) {
+                *dst = values[usize::from(rgb[channel])];
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply random erasing after formatting so its fill is zero in the chosen representation.
+    pub(crate) fn apply_pixels<T: Copy + Default, P: AsMut<[T]>>(
+        &self,
+        mut image: ByteImage,
+        key: SeedKey<'_>,
+        mut trace: Option<&mut AugmentationTrace>,
+        format: impl FnOnce(ByteImage) -> Result<P, AugmentationError>,
+    ) -> Result<P, AugmentationError> {
         if image.channels() != 3 {
             return Err(AugmentationError::new(
                 "classification requires a three-channel image",
@@ -55,7 +121,6 @@ impl ClassificationPipeline {
             }
             image.set_color(ColorOrder::Rgb);
         }
-        let mut trace = AugmentationTrace::new(format!("class-{class_id}"));
         let mut rng = AugRng::new(key);
         let side = self.config.config.imgsz;
         if self.config.training {
@@ -66,54 +131,64 @@ impl ClassificationPipeline {
                 self.config.config.classification_crop_scale,
                 self.config.config.classification_crop_ratio,
             );
-            let mut crop_event = TraceEvent::new("classify/crop", "random-resized-crop", true, 1);
-            crop_event.params.insert(
-                "rectangle".into(),
-                TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
+            record_event(
+                trace.as_deref_mut(),
+                "classify/crop",
+                "random-resized-crop",
+                true,
+                [1, 1],
+                || {
+                    [(
+                        "rectangle".into(),
+                        TraceValue::Integers(rect.into_iter().map(|v| v as i64).collect()),
+                    )]
+                },
             );
-            trace.events.push(crop_event);
-            image = crop(&image, rect)?;
-            image = resize(&image, side, side, Interpolation::Bilinear)?;
+            image = resize_region(&image, rect, [side, side], Interpolation::Bilinear)?;
             let horizontal = rng.gate(0.5);
             if horizontal {
-                flip_image_horizontal(&mut image);
+                image.flip_horizontal();
             }
-            trace.events.push(TraceEvent::new(
+            record_event(
+                trace.as_deref_mut(),
                 "classify/hflip",
                 "horizontal-flip",
                 horizontal,
-                1,
-            ));
+                [1, 1],
+                || [],
+            );
             let vertical = self.config.config.flipud > 0. && rng.gate(self.config.config.flipud);
             if vertical {
-                flip_image_vertical(&mut image);
+                image.flip_vertical();
             }
-            trace.events.push(TraceEvent::new(
+            record_event(
+                trace.as_deref_mut(),
                 "classify/vflip",
                 "vertical-flip",
                 vertical,
-                1,
-            ));
+                [1, 1],
+                || [],
+            );
             if self.config.config.auto_augment == AutoAugmentPolicy::Randaugment {
                 randaugment(&mut image, &mut rng, 2, 9, 31)?;
             }
-            let mut policy = TraceEvent::new(
+            record_event(
+                trace.as_deref_mut(),
                 "classify/policy",
                 "auto-augment",
                 self.config.config.auto_augment != AutoAugmentPolicy::None,
-                1,
+                [1, 1],
+                || {
+                    [
+                        (
+                            "policy".into(),
+                            TraceValue::Text(format!("{:?}", self.config.config.auto_augment)),
+                        ),
+                        ("num_ops".into(), TraceValue::Integer(2)),
+                        ("magnitude".into(), TraceValue::Integer(9)),
+                    ]
+                },
             );
-            policy.params.insert(
-                "policy".into(),
-                TraceValue::Text(format!("{:?}", self.config.config.auto_augment)),
-            );
-            policy
-                .params
-                .insert("num_ops".into(), TraceValue::Integer(2));
-            policy
-                .params
-                .insert("magnitude".into(), TraceValue::Integer(9));
-            trace.events.push(policy);
             if self.config.config.auto_augment == AutoAugmentPolicy::None
                 || self.config.config.classification_force_color_jitter
             {
@@ -135,28 +210,36 @@ impl ClassificationPipeline {
             )?;
             let left = (image.width() - side) / 2;
             let top = (image.height() - side) / 2;
-            image = crop(&image, [left, top, left + side, top + side])?;
-            let mut event = TraceEvent::new("classify/validation", "resize-center-crop", true, 1);
-            event.params.insert(
-                "crop".into(),
-                TraceValue::Integers(vec![
-                    left as i64,
-                    top as i64,
-                    (left + side) as i64,
-                    (top + side) as i64,
-                ]),
+            image = resize_region(
+                &image,
+                [left, top, left + side, top + side],
+                [side, side],
+                Interpolation::Bilinear,
+            )?;
+            record_event(
+                trace.as_deref_mut(),
+                "classify/validation",
+                "resize-center-crop",
+                true,
+                [1, 1],
+                || {
+                    [(
+                        "crop".into(),
+                        TraceValue::Integers(vec![
+                            left as i64,
+                            top as i64,
+                            (left + side) as i64,
+                            (top + side) as i64,
+                        ]),
+                    )]
+                },
             );
-            trace.events.push(event);
         }
-        let mut chw = to_normalized_chw(
-            &image,
-            self.config.config.classification_mean,
-            self.config.config.classification_std,
-        )?;
+        let mut chw = format(image)?;
         let erase_gate = self.config.training && rng.gate(self.config.config.erasing);
         let erased = if erase_gate {
             random_erasing(
-                &mut chw,
+                chw.as_mut(),
                 [3, side, side],
                 &mut rng,
                 [0.02, 0.33],
@@ -166,19 +249,15 @@ impl ClassificationPipeline {
         } else {
             false
         };
-        let mut erase_event = TraceEvent::new("classify/erase", "random-erasing", erased, 1);
-        erase_event
-            .params
-            .insert("gate".into(), TraceValue::Bool(erase_gate));
-        trace.events.push(erase_event);
-        Ok((
-            FormattedClassificationSample {
-                image_chw_f32: chw,
-                image_shape: [3, side, side],
-                class_id,
-            },
+        record_event(
             trace,
-        ))
+            "classify/erase",
+            "random-erasing",
+            erased,
+            [1, 1],
+            || [("gate".into(), TraceValue::Bool(erase_gate))],
+        );
+        Ok(chw)
     }
 }
 
@@ -221,36 +300,6 @@ pub fn random_resized_crop_rect(
         (width + w) / 2,
         (height + h) / 2,
     ]
-}
-
-fn crop(image: &ByteImage, r: [usize; 4]) -> Result<ByteImage, AugmentationError> {
-    if r[2] <= r[0] || r[3] <= r[1] || r[2] > image.width() || r[3] > image.height() {
-        return Err(AugmentationError::new("crop rectangle outside image"));
-    }
-    let mut out = ByteImage::filled(r[2] - r[0], r[3] - r[1], image.channels(), image.color(), 0);
-    out.copy_rect_from(image, [r[0], r[1]], [0, 0], [out.width(), out.height()]);
-    Ok(out)
-}
-fn flip_image_horizontal(image: &mut ByteImage) {
-    let w = image.width();
-    for y in 0..image.height() {
-        for x in 0..w / 2 {
-            for c in 0..image.channels() {
-                let a = image.offset(x, y, c);
-                let b = image.offset(w - 1 - x, y, c);
-                image.data_mut().swap(a, b);
-            }
-        }
-    }
-}
-fn flip_image_vertical(image: &mut ByteImage) {
-    let row = image.width() * image.channels();
-    for y in 0..image.height() / 2 {
-        let other = image.height() - 1 - y;
-        for x in 0..row {
-            image.data_mut().swap(y * row + x, other * row + x);
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,53 +453,25 @@ enum Enhance {
 fn enhance(image: &mut ByteImage, m: f32, kind: Enhance) {
     let factor = 1.0 + m;
     match kind {
-        Enhance::Brightness => {
-            for v in image.data_mut() {
-                *v = (*v as f32 * factor).round().clamp(0., 255.) as u8
-            }
-        }
+        Enhance::Brightness => map_intensities(image, |value| value * factor),
         Enhance::Color => {
             for p in image.data_mut().as_chunks_mut::<3>().0 {
-                let gray =
-                    (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).round();
+                let gray = f32::from(round_pixel(
+                    0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]),
+                ));
                 for v in p {
-                    *v = (gray + (*v as f32 - gray) * factor).round().clamp(0., 255.) as u8;
+                    *v = round_pixel(gray + (f32::from(*v) - gray) * factor);
                 }
             }
         }
         Enhance::Contrast => {
             let mean =
                 image.data().iter().map(|v| *v as f32).sum::<f32>() / image.data().len() as f32;
-            for v in image.data_mut() {
-                *v = (mean + (*v as f32 - mean) * factor).round().clamp(0., 255.) as u8;
-            }
+            map_intensities(image, |value| mean + (value - mean) * factor);
         }
-        Enhance::Sharpness => {
-            let old = image.clone();
-            for y in 0..image.height() {
-                for x in 0..image.width() {
-                    for c in 0..3 {
-                        let mut avg = 0.;
-                        let mut n = 0.;
-                        for dy in -1..=1 {
-                            for dx in -1..=1 {
-                                let xx =
-                                    (x as isize + dx).clamp(0, image.width() as isize - 1) as usize;
-                                let yy = (y as isize + dy).clamp(0, image.height() as isize - 1)
-                                    as usize;
-                                avg += old.pixel(xx, yy)[c] as f32;
-                                n += 1.;
-                            }
-                        }
-                        let original = old.pixel(x, y)[c] as f32;
-                        image.pixel_mut(x, y)[c] = (avg / n + (original - avg / n) * factor)
-                            .round()
-                            .clamp(0., 255.)
-                            as u8;
-                    }
-                }
-            }
-        }
+        Enhance::Sharpness => super::photometric::box_filter_3x3(image, |byte, mean| {
+            round_pixel(mean + (f32::from(byte) - mean) * factor)
+        }),
     }
 }
 fn autocontrast(image: &mut ByteImage) {
@@ -541,29 +562,8 @@ fn color_jitter(
     }
     Ok(())
 }
-fn to_normalized_chw(
-    image: &ByteImage,
-    mean: [f32; 3],
-    std: [f32; 3],
-) -> Result<Vec<f32>, AugmentationError> {
-    if std.iter().any(|v| *v <= 0. || !v.is_finite()) {
-        return Err(AugmentationError::new(
-            "normalization standard deviations must be positive",
-        ));
-    }
-    let mut out = vec![0.; image.data().len()];
-    for y in 0..image.height() {
-        for x in 0..image.width() {
-            for c in 0..3 {
-                out[(c * image.height() + y) * image.width() + x] =
-                    (image.pixel(x, y)[c] as f32 / 255. - mean[c]) / std[c];
-            }
-        }
-    }
-    Ok(out)
-}
-fn random_erasing(
-    data: &mut [f32],
+fn random_erasing<T: Copy + Default>(
+    data: &mut [T],
     shape: [usize; 3],
     rng: &mut AugRng,
     scale: [f32; 2],
@@ -581,11 +581,9 @@ fn random_erasing(
             let top = rng.uniform_inclusive_i32(0, (h - eh) as i32) as usize;
             let left = rng.uniform_inclusive_i32(0, (w - ew) as i32) as usize;
             for ch in 0..c {
-                let fill = 0.0;
                 for y in top..top + eh {
-                    for x in left..left + ew {
-                        data[(ch * h + y) * w + x] = fill;
-                    }
+                    let start = (ch * h + y) * w + left;
+                    data[start..start + ew].fill(T::default());
                 }
             }
             return true;
@@ -625,5 +623,55 @@ mod tests {
                 assert_eq!(image.data().len(), base.data().len());
             }
         }
+    }
+
+    #[test]
+    fn compact_training_pixels_match_normalization_after_random_erasing() {
+        use crate::{data::augmentation::AugmentationConfig, training::TaskKind};
+        let config = AugmentationConfig {
+            imgsz: 32,
+            erasing: 1.0,
+            ..AugmentationConfig::for_task(TaskKind::Classify)
+        };
+        let pipeline =
+            ClassificationPipeline::new(config.resolve(TaskKind::Classify, true).unwrap()).unwrap();
+        let image = ByteImage::new(
+            29,
+            37,
+            3,
+            ColorOrder::Bgr,
+            (0..29 * 37 * 3).map(|i| (i * 37) as u8).collect(),
+        )
+        .unwrap();
+        let key = SeedKey {
+            run_seed: 7,
+            epoch: 1,
+            logical_position: 3,
+            sample_index: 5,
+            rank: 0,
+            path: "class/image",
+        };
+        let (expected, trace) = pipeline
+            .apply_traced(image.clone(), 2, key.clone())
+            .unwrap();
+        let mut actual_trace = AugmentationTrace::new("class-2");
+        assert_eq!(
+            expected,
+            pipeline.apply(image.clone(), 2, key.clone()).unwrap()
+        );
+        let bytes = pipeline
+            .apply_pixels(image, key, Some(&mut actual_trace), |image| {
+                Ok(image.into_chw(false))
+            })
+            .unwrap();
+        assert!(trace.events.last().unwrap().applied);
+        assert_eq!(trace, actual_trace);
+        assert_eq!(
+            expected.image_chw_f32,
+            bytes
+                .into_iter()
+                .map(|v| f32::from(v) / 255.)
+                .collect::<Vec<_>>()
+        );
     }
 }

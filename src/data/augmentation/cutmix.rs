@@ -98,7 +98,7 @@ pub fn apply(
             p[1] = p[1].clamp(rf[1], rf[3]);
         }
     }
-    primary.instances = Instances::concatenate(&[primary.instances, secondary.instances])?;
+    primary.instances = Instances::concatenate_owned([primary.instances, secondary.instances])?;
     primary.classes.extend(secondary.classes);
     primary
         .source

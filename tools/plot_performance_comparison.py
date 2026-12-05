@@ -1,4 +1,7 @@
-"""Plot inference and training wall time and memory from the two measured matrices."""
+"""Redraw the comparison charts from recorded measurements.
+
+    uv run --locked --project tools tools/plot_performance_comparison.py docs/performance-comparison.json docs/assets
+"""
 
 import argparse
 import json
@@ -10,6 +13,10 @@ import numpy as np
 from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
+if __package__:
+    from .performance_data import larger_training_rows
+else:
+    from performance_data import larger_training_rows
 
 FRAMEWORKS = {
     "native": ("Montgomery (Burn / WGPU)", "#33DA72"),
@@ -18,6 +25,7 @@ FRAMEWORKS = {
 TASKS = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation",
          "semantic": "Semantic segmentation", "depth": "Depth estimation"}
 MEMORY = [("ram", "Peak RAM · GiB"), ("vram", "Peak dedicated VRAM · GiB")]
+TRAINING_SUBTITLE = "Montgomery vs Ultralytics (1:1) · Same model, dataset, input size, batch size, epoch count and GPU"
 
 
 def gib(value):
@@ -30,7 +38,7 @@ def chart_rows(entries):
     groups = []
     y = 0
     for entry in ordered:
-        group = f'{entry["imgsz"]} px · {TASKS[entry["task"]]}'
+        group = entry.get("group_label", f'{entry["imgsz"]} px · {TASKS[entry["task"]]}')
         if not groups or groups[-1][1] != group:
             groups.append((y, group))
             y += 0.9
@@ -127,15 +135,25 @@ def training_charts(training, output):
         train_rows.append(row)
         if any(row[key][metric] is not None for key in FRAMEWORKS for metric, _ in MEMORY):
             memory_rows.append(row)
-    subtitle = "Montgomery vs Ultralytics (1:1) · Same model, dataset, input size, batch size, epoch count and GPU"
     paired_metrics(train_rows, [("seconds", "Median wall time · seconds (whiskers show min–max)")], output / "trial-repeatability.png",
-                   "Training time", subtitle, show_range=True)
+                   "Training time", TRAINING_SUBTITLE, show_range=True)
     if memory_rows:
-        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory", subtitle)
+        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory", TRAINING_SUBTITLE)
 
 
-def comparison_charts(training, inference, output):
+def larger_training_charts(scaling, output):
+    rows = [dict(row, imgsz=row["input_px"], group_label=f'{row["dataset"]} · {row["training_images"]:,} images',
+                 model=f'{row["model"]} · {row["input_px"]} px · batch {row["batch"]}')
+            for row in larger_training_rows(scaling)]
+    timing = [("warm_epoch_seconds", "Warm epoch · seconds"), ("wall_seconds", "Three epochs · seconds")]
+    paired_metrics(rows, timing, output / "larger-training-time.png", "Training time on larger datasets", TRAINING_SUBTITLE)
+    paired_metrics(rows, MEMORY, output / "larger-training-memory.png", "Training memory on larger datasets", TRAINING_SUBTITLE)
+
+
+def comparison_charts(training, inference, output, *, scaling=None):
     training_charts(training, output)
+    if scaling is not None:
+        larger_training_charts(scaling, output)
     infer_rows = []
     for entry in inference:
         row = dict(entry)
@@ -157,13 +175,16 @@ def comparison_charts(training, inference, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("training", type=Path)
-    parser.add_argument("inference", type=Path)
+    parser.add_argument("results", type=Path, help="published comparison JSON or training run JSON")
+    parser.add_argument("inference", type=Path, nargs="?", help="inference run JSON when plotting separate runs")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    training = json.loads(args.training.read_text(encoding="utf-8"))["scenarios"]
-    inference = json.loads(args.inference.read_text(encoding="utf-8"))["models"]
-    comparison_charts(training, inference, args.output)
+    source = json.loads(args.results.read_text(encoding="utf-8"))
+    if args.inference:
+        inference = json.loads(args.inference.read_text(encoding="utf-8"))
+        comparison_charts(source["scenarios"], inference["models"], args.output)
+    else:
+        comparison_charts(source["training"]["scenarios"], source["inference"]["models"], args.output, scaling=source["scaling"])
 
 
 if __name__ == "__main__":

@@ -119,24 +119,25 @@ pub fn bce_with_logits_tensor<const D: usize>(logits: Tensor<D>, targets: Tensor
     (targets.neg() + 1.0) * logits.clone() - log_sigmoid(logits)
 }
 
-pub fn log_softmax(logits: &[f32]) -> Vec<f32> {
-    if logits.is_empty() {
-        return Vec::new();
-    }
+fn log_softmax_terms(logits: &[f32]) -> (f32, f32) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let log_sum = logits
         .iter()
         .map(|value| (*value - max).exp())
         .sum::<f32>()
         .ln();
+    (max, log_sum)
+}
+
+pub fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let (max, log_sum) = log_softmax_terms(logits);
     logits.iter().map(|value| *value - max - log_sum).collect()
 }
 
 pub fn cross_entropy(logits: &[f32], class: usize) -> Result<f32, &'static str> {
-    if class >= logits.len() {
-        return Err("class index outside logits");
-    }
-    Ok(-log_softmax(logits)[class])
+    let target = logits.get(class).ok_or("class index outside logits")?;
+    let (max, log_sum) = log_softmax_terms(logits);
+    Ok(-(target - max - log_sum))
 }
 
 pub fn sigmoid(value: f32) -> f32 {

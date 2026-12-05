@@ -9,8 +9,7 @@ use std::{
 use burn::{
     module::Module,
     optim::{SgdConfig, momentum::MomentumConfig},
-    tensor::Device,
-    tensor::Tensor,
+    tensor::{Device, Element, Tensor, TensorData},
 };
 use burn_store::{ApplyError, ModuleSnapshot, PathFilter};
 use serde::{Deserialize, Serialize};
@@ -18,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ModelId,
     data::augmentation::{
-        AugSample, AugmentationPipeline, ByteImage, ClassificationPipeline, ColorOrder,
-        FormattedClassificationSample, FormattedDetectionSample, SeedKey,
+        AugSample, AugmentationError, AugmentationPipeline, ByteImage, ClassificationPipeline,
+        ColorOrder, FormattedDetectionSample, SeedKey,
     },
     models::{
         yolo11::{
@@ -55,12 +54,13 @@ use crate::{
         data::{
             DatasetFormat, DatasetManifest,
             batch::{
-                ClassificationBatch, DetectionBatch, FormattedClassificationBatch,
-                FormattedDetectionBatch, SegmentationBatch, segmentation_into_device,
+                ClassificationBatch, DetectionBatch, FormattedDetectionBatch,
+                FormattedSegmentationBatch, PackedSegmentationBatch,
             },
+            prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
-        engine::{EpochBatchSource, TrainableTask},
+        engine::{BatchLoss, EpochBatchSource, TrainableTask},
         report::ResultsRow,
     },
 };
@@ -92,16 +92,106 @@ fn prefetch_sample_capacity(batch_size: usize, prefetch: usize) -> usize {
     batch_size.saturating_mul(prefetch).max(1)
 }
 
+struct HostBatch<P, T> {
+    pixels: Vec<P>,
+    samples: Vec<T>,
+    metadata: Vec<ImageMeta>,
+}
+
+/// Workers write disjoint image slots in the final batch allocation. Joining in permutation
+/// order preserves the logical seed positions and the order seen by the optimizer.
+fn prepare_window<W: Send, P: Default + Clone + Send, T: Send>(
+    workers: impl ExactSizeIterator<Item = W>,
+    indices: &[usize],
+    start: usize,
+    batch_size: usize,
+    image_shape: [usize; 3],
+    prepare: impl Fn(
+        &mut W,
+        usize,
+        usize,
+        &mut [P],
+    ) -> Result<(T, ImageMeta), Box<dyn Error + Send + Sync>>
+    + Sync,
+) -> Result<Vec<HostBatch<P, T>>, Box<dyn Error + Send + Sync>> {
+    let image_len = image_shape
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .filter(|&len| len > 0)
+        .ok_or("invalid batch image shape")?;
+    let chunk_size = indices.len().div_ceil(workers.len()).max(1);
+    let mut buffers: Vec<_> = indices
+        .chunks(batch_size)
+        .map(|batch| {
+            let len = batch
+                .len()
+                .checked_mul(image_len)
+                .ok_or("batch size overflow")?;
+            Ok(vec![P::default(); len])
+        })
+        .collect::<Result<_, &'static str>>()?;
+    let mut slots: Vec<_> = buffers
+        .iter_mut()
+        .flat_map(|buffer| buffer.chunks_exact_mut(image_len))
+        .collect();
+    let mut samples = std::thread::scope(|scope| {
+        let prepare = &prepare;
+        let handles: Vec<_> = workers
+            .zip(indices.chunks(chunk_size).zip(slots.chunks_mut(chunk_size)))
+            .enumerate()
+            .map(|(i, (mut worker, (chunk, slots)))| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .zip(slots)
+                        .enumerate()
+                        .map(|(j, (&index, slot))| {
+                            prepare(&mut worker, start + i * chunk_size + j, index, slot)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut ordered = Vec::with_capacity(indices.len());
+        for handle in handles {
+            ordered.extend(
+                handle
+                    .join()
+                    .map_err(|_| "training data worker panicked")??,
+            );
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(ordered)
+    })?
+    .into_iter();
+    Ok(buffers
+        .into_iter()
+        .map(|pixels| {
+            let (samples, metadata) = samples.by_ref().take(batch_size).unzip();
+            HostBatch {
+                pixels,
+                samples,
+                metadata,
+            }
+        })
+        .collect())
+}
+
+struct HostClassificationBatch {
+    images: TensorData,
+    classes: Vec<u32>,
+    metadata: Vec<ImageMeta>,
+}
+
 struct ClassificationBatchSource<'a> {
     config: &'a TrainingConfig,
-    dataset: &'a crate::training::data::ResolvedDataset,
+    labels: crate::dataset::manifest::ClassificationLabels<'a>,
     images: &'a [PathBuf],
     device: &'a Device,
     pipeline: ClassificationPipeline,
     order: Vec<usize>,
     epoch: u64,
     next_sample: usize,
-    pending: VecDeque<(FormattedClassificationBatch, Vec<ImageMeta>)>,
+    pending: VecDeque<HostClassificationBatch>,
 }
 
 impl<'a> ClassificationBatchSource<'a> {
@@ -115,7 +205,7 @@ impl<'a> ClassificationBatchSource<'a> {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
             config,
-            dataset,
+            labels: dataset.classification_labels(),
             images,
             device,
             pipeline: ClassificationPipeline::new(
@@ -135,68 +225,65 @@ impl<'a> ClassificationBatchSource<'a> {
     }
 
     fn refill(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let aug = &self.config.augmentation;
+        if aug.classification_mean == [0.; 3] && aug.classification_std == [1.; 3] {
+            self.refill_with(|_, image, out| image.write_chw(false, out))
+        } else {
+            self.refill_with(ClassificationPipeline::write_normalized_chw)
+        }
+    }
+
+    fn refill_with<T: Element + Default>(
+        &mut self,
+        format: impl Fn(&ClassificationPipeline, ByteImage, &mut [T]) -> Result<(), AugmentationError>
+        + Sync,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if self.next_sample >= self.order.len() {
             return Ok(());
         }
         let sample_count = prefetch_sample_capacity(self.config.batch_size, self.config.prefetch);
-        let end = (self.next_sample + sample_count).min(self.order.len());
-        let indexed = (self.next_sample..end)
-            .map(|logical_position| (logical_position, self.order[logical_position]))
-            .collect::<Vec<_>>();
-        let workers = self.config.workers.max(1).min(indexed.len());
-        let worker_chunk = indexed.len().div_ceil(workers);
-        let config = self.config;
-        let dataset = self.dataset;
-        let images = self.images;
-        let epoch = self.epoch;
-        let mut prepared =
-            std::thread::scope(|scope| -> Result<Vec<_>, Box<dyn Error + Send + Sync>> {
-                let handles = indexed
-                    .chunks(worker_chunk.max(1))
-                    .map(|chunk| {
-                        let pipeline = self.pipeline.clone();
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(logical_position, index)| {
-                                    prepare_classification_sample(
-                                        config,
-                                        dataset,
-                                        images,
-                                        &pipeline,
-                                        epoch,
-                                        logical_position,
-                                        index,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut output = Vec::with_capacity(indexed.len());
-                for handle in handles {
-                    output.extend(handle.join().map_err(|_| {
-                        Box::<dyn Error + Send + Sync>::from("classification data worker panicked")
-                    })??);
-                }
-                Ok(output)
-            })?;
-        prepared.sort_unstable_by_key(|sample| sample.0);
-        let mut prepared = prepared.into_iter();
-        loop {
-            let chunk = prepared
-                .by_ref()
-                .take(self.config.batch_size)
-                .collect::<Vec<_>>();
-            if chunk.is_empty() {
-                break;
-            }
-            let (formatted, metadata): (Vec<_>, Vec<_>) = chunk
-                .into_iter()
-                .map(|(_, sample, metadata)| (sample, metadata))
-                .unzip();
-            self.pending
-                .push_back((FormattedClassificationBatch::collate(&formatted)?, metadata));
+        let end = self
+            .next_sample
+            .saturating_add(sample_count)
+            .min(self.order.len());
+        let workers = self.config.workers.min(end - self.next_sample);
+        let [channels, height, width] = self.pipeline.image_shape();
+        let batches = prepare_window(
+            std::iter::repeat_n((), workers),
+            &self.order[self.next_sample..end],
+            self.next_sample,
+            self.config.batch_size,
+            [channels, height, width],
+            |_, position, index, slot| {
+                let (image, class_id, metadata) =
+                    load_classification_image(self.config, &self.labels, &self.images[index])?;
+                let key = SeedKey {
+                    run_seed: self.config.seed,
+                    epoch: self.epoch,
+                    logical_position: position as u64,
+                    sample_index: index as u64,
+                    rank: 0,
+                    path: &metadata.image_id,
+                };
+                self.pipeline.apply_pixels(image, key, None, |image| {
+                    format(&self.pipeline, image, slot)?;
+                    Ok(slot)
+                })?;
+                Ok((class_id, metadata))
+            },
+        )?;
+        for HostBatch {
+            pixels,
+            samples: classes,
+            metadata,
+        } in batches
+        {
+            let shape = [classes.len(), channels, height, width];
+            self.pending.push_back(HostClassificationBatch {
+                images: TensorData::new(pixels, shape),
+                classes,
+                metadata,
+            });
         }
         self.next_sample = end;
         Ok(())
@@ -209,13 +296,24 @@ impl EpochBatchSource<ClassificationBatch> for ClassificationBatchSource<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<ClassificationBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl PrepareBatch<ClassificationBatch> for ClassificationBatchSource<'_> {
+    type Host = HostClassificationBatch;
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         if self.pending.is_empty() {
             self.refill().map_err(|error| error.to_string())?;
         }
-        self.pending
-            .pop_front()
-            .map(|(batch, metadata)| batch.into_device(metadata, self.device))
-            .transpose()
+        Ok(self.pending.pop_front())
+    }
+
+    fn upload(batch: Self::Host, device: &Device) -> Result<ClassificationBatch, String> {
+        ClassificationBatch::from_data(batch.images, batch.classes, batch.metadata, device)
     }
 }
 
@@ -429,7 +527,7 @@ impl<T: Clone> BoundedLru<T> {
 
 struct LazyPartnerPool<'a> {
     loader: VisionSampleLoader<'a>,
-    cache: BoundedLru<CachedAugSample>,
+    cache: Option<BoundedLru<CachedAugSample>>,
     imgsz: usize,
 }
 
@@ -437,7 +535,7 @@ impl<'a> LazyPartnerPool<'a> {
     fn new(loader: VisionSampleLoader<'a>, capacity: usize, imgsz: usize) -> Self {
         Self {
             loader,
-            cache: BoundedLru::new(capacity),
+            cache: (capacity > 0).then(|| BoundedLru::new(capacity)),
             imgsz,
         }
     }
@@ -446,7 +544,7 @@ impl<'a> LazyPartnerPool<'a> {
         &mut self,
         index: usize,
     ) -> Result<CachedAugSample, crate::data::augmentation::AugmentationError> {
-        if let Some(entry) = self.cache.get(index) {
+        if let Some(entry) = self.cache.as_mut().and_then(|cache| cache.get(index)) {
             return Ok(entry);
         }
         let vision = self.loader.load(index).map_err(|error| {
@@ -455,7 +553,9 @@ impl<'a> LazyPartnerPool<'a> {
         let crowd = vision.targets.iter().map(|target| target.crowd).collect();
         let sample = AugSample::from_vision(vision, index, self.imgsz, false)?;
         let entry = CachedAugSample { sample, crowd };
-        self.cache.insert(index, entry.clone());
+        if let Some(cache) = &mut self.cache {
+            cache.insert(index, entry.clone());
+        }
         Ok(entry)
     }
 }
@@ -485,7 +585,8 @@ impl crate::data::augmentation::PartnerProvider for LazyPartnerPool<'_> {
 struct VisionEpochFormatter<'a> {
     config: &'a TrainingConfig,
     images: &'a [PathBuf],
-    pipeline: AugmentationPipeline,
+    // YOLOX validation uses its inference letterbox in manifest order.
+    pipeline: Option<AugmentationPipeline>,
     pools: Vec<LazyPartnerPool<'a>>,
     order: Vec<usize>,
     epoch: u64,
@@ -493,7 +594,7 @@ struct VisionEpochFormatter<'a> {
     pending: VecDeque<FormattedVisionBatch>,
 }
 
-type FormattedVisionBatch = (Vec<FormattedDetectionSample>, Vec<ImageMeta>);
+type FormattedVisionBatch = HostBatch<u8, FormattedDetectionSample<()>>;
 
 impl<'a> VisionEpochFormatter<'a> {
     fn new(
@@ -505,10 +606,33 @@ impl<'a> VisionEpochFormatter<'a> {
         training: bool,
         shuffle: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let yolox_validation = !training
+            && crate::training::dispatch::recipe_for(config.model.architecture).loss
+                == crate::training::dispatch::LossFamily::YoloxSimOta;
+        if yolox_validation && config.model.input_size[0] != config.model.input_size[1] {
+            return Err("YOLOX validation currently requires a square input".into());
+        }
+        let pipeline = if yolox_validation {
+            None
+        } else {
+            Some(AugmentationPipeline::for_epoch(
+                config.augmentation.resolve(task, training)?,
+                epoch as usize,
+                config.epochs,
+            )?)
+        };
         let capacity = prefetch_sample_capacity(config.batch_size, config.prefetch);
         let worker_count = config.workers.max(1).min(capacity);
-        let capacity_per_worker = capacity / worker_count;
-        let capacity_remainder = capacity % worker_count;
+        let cached_samples = if pipeline
+            .as_ref()
+            .is_some_and(AugmentationPipeline::mixed_images_enabled)
+        {
+            capacity
+        } else {
+            0
+        };
+        let capacity_per_worker = cached_samples / worker_count;
+        let capacity_remainder = cached_samples % worker_count;
         let pools = (0..worker_count)
             .map(|worker| {
                 LazyPartnerPool::new(
@@ -521,13 +645,9 @@ impl<'a> VisionEpochFormatter<'a> {
         Ok(Self {
             config,
             images,
-            pipeline: AugmentationPipeline::for_epoch(
-                config.augmentation.resolve(task, training)?,
-                epoch as usize,
-                config.epochs,
-            )?,
+            pipeline,
             pools,
-            order: if shuffle {
+            order: if shuffle && !yolox_validation {
                 crate::training::data::loader::epoch_permutation(images.len(), config.seed, epoch)
             } else {
                 (0..images.len()).collect()
@@ -550,104 +670,70 @@ impl<'a> VisionEpochFormatter<'a> {
     }
 
     fn refill(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let end = (self.next_sample
-            + prefetch_sample_capacity(self.config.batch_size, self.config.prefetch))
-        .min(self.order.len());
+        let end = self
+            .next_sample
+            .saturating_add(prefetch_sample_capacity(
+                self.config.batch_size,
+                self.config.prefetch,
+            ))
+            .min(self.order.len());
         if self.next_sample == end {
             return Ok(());
         }
-        let indexed = (self.next_sample..end)
-            .map(|logical_position| (logical_position, self.order[logical_position]))
-            .collect::<Vec<_>>();
-        let worker_count = self.pools.len().min(indexed.len());
-        let worker_chunk = indexed.len().div_ceil(worker_count);
-        let config = self.config;
-        let images = self.images;
-        let epoch = self.epoch;
-        let pipeline = &self.pipeline;
-        let mut prepared =
-            std::thread::scope(|scope| -> Result<Vec<_>, Box<dyn Error + Send + Sync>> {
-                let handles = self
-                    .pools
-                    .iter_mut()
-                    .take(worker_count)
-                    .zip(indexed.chunks(worker_chunk))
-                    .map(|(pool, chunk)| {
-                        let pipeline = pipeline.clone();
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(logical_position, index)| {
-                                    prepare_vision_sample(
-                                        config,
-                                        images,
-                                        &pipeline,
-                                        pool,
-                                        epoch,
-                                        logical_position,
-                                        index,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut output = Vec::with_capacity(indexed.len());
-                for handle in handles {
-                    output.extend(handle.join().map_err(|_| {
-                        Box::<dyn Error + Send + Sync>::from("vision data worker panicked")
-                    })??);
-                }
-                Ok(output)
-            })?;
-        prepared.sort_unstable_by_key(|(logical_position, _, _)| *logical_position);
-        let mut prepared = prepared.into_iter();
-        loop {
-            let chunk = prepared
-                .by_ref()
-                .take(self.config.batch_size)
-                .collect::<Vec<_>>();
-            if chunk.is_empty() {
-                break;
-            }
-            let (samples, metadata): (Vec<_>, Vec<_>) = chunk
-                .into_iter()
-                .map(|(_, sample, metadata)| (sample, metadata))
-                .unzip();
-            self.pending.push_back((samples, metadata));
-        }
+        let side = if self.pipeline.is_some() {
+            self.config.augmentation.imgsz
+        } else {
+            self.config.model.input_size[0]
+        };
+        let batches = prepare_window(
+            self.pools.iter_mut(),
+            &self.order[self.next_sample..end],
+            self.next_sample,
+            self.config.batch_size,
+            [3, side, side],
+            |pool, position, index, slot| {
+                let Some(pipeline) = &self.pipeline else {
+                    return prepare_yolox_validation_sample(pool.loader.load(index)?, side, slot);
+                };
+                let path = self.images[index].to_string_lossy();
+                prepare_vision_sample(
+                    pipeline,
+                    pool,
+                    SeedKey {
+                        run_seed: self.config.seed,
+                        epoch: self.epoch,
+                        logical_position: position as u64,
+                        sample_index: index as u64,
+                        rank: 0,
+                        path: &path,
+                    },
+                    index,
+                    slot,
+                )
+            },
+        )?;
+        self.pending.extend(batches);
         self.next_sample = end;
         Ok(())
     }
 }
 
 fn prepare_vision_sample(
-    config: &TrainingConfig,
-    images: &[PathBuf],
     pipeline: &AugmentationPipeline,
     pool: &mut LazyPartnerPool<'_>,
-    epoch: u64,
-    logical_position: usize,
+    key: SeedKey<'_>,
     index: usize,
-) -> Result<(usize, FormattedDetectionSample, ImageMeta), Box<dyn Error + Send + Sync>> {
+    slot: &mut [u8],
+) -> Result<(FormattedDetectionSample<()>, ImageMeta), Box<dyn Error + Send + Sync>> {
     let primary = pool.load(index)?;
-    let path_text = images[index].to_string_lossy().into_owned();
-    let (sample, _) = pipeline.apply(
-        primary.sample,
-        pool,
-        SeedKey {
-            run_seed: config.seed,
-            epoch,
-            logical_position: logical_position as u64,
-            sample_index: index as u64,
-            rank: 0,
-            path: &path_text,
-        },
-    )?;
+    let path = key.path.to_owned();
+    let (sample, _) = pipeline.apply_with(primary.sample, pool, key, |image, bgr| {
+        image.write_chw(bgr, slot)
+    })?;
     let [_, canvas_height, canvas_width] = sample.image_shape;
     let geometry = &sample.geometry;
     let metadata = ImageMeta {
-        image_id: path_text,
+        image_id: path,
         source_size: [
             geometry.original_shape[1] as u32,
             geometry.original_shape[0] as u32,
@@ -657,15 +743,27 @@ fn prepare_vision_sample(
         pad: geometry.pad,
         crowd: primary.crowd,
     };
-    Ok((logical_position, sample, metadata))
+    Ok((sample, metadata))
 }
 
 struct DetectionBatchSource<'a> {
+    upload: Option<&'a Device>,
     formatter: VisionEpochFormatter<'a>,
     device: &'a Device,
 }
 
 impl<'a> DetectionBatchSource<'a> {
+    fn validation(
+        config: &'a TrainingConfig,
+        dataset: &'a crate::training::data::ResolvedDataset,
+        device: &'a Device,
+        epoch: u64,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let images = &dataset.val_images;
+        let loader = VisionSampleLoader::new(dataset, images, VisionDatasetSplit::Validation)?;
+        Self::new(config, images, device, epoch, loader, false)
+    }
+
     fn new(
         config: &'a TrainingConfig,
         images: &'a [PathBuf],
@@ -675,6 +773,7 @@ impl<'a> DetectionBatchSource<'a> {
         training: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
+            upload: (training && device.supports_dtype(burn::tensor::DType::U8)).then_some(device),
             formatter: VisionEpochFormatter::new(
                 config,
                 images,
@@ -695,16 +794,38 @@ impl EpochBatchSource<DetectionBatch> for DetectionBatchSource<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<DetectionBatch>, String> {
-        self.formatter
-            .next_formatted()?
-            .map(|(samples, metadata)| {
-                FormattedDetectionBatch::collate(&samples)?.into_device(metadata, self.device)
-            })
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
             .transpose()
     }
 }
 
+impl PrepareBatch<DetectionBatch> for DetectionBatchSource<'_> {
+    type Host = super::data::batch::PreparedDetectionBatch;
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
+        self.formatter
+            .next_formatted()?
+            .map(|batch| {
+                let range =
+                    crate::training::dispatch::recipe_for(self.formatter.config.model.architecture)
+                        .pixel_range();
+                FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?.prepare(
+                    batch.metadata,
+                    range,
+                    self.upload,
+                )
+            })
+            .transpose()
+    }
+
+    fn upload(batch: Self::Host, device: &Device) -> Result<DetectionBatch, String> {
+        Ok(batch.into_device(device))
+    }
+}
+
 struct SegmentationBatchSource<'a> {
+    semantic_targets: bool,
     formatter: VisionEpochFormatter<'a>,
     device: &'a Device,
 }
@@ -720,6 +841,9 @@ impl<'a> SegmentationBatchSource<'a> {
         shuffle: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
+            semantic_targets: training
+                && crate::training::dispatch::recipe_for(config.model.architecture)
+                    .uses_semantic_targets(),
             formatter: VisionEpochFormatter::new(
                 config,
                 images,
@@ -734,16 +858,54 @@ impl<'a> SegmentationBatchSource<'a> {
     }
 }
 
-impl EpochBatchSource<SegmentationBatch> for SegmentationBatchSource<'_> {
+impl EpochBatchSource<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
     fn batch_count(&self) -> usize {
         self.formatter.batch_count()
     }
 
-    fn next_batch(&mut self) -> Result<Option<SegmentationBatch>, String> {
+    fn next_batch(&mut self) -> Result<Option<PackedSegmentationBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl SegmentationBatchSource<'_> {
+    fn formatted(
+        &mut self,
+    ) -> Result<Option<(FormattedSegmentationBatch, Vec<ImageMeta>)>, String> {
         self.formatter
             .next_formatted()?
-            .map(|(samples, metadata)| segmentation_into_device(&samples, metadata, self.device))
+            .map(|batch| {
+                let detection = FormattedDetectionBatch::with_pixels(&batch.samples, batch.pixels)?;
+                Ok((
+                    FormattedSegmentationBatch::with_detection(
+                        &batch.samples,
+                        detection,
+                        self.semantic_targets,
+                    )?,
+                    batch.metadata,
+                ))
+            })
             .transpose()
+    }
+}
+
+impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
+    type Host = PackedSegmentationBatch;
+
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
+        self.formatted()?
+            .map(|(batch, metadata)| {
+                let ready = batch.into_packed_device(metadata, self.device)?;
+                self.device.flush().map_err(|error| error.to_string())?;
+                Ok(ready)
+            })
+            .transpose()
+    }
+
+    fn upload(batch: Self::Host, _: &Device) -> Result<PackedSegmentationBatch, String> {
+        Ok(batch)
     }
 }
 
@@ -1011,6 +1173,7 @@ pub struct TrainingRequest {
     pub initialization: TrainingInitialization,
     pub data: Option<PathBuf>,
     pub epochs: usize,
+    pub learning_rate: Option<f64>,
     pub batch_size: usize,
     pub accumulation: usize,
     pub workers: usize,
@@ -1084,6 +1247,9 @@ fn train_inner(
         TrainingInitialization::Resume(path) => Some(path),
         TrainingInitialization::Scratch(_) | TrainingInitialization::Pretrained(_) => None,
     };
+    if resume.is_some() && request.learning_rate.is_some() {
+        return Err("resumed training uses the checkpoint's saved learning rate".into());
+    }
     let resume_manifest = resume.map(crate::training::checkpoint::load).transpose()?;
     let (model_id, pretrained) = match &request.initialization {
         TrainingInitialization::Scratch(model) => (*model, None),
@@ -1162,11 +1328,15 @@ fn train_inner(
         ) {
             config.optimizer = OptimizerKind::Sgd;
             config.schedule = ScheduleKind::YoloxWarmCosine;
-            config.initial_lr = 0.01;
+            config.initial_lr =
+                TrainingConfig::yolox_initial_lr(config.batch_size, config.accumulation);
         } else {
             config.optimizer = OptimizerKind::AdamW;
             config.schedule = ScheduleKind::Cosine;
             config.initial_lr = 1e-3;
+        }
+        if let Some(rate) = request.learning_rate {
+            config.initial_lr = rate;
         }
         config.augmentation.imgsz = config.model.input_size[0];
         if let Some(value) = request.val_confidence {
@@ -1303,45 +1473,12 @@ fn train_inner(
                     )
                 },
                 |model| {
-                    if matches!(
+                    validate_detection_loaded(
+                        model,
+                        DetectionBatchSource::validation(&config, &dataset, &validation_device, 0)?,
                         model_id,
-                        ModelId::YoloxNano
-                            | ModelId::YoloxTiny
-                            | ModelId::YoloxS
-                            | ModelId::YoloxM
-                            | ModelId::YoloxL
-                            | ModelId::YoloxX
-                    ) {
-                        validate_detection_loaded(
-                            model,
-                            VecDeque::from(build_yolox_validation_batches(
-                                &config,
-                                &dataset,
-                                &dataset.val_images,
-                                &validation_device,
-                            )?),
-                            model_id,
-                            &config.validation,
-                        )
-                    } else {
-                        validate_detection_loaded(
-                            model,
-                            DetectionBatchSource::new(
-                                &config,
-                                &dataset.val_images,
-                                &validation_device,
-                                0,
-                                VisionSampleLoader::new(
-                                    &dataset,
-                                    &dataset.val_images,
-                                    VisionDatasetSplit::Validation,
-                                )?,
-                                false,
-                            )?,
-                            model_id,
-                            &config.validation,
-                        )
-                    }
+                        &config.validation,
+                    )
                 },
                 RunTaskOptions {
                     dry_run: request.dry_run,
@@ -1708,7 +1845,7 @@ struct RunTaskOptions<'a> {
     device: &'a burn::tensor::Device,
 }
 
-fn run_task<M, F, S, V>(
+fn run_task<M, B, F, S, V>(
     model: M,
     trainer: Trainer,
     mut batches: S,
@@ -1719,28 +1856,20 @@ fn run_task<M, F, S, V>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: EpochBatchSource<M::Batch>,
+    B: BatchLoss<M>,
+    S: PrepareBatch<B>,
     V: FnMut(M) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>,
 {
     if options.dry_run {
         let batch = batches
             .next_batch()?
             .ok_or("dry-run batch source produced no batches")?;
-        let output = model.forward_loss(
-            &batch,
-            crate::training::engine::LossContext {
-                yolox_l1: trainer.state.yolox_l1,
-                one_to_many: trainer
-                    .state
-                    .dual_loss
-                    .as_ref()
-                    .map_or(1.0, |value| value.one_to_many),
-                one_to_one: trainer
-                    .state
-                    .dual_loss
-                    .as_ref()
-                    .map_or(1.0, |value| value.one_to_one),
-            },
+        let output = batch.loss(
+            &model,
+            crate::training::engine::LossContext::from_state(
+                &trainer.state,
+                &mut Default::default(),
+            ),
         )?;
         let deferred_finite = !output.has_deferred_total()
             || crate::training::loss::common::scalar_value(output.total.clone()).is_finite();
@@ -1759,7 +1888,7 @@ where
     match trainer.config.optimizer {
         OptimizerKind::AdamW => {
             let optimizer = (
-                crate::training::optimizer::selective_adamw(weight_decay, gradient_clip),
+                crate::training::optimizer::training_adamw(weight_decay, gradient_clip),
                 false,
             );
             if options.probe_only {
@@ -1822,36 +1951,10 @@ where
     }
 }
 
-struct LimitedBatchSource<S> {
-    inner: S,
-    limit: usize,
-    yielded: usize,
-}
-
-impl<T, S> EpochBatchSource<T> for LimitedBatchSource<S>
-where
-    S: EpochBatchSource<T>,
-{
-    fn batch_count(&self) -> usize {
-        self.limit
-    }
-
-    fn next_batch(&mut self) -> Result<Option<T>, String> {
-        if self.yielded == self.limit {
-            return Ok(None);
-        }
-        let batch = self.inner.next_batch()?;
-        if batch.is_some() {
-            self.yielded += 1;
-        }
-        Ok(batch)
-    }
-}
-
-fn probe_task_with_optimizer<M, F, S>(
+fn probe_task_with_optimizer<M, B, F, S>(
     mut model: M,
     mut trainer: Trainer,
-    batches: S,
+    mut batches: S,
     mut rebuild_batches: F,
     options: RunTaskOptions<'_>,
     optimizer: (burn::optim::ModuleOptimizer, bool),
@@ -1859,7 +1962,8 @@ fn probe_task_with_optimizer<M, F, S>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: EpochBatchSource<M::Batch>,
+    B: BatchLoss<M>,
+    S: PrepareBatch<B>,
 {
     let (mut optimizer, external_weight_decay) = optimizer;
     let mut ema_model = crate::training::ema::init_model(&model);
@@ -1880,49 +1984,39 @@ where
         )?);
     }
 
-    let limit = trainer.config.accumulation.min(batches.batch_count());
-    let mut batches = LimitedBatchSource {
-        inner: batches,
-        limit,
-        yielded: 0,
+    let mut probe_step = |model, optimizer, trainer: &mut Trainer, batches: &mut S| {
+        with_prefetch(
+            batches,
+            options.device,
+            Some(trainer.config.accumulation),
+            |source| {
+                trainer.train_batches(
+                    model,
+                    optimizer,
+                    source,
+                    external_weight_decay,
+                    |current, _| {
+                        ema_model = crate::training::ema::update_model(
+                            ema_model.clone(),
+                            current,
+                            &mut ema_state,
+                        )?;
+                        Ok(())
+                    },
+                )
+            },
+        )
     };
-    let (model, optimizer, _) = trainer.train_epoch(
-        model,
-        optimizer,
-        &mut batches,
-        external_weight_decay,
-        |current, _step| {
-            ema_model =
-                crate::training::ema::update_model(ema_model.clone(), current, &mut ema_state)?;
-            Ok(())
-        },
-    )?;
-    // The first update materializes lazy Adam/SGD state. A second update is required so that the
-    // forward/backward graph is measured while that persistent optimizer state is already live.
-    let next = rebuild_batches(trainer.state.epoch as u64)?;
-    let limit = trainer.config.accumulation.min(next.batch_count());
-    let mut next = LimitedBatchSource {
-        inner: next,
-        limit,
-        yielded: 0,
-    };
-    let (model, optimizer, _) = trainer.train_epoch(
-        model,
-        optimizer,
-        &mut next,
-        external_weight_decay,
-        |current, _step| {
-            ema_model =
-                crate::training::ema::update_model(ema_model.clone(), current, &mut ema_state)?;
-            Ok(())
-        },
-    )?;
+    let (model, optimizer, _) = probe_step(model, optimizer, &mut trainer, &mut batches)?;
+    // The second update includes persistent optimizer state in the measured peak.
+    let mut next = rebuild_batches(trainer.state.epoch as u64)?;
+    let (model, optimizer, _) = probe_step(model, optimizer, &mut trainer, &mut next)?;
     options.device.sync().map_err(|error| error.to_string())?;
     std::hint::black_box((&model, &optimizer, &ema_model));
     Ok(trainer.run.root)
 }
 
-fn run_task_with_optimizer<M, F, S, V>(
+fn run_task_with_optimizer<M, B, F, S, V>(
     mut model: M,
     mut trainer: Trainer,
     mut batches: S,
@@ -1934,7 +2028,8 @@ fn run_task_with_optimizer<M, F, S, V>(
 where
     M: TrainableTask + Clone,
     F: FnMut(u64) -> Result<S, Box<dyn Error + Send + Sync>>,
-    S: EpochBatchSource<M::Batch>,
+    B: BatchLoss<M>,
+    S: PrepareBatch<B>,
     V: FnMut(M) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>,
 {
     let (mut optimizer, external_weight_decay) = optimizer;
@@ -1952,17 +2047,22 @@ where
     }
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
-        let result = trainer.train_epoch(
-            model,
-            optimizer,
-            &mut batches,
-            external_weight_decay,
-            |current, _step| {
-                ema_model =
-                    crate::training::ema::update_model(ema_model.clone(), current, &mut ema_state)?;
-                Ok(())
-            },
-        );
+        let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
+            trainer.train_batches(
+                model,
+                optimizer,
+                prefetched,
+                external_weight_decay,
+                |current, _step| {
+                    ema_model = crate::training::ema::update_model(
+                        ema_model.clone(),
+                        current,
+                        &mut ema_state,
+                    )?;
+                    Ok(())
+                },
+            )
+        });
         if let Some(pending) = pending_checkpoint.take() {
             pending.finish()?;
         }
@@ -2133,26 +2233,17 @@ fn validation_fitness(summary: &ValidationSummary) -> f64 {
     }
 }
 
-fn prepare_classification_sample(
+fn load_classification_image(
     config: &TrainingConfig,
-    dataset: &crate::training::data::ResolvedDataset,
-    images: &[PathBuf],
-    pipeline: &ClassificationPipeline,
-    epoch: u64,
-    logical_position: usize,
-    index: usize,
-) -> Result<(usize, FormattedClassificationSample, ImageMeta), Box<dyn Error + Send + Sync>> {
-    let path = &images[index];
-    let class_name = path
-        .parent()
-        .and_then(std::path::Path::file_name)
-        .and_then(|value| value.to_str())
-        .ok_or("classification image has no class parent directory")?;
-    let class_id = dataset
-        .class_names
-        .iter()
-        .position(|name| name == class_name)
-        .ok_or("classification directory is absent from class table")?;
+    labels: &crate::dataset::manifest::ClassificationLabels<'_>,
+    path: &std::path::Path,
+) -> Result<(ByteImage, u32, ImageMeta), Box<dyn Error + Send + Sync>> {
+    let class_id = labels.class_id(path).ok_or_else(|| {
+        format!(
+            "image has no class folder matching YAML names: {}",
+            path.display()
+        )
+    })?;
     let rgb = image::open(path)?.into_rgb8();
     let source_size = [rgb.width(), rgb.height()];
     let image = ByteImage::new(
@@ -2162,21 +2253,8 @@ fn prepare_classification_sample(
         ColorOrder::Rgb,
         rgb.into_raw(),
     )?;
-    let path_text = path.to_string_lossy().into_owned();
-    let sample = pipeline.apply(
-        image,
-        class_id as u32,
-        SeedKey {
-            run_seed: config.seed,
-            epoch,
-            logical_position: logical_position as u64,
-            sample_index: index as u64,
-            rank: 0,
-            path: &path_text,
-        },
-    )?;
     let metadata = ImageMeta {
-        image_id: path_text,
+        image_id: path.to_string_lossy().into_owned(),
         source_size,
         canvas_size: [
             config.model.input_size[1] as u32,
@@ -2186,53 +2264,38 @@ fn prepare_classification_sample(
         pad: [0.0, 0.0],
         crowd: Vec::new(),
     };
-    Ok((logical_position, sample, metadata))
+    Ok((image, class_id as u32, metadata))
 }
 
-fn build_yolox_validation_batches(
-    config: &TrainingConfig,
-    dataset: &crate::training::data::ResolvedDataset,
-    images: &[PathBuf],
-    device: &burn::tensor::Device,
-) -> Result<Vec<DetectionBatch>, Box<dyn Error + Send + Sync>> {
-    let [height, width] = config.model.input_size;
-    if height != width {
-        return Err("YOLOX validation currently requires a square input".into());
+fn prepare_yolox_validation_sample(
+    sample: crate::training::data::VisionSample,
+    size: usize,
+    slot: &mut [u8],
+) -> Result<(FormattedDetectionSample<()>, ImageMeta), Box<dyn Error + Send + Sync>> {
+    let crowd = sample.targets.iter().map(|target| target.crowd).collect();
+    let mut prepared = crate::data::LetterboxedImage::yolox(&sample.image, size);
+    let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
+    let rgb = prepared.take_image().into_rgb8();
+    ByteImage::new(size, size, 3, ColorOrder::Rgb, rgb.into_raw())?.write_chw(false, slot)?;
+    let mut classes = Vec::with_capacity(sample.targets.len());
+    let mut boxes = Vec::with_capacity(sample.targets.len());
+    for target in sample.targets {
+        let xmin = target.bbox.xmin * scale + pad_x;
+        let ymin = target.bbox.ymin * scale + pad_y;
+        let xmax = target.bbox.xmax * scale + pad_x;
+        let ymax = target.bbox.ymax * scale + pad_y;
+        classes.push(u32::try_from(target.class_id)?);
+        boxes.push([
+            (xmin + xmax) * 0.5 / size as f32,
+            (ymin + ymax) * 0.5 / size as f32,
+            (xmax - xmin) / size as f32,
+            (ymax - ymin) / size as f32,
+        ]);
     }
-    let mut formatted = Vec::with_capacity(images.len());
-    let mut metadata = Vec::with_capacity(images.len());
-    for sample in load_vision_samples(dataset, images, false)? {
-        let crowd = sample.targets.iter().map(|target| target.crowd).collect();
-        let prepared = crate::data::LetterboxedImage::yolox(&sample.image, width);
-        let (scale, pad_x, pad_y) = prepared.letterbox_geometry();
-        let rgb = prepared.image().to_rgb8();
-        let mut chw = vec![0_u8; 3 * height * width];
-        for y in 0..height {
-            for x in 0..width {
-                let pixel = rgb.get_pixel(x as u32, y as u32).0;
-                for channel in 0..3 {
-                    chw[(channel * height + y) * width + x] = pixel[channel];
-                }
-            }
-        }
-        let mut classes = Vec::with_capacity(sample.targets.len());
-        let mut boxes = Vec::with_capacity(sample.targets.len());
-        for target in sample.targets {
-            let xmin = target.bbox.xmin * scale + pad_x;
-            let ymin = target.bbox.ymin * scale + pad_y;
-            let xmax = target.bbox.xmax * scale + pad_x;
-            let ymax = target.bbox.ymax * scale + pad_y;
-            classes.push(u32::try_from(target.class_id)?);
-            boxes.push([
-                (xmin + xmax) * 0.5 / width as f32,
-                (ymin + ymax) * 0.5 / height as f32,
-                (xmax - xmin) / width as f32,
-                (ymax - ymin) / height as f32,
-            ]);
-        }
-        formatted.push(FormattedDetectionSample {
-            image_chw_u8: chw,
-            image_shape: [3, height, width],
+    Ok((
+        FormattedDetectionSample {
+            image_chw_u8: (),
+            image_shape: [3, size, size],
             classes,
             boxes_xywh_normalized: boxes,
             masks: None,
@@ -2241,88 +2304,21 @@ fn build_yolox_validation_batches(
                     sample.source_size[1] as usize,
                     sample.source_size[0] as usize,
                 ],
-                current_shape: [height, width],
+                current_shape: [size, size],
                 ratio: [scale, scale],
                 pad: [pad_x, pad_y],
                 reversible: true,
             },
-        });
-        metadata.push(ImageMeta {
+        },
+        ImageMeta {
             image_id: sample.image_id,
             source_size: sample.source_size,
-            canvas_size: [width as u32, height as u32],
+            canvas_size: [size as u32; 2],
             scale: [scale, scale],
             pad: [pad_x, pad_y],
             crowd,
-        });
-    }
-    let mut batches = Vec::new();
-    for start in (0..formatted.len()).step_by(config.batch_size) {
-        let end = (start + config.batch_size).min(formatted.len());
-        batches.push(
-            FormattedDetectionBatch::collate(&formatted[start..end])?
-                .into_device(metadata[start..end].to_vec(), device)?,
-        );
-    }
-    Ok(batches)
-}
-
-fn load_vision_samples(
-    dataset: &crate::training::data::ResolvedDataset,
-    images: &[PathBuf],
-    training: bool,
-) -> Result<Vec<crate::training::data::VisionSample>, Box<dyn Error + Send + Sync>> {
-    match dataset.format {
-        DatasetFormat::Yolo => images
-            .iter()
-            .map(|path| {
-                crate::training::data::loader::load_yolo_sample(dataset, path)
-                    .map_err(|error| -> Box<dyn Error + Send + Sync> { Box::new(error) })
-            })
-            .collect(),
-        DatasetFormat::Coco => {
-            let annotation = if images == dataset.train_images {
-                dataset.train_annotations.as_ref()
-            } else if images == dataset.val_images {
-                dataset.val_annotations.as_ref()
-            } else if images == dataset.test_images {
-                dataset.test_annotations.as_ref()
-            } else {
-                None
-            }
-            .ok_or("COCO split has no resolved annotation file")?;
-            let images_root = images
-                .first()
-                .and_then(|path| path.parent())
-                .ok_or("COCO split contains no image root")?;
-            let loaded = crate::training::data::coco::load(annotation, images_root)?;
-            if loaded.class_names != dataset.class_names {
-                return Err("COCO category table differs from dataset names".into());
-            }
-            let mut by_path = loaded
-                .sample_paths
-                .into_iter()
-                .zip(loaded.samples)
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let mut selected = Vec::with_capacity(images.len());
-            for path in images {
-                let mut sample = by_path.remove(path).ok_or_else(|| {
-                    format!(
-                        "COCO annotations have no image record for {}",
-                        path.display()
-                    )
-                })?;
-                if training {
-                    sample.targets.retain(|target| !target.crowd);
-                }
-                selected.push(sample);
-            }
-            Ok(selected)
-        }
-        DatasetFormat::ClassificationFolders => {
-            Err("classification folders cannot feed a detector loader".into())
-        }
-    }
+        },
+    ))
 }
 
 pub fn inspect_checkpoint(
@@ -2447,35 +2443,7 @@ fn validate_resolved(
     eprintln!("Validation adapter: {adapter}");
     let classes = config.model.num_classes;
     if config.model.task == crate::training::TaskKind::Detect {
-        let batches: Box<dyn EpochBatchSource<DetectionBatch> + '_> = if matches!(
-            config.model.architecture,
-            ModelId::YoloxNano
-                | ModelId::YoloxTiny
-                | ModelId::YoloxS
-                | ModelId::YoloxM
-                | ModelId::YoloxL
-                | ModelId::YoloxX
-        ) {
-            Box::new(VecDeque::from(build_yolox_validation_batches(
-                &config,
-                &dataset,
-                &dataset.val_images,
-                &device,
-            )?))
-        } else {
-            Box::new(DetectionBatchSource::new(
-                &config,
-                &dataset.val_images,
-                &device,
-                epoch,
-                VisionSampleLoader::new(
-                    &dataset,
-                    &dataset.val_images,
-                    VisionDatasetSplit::Validation,
-                )?,
-                false,
-            )?)
-        };
+        let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
         macro_rules! run_detect {
             ($model:expr) => {{
                 let model = load_validation_model($model, weights, &device)?;
@@ -2680,24 +2648,21 @@ where
         .next_batch()
         .map_err(Box::<dyn Error + Send + Sync>::from)?
     {
-        let logits_data = model.classification_logits(batch.images).into_data();
-        let classes_data = batch.classes.into_data();
+        let [logits_data, classes_data]: [_; 2] = burn::tensor::Transaction::default()
+            .register(model.classification_logits(batch.images))
+            .register(batch.classes)
+            .execute()
+            .try_into()
+            .expect("registered logits and labels");
         let [batch_size, class_count] = logits_data.shape().dims::<2>();
         let values = logits_data.as_slice::<f32>()?;
-        let labels = classes_data
-            .as_slice::<i32>()?
-            .iter()
-            .map(|value| i64::from(*value))
-            .collect::<Vec<_>>();
-        let rows = values
-            .chunks_exact(class_count)
-            .map(Vec::from)
-            .collect::<Vec<_>>();
-        let labels = labels
-            .into_iter()
-            .map(usize::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let metrics = crate::training::loss::classification::classification_loss(&rows, &labels)?;
+        if class_count == 0 {
+            return Err("classifier returned zero classes".into());
+        }
+        let metrics = crate::training::loss::classification::classification_metrics(
+            values.chunks_exact(class_count),
+            classes_data.as_slice::<i32>()?.iter().copied(),
+        )?;
         loss += f64::from(metrics.mean_loss) * batch_size as f64;
         top1 += metrics.top1_correct;
         top5 += metrics.top5_correct;
@@ -2755,79 +2720,16 @@ trait DetectionForward {
     ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>>;
 }
 
-impl DetectionForward for Yolox {
+impl<M: crate::ClassicDetector> DetectionForward for M {
     fn validation_detections(
         &self,
         images: Tensor<4>,
         validation: &crate::training::config::ValidationConfig,
     ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-        let output = self.forward(images * 255.0);
-        let [batch, anchors, outputs] = output.dims();
-        let boxes = output.clone().slice([0..batch, 0..anchors, 0..4]);
-        let objectness = output.clone().slice([0..batch, 0..anchors, 4..5]);
-        let scores = output.slice([0..batch, 0..anchors, 5..outputs]) * objectness;
+        let (boxes, scores) = self.detect(images);
         crate::postprocess::nms(boxes, scores, validation.iou, validation.confidence)
     }
 }
-
-impl DetectionForward for crate::models::yolov3_tiny::Yolov3Tiny {
-    fn validation_detections(
-        &self,
-        images: Tensor<4>,
-        validation: &crate::training::config::ValidationConfig,
-    ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-        let output = self.forward(images);
-        let [batch, anchors, _] = output.boxes.dims();
-        let left_top = output.boxes.clone().slice([0..batch, 0..anchors, 0..2]);
-        let right_bottom = output.boxes.slice([0..batch, 0..anchors, 2..4]);
-        let center = (left_top.clone() + right_bottom.clone()) / 2.0;
-        let size = right_bottom - left_top;
-        crate::postprocess::nms(
-            Tensor::cat(vec![center, size], 2),
-            output.scores,
-            validation.iou,
-            validation.confidence,
-        )
-    }
-}
-
-macro_rules! classic_detection_forward {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl DetectionForward for $model {
-            fn validation_detections(
-                &self,
-                images: Tensor<4>,
-                validation: &crate::training::config::ValidationConfig,
-            ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-                let output = self.forward(images);
-                crate::postprocess::nms(
-                    output.boxes,
-                    output.scores,
-                    validation.iou,
-                    validation.confidence,
-                )
-            }
-        }
-    )+ };
-}
-
-classic_detection_forward!(
-    crate::models::yolo11::Yolo11N,
-    crate::models::yolo11::Yolo11S,
-    crate::models::yolo11::Yolo11M,
-    crate::models::yolo11::Yolo11L,
-    crate::models::yolo11::Yolo11X,
-    crate::models::yolov8::Yolov8N,
-    crate::models::yolov8::Yolov8S,
-    crate::models::yolov8::Yolov8M,
-    crate::models::yolov8::Yolov8L,
-    crate::models::yolov8::Yolov8X,
-    crate::models::yolo12::Yolo12N,
-    crate::models::yolo12::Yolo12S,
-    crate::models::yolo12::Yolo12M,
-    crate::models::yolo12::Yolo12L,
-    crate::models::yolo12::Yolo12X,
-);
 
 macro_rules! end_to_end_detection_forward {
     ($($model:ty),+ $(,)?) => {$ (
@@ -2873,8 +2775,7 @@ where
     M: burn::module::Module + DetectionForward,
     S: EpochBatchSource<DetectionBatch>,
 {
-    let mut predictions = Vec::new();
-    let mut targets = Vec::new();
+    let mut boxes = crate::training::metrics::detection::ValidationBoxes::default();
     let mut image_count = 0;
     while let Some(batch) = batches
         .next_batch()
@@ -2895,36 +2796,23 @@ where
                 .collect::<Vec<_>>();
             image_predictions.sort_unstable_by(|a, b| b.1.confidence.total_cmp(&a.1.confidence));
             image_predictions.truncate(validation.max_detections);
-            for (class_id, bbox) in image_predictions {
-                if let Some(source_bbox) =
-                    source_box(metadata, [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax])
-                {
-                    predictions.push(crate::training::metrics::detection::MetricPrediction {
-                        image_id: metadata.image_id.clone(),
-                        class_id,
-                        confidence: bbox.confidence,
-                        bbox: source_bbox,
-                    });
-                }
-            }
-            for (target, item) in batch.targets[image].iter().enumerate() {
-                if let Some(bbox) = source_box(
-                    metadata,
-                    [
-                        item.bbox.xmin,
-                        item.bbox.ymin,
-                        item.bbox.xmax,
-                        item.bbox.ymax,
-                    ],
-                ) {
-                    targets.push(crate::training::metrics::detection::MetricTarget {
-                        image_id: metadata.image_id.clone(),
-                        class_id: item.class_id,
+            let predictions = image_predictions.into_iter().filter_map(|(class, b)| {
+                let bbox = source_box(metadata, [b.xmin, b.ymin, b.xmax, b.ymax])?;
+                Some((class, b.confidence, bbox))
+            });
+            let targets = batch.targets[image]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let b = item.bbox;
+                    let bbox = source_box(metadata, [b.xmin, b.ymin, b.xmax, b.ymax])?;
+                    Some((
+                        item.class_id,
+                        metadata.crowd.get(index).copied().unwrap_or(false),
                         bbox,
-                        crowd: metadata.crowd.get(target).copied().unwrap_or(false),
-                    });
-                }
-            }
+                    ))
+                });
+            boxes.add_image(&metadata.image_id, predictions, targets);
         }
         image_count += batch_size;
     }
@@ -2935,10 +2823,7 @@ where
         mean_loss: None,
         top1_accuracy: None,
         top5_accuracy: None,
-        box_metrics: Some(crate::training::metrics::detection::evaluate(
-            &predictions,
-            &targets,
-        )),
+        box_metrics: Some(boxes.finish()),
         mask_metrics: None,
     })
 }
@@ -3010,89 +2895,62 @@ end_to_end_segmentation_forward!(
     crate::models::yolo26::Yolo26SegX,
 );
 
-fn validate_segmentation_loaded<M, S>(
+fn validate_segmentation_loaded<M>(
     model: M,
-    mut batches: S,
+    mut batches: SegmentationBatchSource<'_>,
     model_id: ModelId,
     validation: &crate::training::config::ValidationConfig,
 ) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>
 where
     M: Module + SegmentationForward,
-    S: EpochBatchSource<SegmentationBatch>,
 {
-    let mut box_predictions = Vec::new();
-    let mut box_targets = Vec::new();
+    let mut boxes = crate::training::metrics::detection::ValidationBoxes::default();
     let mut mask_evaluator =
         crate::training::metrics::segmentation::SegmentationEvaluator::default();
     let mut image_count = 0;
-    while let Some(batch) = batches
-        .next_batch()
-        .map_err(Box::<dyn Error + Send + Sync>::from)?
-    {
-        let [batch_size, _, image_height, image_width] = batch.detection.images.dims();
-        let [mask_batch, mask_count, mask_height, mask_width] = batch.masks.dims();
-        if mask_batch != batch_size
-            || batch
-                .detection
-                .targets
-                .iter()
-                .any(|targets| targets.len() > mask_count)
+    while let Some((batch, metadata)) = batches.formatted()? {
+        let detection = batch.detection.into_device(
+            metadata,
+            batches.device,
+            crate::training::dispatch::PixelRange::Unit,
+        )?;
+        let [batch_size, _, image_height, image_width] = detection.images.dims();
+        let [mask_count, mask_height, mask_width] = batch.mask_shape;
+        let offsets = &batch.mask_offsets;
+        if offsets.len() != batch_size + 1
+            || offsets.first() != Some(&0)
+            || offsets.last() != Some(&mask_count)
+            || offsets
+                .windows(2)
+                .zip(&detection.targets)
+                .any(|(span, targets)| span[1].checked_sub(span[0]) != Some(targets.len()))
         {
             return Err("segmentation target tensors disagree on batch/object shape".into());
         }
-        let masks_data = batch.masks.into_data();
-        let masks = masks_data.as_slice::<f32>()?;
-        for (image, metadata) in batch.detection.metadata.iter().enumerate() {
-            let mut image_mask_predictions = Vec::new();
-            let mut image_mask_targets = Vec::new();
-            let input = batch.detection.images.clone().slice([
-                image..image + 1,
-                0..3,
-                0..image_height,
-                0..image_width,
-            ]);
-            let mut output = model.validation_segmentations(input, validation);
-            output
-                .candidates
-                .sort_unstable_by(|a, b| b.bbox.confidence.total_cmp(&a.bbox.confidence));
-            output.candidates.truncate(validation.max_detections);
-            for candidate in &output.candidates {
-                let canvas_box = [
-                    candidate.bbox.xmin,
-                    candidate.bbox.ymin,
-                    candidate.bbox.xmax,
-                    candidate.bbox.ymax,
-                ];
-                let Some(bbox) = source_box(metadata, canvas_box) else {
-                    continue;
-                };
-                let canvas_mask = crate::canvas_instance_mask(
-                    &output,
-                    candidate.anchor,
-                    image_width,
-                    image_height,
-                    canvas_box,
-                );
-                let source_mask = source_mask(metadata, &canvas_mask, image_width, image_height);
-                if !source_mask.iter().any(|value| *value) {
-                    continue;
+        let output = model.validation_segmentations(detection.images, validation);
+        let raster = crate::instance_mask::Raster::new(&output, image_width, image_height);
+        for (image, metadata) in detection.metadata.iter().enumerate() {
+            let prediction_grid = crate::instance_mask::SourceGrid::for_validation(
+                metadata,
+                image_width,
+                image_height,
+            );
+            let mut rows: Vec<_> = output.candidates[image].iter().enumerate().collect();
+            rows.sort_unstable_by(|(_, a), (_, b)| b.bbox.confidence.total_cmp(&a.bbox.confidence));
+            rows.truncate(validation.max_detections);
+            let predictions = raster.candidates(&output, image, &rows, |candidate, crop| {
+                let b = &candidate.bbox;
+                let bbox = source_box(metadata, [b.xmin, b.ymin, b.xmax, b.ymax])?;
+                let mask = prediction_grid.project_metric(crop);
+                if mask.is_empty() {
+                    return None;
                 }
-                box_predictions.push(crate::training::metrics::detection::MetricPrediction {
-                    image_id: metadata.image_id.clone(),
-                    class_id: candidate.class_id,
-                    confidence: candidate.bbox.confidence,
-                    bbox,
-                });
-                image_mask_predictions.push(
-                    crate::training::metrics::segmentation::MetricMaskPrediction {
-                        image_id: metadata.image_id.clone(),
-                        class_id: candidate.class_id,
-                        confidence: candidate.bbox.confidence,
-                        mask: source_mask,
-                    },
-                );
-            }
-            for (target, item) in batch.detection.targets[image].iter().enumerate() {
+                Some((candidate.class_id, b.confidence, bbox, mask))
+            });
+            let mut image_mask_targets = Vec::new();
+            let target_grid =
+                crate::instance_mask::SourceGrid::for_validation(metadata, mask_width, mask_height);
+            for (target, item) in detection.targets[image].iter().enumerate() {
                 let Some(bbox) = source_box(
                     metadata,
                     [
@@ -3104,26 +2962,31 @@ where
                 ) else {
                     continue;
                 };
-                let mask_start = (image * mask_count + target) * mask_height * mask_width;
-                let canvas_mask = masks[mask_start..mask_start + mask_height * mask_width]
-                    .iter()
-                    .map(|value| *value > 0.5)
-                    .collect::<Vec<_>>();
-                let mask = source_mask(metadata, &canvas_mask, mask_width, mask_height);
-                box_targets.push(crate::training::metrics::detection::MetricTarget {
-                    image_id: metadata.image_id.clone(),
-                    class_id: item.class_id,
-                    bbox,
-                    crowd: metadata.crowd.get(target).copied().unwrap_or(false),
-                });
-                image_mask_targets.push(crate::training::metrics::segmentation::MetricMaskTarget {
-                    image_id: metadata.image_id.clone(),
-                    class_id: item.class_id,
-                    mask,
-                    crowd: metadata.crowd.get(target).copied().unwrap_or(false),
-                });
+                let mask_start = (offsets[image] + target) * mask_height * mask_width;
+                let mask = target_grid.project_target(
+                    &batch.masks[mask_start..mask_start + mask_height * mask_width],
+                    mask_width,
+                );
+                let crowd = metadata.crowd.get(target).copied().unwrap_or(false);
+                image_mask_targets.push((item.class_id, crowd, bbox, mask));
             }
-            mask_evaluator.update(&image_mask_predictions, &image_mask_targets);
+            mask_evaluator.update_masks(
+                predictions.iter().map(|(class, score, _, mask)| {
+                    (metadata.image_id.as_str(), *class, *score, mask)
+                }),
+                image_mask_targets.iter().map(|(class, crowd, _, mask)| {
+                    (metadata.image_id.as_str(), *class, *crowd, mask)
+                }),
+            );
+            boxes.add_image(
+                &metadata.image_id,
+                predictions
+                    .into_iter()
+                    .map(|(class, score, bbox, _)| (class, score, bbox)),
+                image_mask_targets
+                    .into_iter()
+                    .map(|(class, crowd, bbox, _)| (class, crowd, bbox)),
+            );
         }
         image_count += batch_size;
     }
@@ -3134,41 +2997,9 @@ where
         mean_loss: None,
         top1_accuracy: None,
         top5_accuracy: None,
-        box_metrics: Some(crate::training::metrics::detection::evaluate(
-            &box_predictions,
-            &box_targets,
-        )),
+        box_metrics: Some(boxes.finish()),
         mask_metrics: Some(mask_evaluator.finish()),
     })
-}
-
-fn source_mask(
-    metadata: &ImageMeta,
-    canvas_mask: &[bool],
-    mask_width: usize,
-    mask_height: usize,
-) -> Vec<bool> {
-    if canvas_mask.len() != mask_width * mask_height || mask_width == 0 || mask_height == 0 {
-        return Vec::new();
-    }
-    let [source_width, source_height] = metadata.source_size.map(|value| value as usize);
-    let canvas_width = metadata.canvas_size[0].max(1) as f32;
-    let canvas_height = metadata.canvas_size[1].max(1) as f32;
-    let mut output = vec![false; source_width * source_height];
-    for y in 0..source_height {
-        let canvas_y = y as f32 * metadata.scale[1] + metadata.pad[1];
-        let mask_y = (canvas_y * mask_height as f32 / canvas_height + 0.5)
-            .floor()
-            .clamp(0.0, mask_height.saturating_sub(1) as f32) as usize;
-        for x in 0..source_width {
-            let canvas_x = x as f32 * metadata.scale[0] + metadata.pad[0];
-            let mask_x = (canvas_x * mask_width as f32 / canvas_width + 0.5)
-                .floor()
-                .clamp(0.0, mask_width.saturating_sub(1) as f32) as usize;
-            output[y * source_width + x] = canvas_mask[mask_y * mask_width + mask_x];
-        }
-    }
-    output
 }
 
 fn source_box(
@@ -3438,6 +3269,89 @@ mod tests {
         assert_eq!(cache.peak, 4);
         assert_eq!(prefetch_sample_capacity(8, 2), 16);
         assert_eq!(prefetch_sample_capacity(usize::MAX, 2), usize::MAX);
+    }
+
+    #[test]
+    fn workers_write_into_the_final_batch_in_permutation_order() {
+        let indices = [5, 2, 1, 4, 6, 0, 3];
+        for workers in [1, 2, 5, 9] {
+            let batches = prepare_window(
+                std::iter::repeat_n((), workers),
+                &indices,
+                8,
+                3,
+                [3, 1, 2],
+                |_, position, index, slot| {
+                    let image = ByteImage::new(
+                        2,
+                        1,
+                        3,
+                        ColorOrder::Bgr,
+                        vec![1, 2, index as u8, 4, 5, position as u8],
+                    )?;
+                    image.write_chw(false, slot)?;
+                    Ok((
+                        (index, slot.as_ptr() as usize),
+                        ImageMeta {
+                            image_id: position.to_string(),
+                            source_size: [2, 1],
+                            canvas_size: [2, 1],
+                            scale: [1.; 2],
+                            pad: [0.; 2],
+                            crowd: Vec::new(),
+                        },
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(batches.len(), 3);
+            for (batch_index, batch) in batches.iter().enumerate() {
+                let start = 3 * batch_index;
+                assert_eq!(
+                    batch.samples.len(),
+                    indices.len().saturating_sub(start).min(3)
+                );
+                for (offset, pixels) in batch.pixels.as_chunks::<6>().0.iter().enumerate() {
+                    let index = indices[start + offset];
+                    let position = 8 + start + offset;
+                    assert_eq!(batch.samples[offset], (index, pixels.as_ptr() as usize));
+                    assert_eq!(batch.metadata[offset].image_id, position.to_string());
+                    assert_eq!(*pixels, [index as u8, position as u8, 2, 5, 1, 4]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yolox_validation_preserves_rgb_padding_boxes_and_crowd() {
+        use crate::training::data::{DetectionTarget, VisionSample};
+        use crate::training::geometry::BoxXyxy;
+        let image = image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let mut pixels = [0; 12];
+        let (sample, meta) = prepare_yolox_validation_sample(
+            VisionSample {
+                image: image.into(),
+                targets: vec![DetectionTarget {
+                    class_id: 3,
+                    bbox: BoxXyxy::new([0., 0., 2., 1.]).unwrap(),
+                    segmentation: None,
+                    crowd: true,
+                    source_annotation_id: None,
+                }],
+                image_id: "example".into(),
+                source_size: [2, 1],
+            },
+            2,
+            &mut pixels,
+        )
+        .unwrap();
+        assert_eq!(pixels, [1, 4, 114, 114, 2, 5, 114, 114, 3, 6, 114, 114]);
+        assert_eq!(sample.classes, [3]);
+        assert_eq!(sample.boxes_xywh_normalized, [[0.5, 0.25, 1.0, 0.5]]);
+        assert_eq!(meta.crowd, [true]);
+        assert_eq!(meta.image_id, "example");
+        assert_eq!(meta.source_size, [2, 1]);
+        assert_eq!(meta.pad, [0.0; 2]);
     }
 
     #[test]

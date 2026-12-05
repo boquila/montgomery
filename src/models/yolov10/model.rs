@@ -168,6 +168,8 @@ pub struct Yolov10N {
     head: Yolov10Head,
 }
 
+select_predictions!(Yolov10N, Yolov10S, Yolov10M, Yolov10B, Yolov10L, Yolov10X);
+
 impl Yolov10N {
     pub fn forward(&self, input: Tensor<4>) -> DecodedPredictions {
         self.head.forward(self.body.forward(input))

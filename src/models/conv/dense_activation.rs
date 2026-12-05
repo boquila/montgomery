@@ -79,7 +79,7 @@ pub(super) fn launch(x: CubeTensor) -> CubeTensor {
 }
 
 pub(super) fn silu(input: BurnTensor<4>) -> BurnTensor<4> {
-    let portable = |x: BurnTensor<4>| x.clone() / ((-x).exp() + 1.0);
+    let portable = super::prepared_silu;
     if input.dtype() != DType::F32 {
         return portable(input);
     }

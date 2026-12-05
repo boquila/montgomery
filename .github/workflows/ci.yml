@@ -13,6 +13,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  benchmark-report:
+    name: Benchmark correctness and report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: tools/uv.lock
+      - run: uv run --locked --project tools --only-group benchmark-tests python -m unittest discover -s tools -p 'test_benchmark*.py'
+
   # Formatting and lints don't depend on the OS, so they run once on Linux.
   lint:
     name: Lint

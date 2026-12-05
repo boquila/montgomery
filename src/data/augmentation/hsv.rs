@@ -1,5 +1,6 @@
 //! OpenCV-style byte-domain HSV augmentation with the post-8.3.78 additive hue LUT.
 
+use super::round_pixel;
 use super::sample::{AugSample, AugmentationError, ColorOrder};
 
 pub fn apply(mut sample: AugSample, gains: [f32; 3]) -> Result<AugSample, AugmentationError> {
@@ -26,57 +27,66 @@ pub fn apply(mut sample: AugSample, gains: [f32; 3]) -> Result<AugSample, Augmen
 }
 
 fn bgr_to_hsv(b: u8, g: u8, r: u8) -> (u8, u8, u8) {
-    let b = b as f32 / 255.;
-    let g = g as f32 / 255.;
-    let r = r as f32 / 255.;
-    let max = r.max(g).max(b);
+    let v = b.max(g).max(r);
+    let b = f32::from(b) / 255.0;
+    let g = f32::from(g) / 255.0;
+    let r = f32::from(r) / 255.0;
+    let max = f32::from(v) / 255.0;
     let min = r.min(g).min(b);
     let d = max - min;
-    let h = if d == 0.0 {
-        0.0
-    } else if max == r {
-        60.0 * ((g - b) / d).rem_euclid(6.0)
+    if d == 0.0 {
+        return (0, 0, v);
+    }
+    let sector = if max == r {
+        let offset = (g - b) / d;
+        if offset < 0.0 { offset + 6.0 } else { offset }
     } else if max == g {
-        60.0 * ((b - r) / d + 2.0)
+        (b - r) / d + 2.0
     } else {
-        60.0 * ((r - g) / d + 4.0)
+        (r - g) / d + 4.0
     };
+    let h = round_pixel(30.0 * sector);
     (
-        (h / 2.0).round().rem_euclid(180.0) as u8,
-        if max == 0.0 {
-            0
-        } else {
-            (255.0 * d / max).round() as u8
-        },
-        (max * 255.0).round() as u8,
+        if h == 180 { 0 } else { h },
+        round_pixel(255.0 * d / max),
+        v,
     )
 }
 fn hsv_to_bgr(h: u8, s: u8, v: u8) -> (u8, u8, u8) {
-    let h = h as f32 * 2.0;
-    let s = s as f32 / 255.;
-    let v = v as f32 / 255.;
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match (h / 60.0) as usize {
-        0 => (c, x, 0.),
-        1 => (x, c, 0.),
-        2 => (0., c, x),
-        3 => (0., x, c),
-        4 => (x, 0., c),
-        _ => (c, 0., x),
-    };
-    (
-        ((b + m) * 255.).round() as u8,
-        ((g + m) * 255.).round() as u8,
-        ((r + m) * 255.).round() as u8,
-    )
+    let hue = f32::from(h) / 30.0;
+    let saturation = f32::from(s) / 255.0;
+    let value = f32::from(v) / 255.0;
+    let c = value * saturation;
+    let m = value - c;
+    let sector = h / 30;
+    // The intermediate channel rises and falls once per pair of hue sectors.
+    let phase = hue - 2.0 * f32::from(h / 60);
+    let x = c * (1.0 - (phase - 1.0).abs());
+    let low = round_pixel(m * 255.0);
+    let middle = round_pixel((x + m) * 255.0);
+    match sector {
+        0 => (low, middle, v),
+        1 => (low, v, middle),
+        2 => (middle, v, low),
+        3 => (v, middle, low),
+        4 => (v, low, middle),
+        _ => (middle, low, v),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{AugSample, ByteImage, GeometryMetadata, Instances, SourceMetadata};
     use super::*;
+    #[test]
+    fn hue_wraps_at_red_and_preserves_near_gray_colors() {
+        assert_eq!(bgr_to_hsv(1, 0, 254), (0, 255, 254));
+        assert_eq!(bgr_to_hsv(5, 0, 255), (179, 255, 255));
+        assert_eq!(bgr_to_hsv(128, 127, 128), (150, 2, 128));
+        assert_eq!(hsv_to_bgr(179, 191, 211), (58, 53, 211));
+        assert_eq!(hsv_to_bgr(180, 191, 211), (53, 53, 211));
+    }
+
     #[test]
     fn white_stays_white_under_saturation() {
         let s = AugSample {

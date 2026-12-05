@@ -6,6 +6,7 @@ use burn::{
 
 use super::blocks::{Conv, ConvConfig};
 use super::body::Yolo11Features;
+use crate::models::conv::pointwise_predictions;
 use crate::models::decode::DecodeCache;
 
 const DEFAULT_NUM_CLASSES: usize = 80;
@@ -48,22 +49,15 @@ struct DetectionBranch {
     cls_dw_1: Conv,
     cls_pw_1: Conv,
     cls_out: Conv2d,
-    num_classes: usize,
 }
 
 impl DetectionBranch {
     fn forward(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
-        let [batch, _, height, width] = input.dims();
-        let boxes = self
-            .box_out
-            .forward(self.box_1.forward(self.box_0.forward(input.clone())))
-            .reshape([batch, 4 * REG_MAX, height * width]);
-        let cls = self.cls_pw_0.forward(self.cls_dw_0.forward(input.clone()));
+        let boxes = self.box_1.forward(self.box_0.forward(input.clone()));
+        let boxes = pointwise_predictions(&self.box_out, boxes);
+        let cls = self.cls_pw_0.forward(self.cls_dw_0.forward(input));
         let cls = self.cls_pw_1.forward(self.cls_dw_1.forward(cls));
-        let scores = self
-            .cls_out
-            .forward(cls)
-            .reshape([batch, self.num_classes, height * width]);
+        let scores = pointwise_predictions(&self.cls_out, cls);
         (boxes, scores)
     }
 }
@@ -94,7 +88,6 @@ impl DetectionBranchConfig {
             cls_out: Conv2dConfig::new([self.cls_channels, self.num_classes], [1, 1])
                 .with_bias(true)
                 .init(device),
-            num_classes: self.num_classes,
         }
     }
 }
@@ -125,12 +118,19 @@ impl Yolo11Head {
     }
 
     pub fn forward(&self, features: Yolo11Features) -> DecodedPredictions {
+        self.forward_selected(features, None)
+    }
+
+    pub(crate) fn forward_selected(
+        &self,
+        features: Yolo11Features,
+        threshold: Option<(f32, usize)>,
+    ) -> DecodedPredictions {
         let p3_shape = features.p3.dims();
         let p4_shape = features.p4.dims();
         let p5_shape = features.p5.dims();
         let device = features.p3.device();
         let raw = self.forward_raw(features);
-        let [batch, _, anchors_count] = raw.boxes.dims();
 
         let grid = self.decode.grid(
             [
@@ -140,22 +140,11 @@ impl Yolo11Head {
             ],
             &device,
         );
-        let distances = grid.dfl_distances(raw.boxes);
-        let anchors = grid.anchors;
-        let strides = grid.strides;
-
-        // Classic Ultralytics decode: the first two distances are the top-left offsets from the
-        // anchor, the last two the bottom-right offsets; the head emits center/width/height
-        // boxes, all scaled to model-input pixels (`dist2bbox(..., xywh=True) * strides`).
-        let left_top = distances.clone().slice([0..batch, 0..anchors_count, 0..2]);
-        let right_bottom = distances.slice([0..batch, 0..anchors_count, 2..4]);
-        let center = anchors + (right_bottom.clone() - left_top.clone()) / 2.0;
-        let size = left_top + right_bottom;
-        let boxes = Tensor::cat(vec![center, size], 2) * strides;
+        let (grid, boxes, scores) = grid.select_confident(raw.boxes, raw.scores, threshold);
 
         DecodedPredictions {
-            boxes,
-            scores: activation::sigmoid(raw.scores).swap_dims(1, 2),
+            boxes: grid.dfl_xywh(boxes),
+            scores: activation::sigmoid(scores).swap_dims(1, 2),
         }
     }
 }

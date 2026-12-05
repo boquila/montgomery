@@ -1,4 +1,4 @@
-use burn::tensor::{Bool, Int, Tensor, TensorData, activation};
+use burn::tensor::{Int, Tensor, TensorData, activation};
 
 use super::common::{bce_with_logits_tensor, connected_zero};
 use crate::training::geometry::BoxXyxy;
@@ -15,6 +15,43 @@ pub struct MaskMatch {
     pub normalized_box: BoxXyxy,
 }
 
+pub(crate) trait InstanceMaskTargets {
+    fn loss(
+        &self,
+        coefficients: Tensor<3>,
+        prototypes: Tensor<4>,
+        matches: &[MaskMatch],
+    ) -> Result<Tensor<1>, &'static str>;
+}
+
+impl InstanceMaskTargets for Tensor<4> {
+    fn loss(
+        &self,
+        coefficients: Tensor<3>,
+        prototypes: Tensor<4>,
+        matches: &[MaskMatch],
+    ) -> Result<Tensor<1>, &'static str> {
+        instance_mask_loss(coefficients, prototypes, self.clone(), matches)
+    }
+}
+
+impl InstanceMaskTargets for crate::training::data::batch::PackedMaskTargets {
+    fn loss(
+        &self,
+        coefficients: Tensor<3>,
+        prototypes: Tensor<4>,
+        matches: &[MaskMatch],
+    ) -> Result<Tensor<1>, &'static str> {
+        mask_loss_rows(
+            coefficients,
+            prototypes,
+            self.rows.clone(),
+            &self.offsets,
+            matches,
+        )
+    }
+}
+
 /// Cropped prototype-mask BCE used by YOLOv8/YOLO11/YOLO26 segmentation.
 pub fn instance_mask_loss(
     coefficients: Tensor<3>,
@@ -22,11 +59,29 @@ pub fn instance_mask_loss(
     target_masks: Tensor<4>,
     matches: &[MaskMatch],
 ) -> Result<Tensor<1>, &'static str> {
+    let [batch, count, height, width] = target_masks.dims();
+    let offsets: Vec<_> = (0..=batch).map(|image| image * count).collect();
+    mask_loss_rows(
+        coefficients,
+        prototypes,
+        target_masks.reshape([batch * count, height, width]),
+        &offsets,
+        matches,
+    )
+}
+
+fn mask_loss_rows(
+    coefficients: Tensor<3>,
+    prototypes: Tensor<4>,
+    target_masks: Tensor<3>,
+    offsets: &[usize],
+    matches: &[MaskMatch],
+) -> Result<Tensor<1>, &'static str> {
     let [batch, masks, anchors] = coefficients.dims();
     let [proto_batch, proto_masks, height, width] = prototypes.dims();
-    let [target_batch, target_count, target_height, target_width] = target_masks.dims();
+    let [_, target_height, target_width] = target_masks.dims();
     if proto_batch != batch
-        || target_batch != batch
+        || offsets.len() != batch + 1
         || proto_masks != masks
         || target_height != height
         || target_width != width
@@ -42,7 +97,8 @@ pub fn instance_mask_loss(
     for matched in matches {
         if matched.batch_index >= batch
             || matched.anchor_index >= anchors
-            || matched.target_index >= target_count
+            || matched.target_index
+                >= offsets[matched.batch_index + 1] - offsets[matched.batch_index]
         {
             return Err("segmentation match index is outside tensors");
         }
@@ -56,10 +112,10 @@ pub fn instance_mask_loss(
         .max(1);
     let slot_count = batch * matches_per_batch;
     let mut coefficient_indices = vec![0_i64; slot_count];
-    let mut target_indices = vec![0_i64; slot_count];
+    let mut target_indices = Vec::with_capacity(matched_count);
     let mut valid_indices = Vec::with_capacity(matched_count);
-    let mut crop_x = vec![0_f32; slot_count * width];
-    let mut crop_y = vec![0_f32; slot_count * height];
+    let mut crop_x = vec![0_f32; matched_count * width];
+    let mut crop_y = vec![0_f32; matched_count * height];
     let mut normalizers = Vec::with_capacity(matched_count);
     for (b, image_matches) in matches_by_batch.into_iter().enumerate() {
         for (slot, matched) in image_matches.into_iter().enumerate() {
@@ -83,10 +139,11 @@ pub fn instance_mask_loss(
             if normalized_area <= 0.0 || !normalized_area.is_finite() {
                 return Err("segmentation match has an invalid normalized box");
             }
-            crop_x[flat_slot * width + xmin..flat_slot * width + xmax].fill(1.0);
-            crop_y[flat_slot * height + ymin..flat_slot * height + ymax].fill(1.0);
+            let i = target_indices.len();
+            crop_x[i * width + xmin..i * width + xmax].fill(1.0);
+            crop_y[i * height + ymin..i * height + ymax].fill(1.0);
             coefficient_indices[flat_slot] = (b * anchors + a) as i64;
-            target_indices[flat_slot] = (b * target_count + t) as i64;
+            target_indices.push((offsets[b] + t) as i64);
             valid_indices.push(flat_slot as i64);
             normalizers.push((1.0 / ((height * width) as f64 * normalized_area as f64)) as f32);
         }
@@ -94,12 +151,12 @@ pub fn instance_mask_loss(
 
     // Pad only the positive coefficients per image, then multiply each image's coefficient matrix
     // by its prototype matrix once. This mirrors Ultralytics' per-image einsum without duplicating
-    // a full `[masks, height, width]` prototype for every positive anchor. Padded slots are removed
-    // before the final reduction and therefore contribute neither loss nor gradient.
+    // a full `[masks, height, width]` prototype for every positive anchor. Only real matches
+    // need target masks, crop coordinates and a pixelwise loss.
     let coefficient_indices =
         Tensor::<1, Int>::from_data(TensorData::new(coefficient_indices, [slot_count]), &device);
     let target_indices =
-        Tensor::<1, Int>::from_data(TensorData::new(target_indices, [slot_count]), &device);
+        Tensor::<1, Int>::from_data(TensorData::new(target_indices, [matched_count]), &device);
     let coefficients = coefficients
         .swap_dims(1, 2)
         .reshape([batch * anchors, masks])
@@ -109,37 +166,39 @@ pub fn instance_mask_loss(
     let logits = coefficients
         .matmul(prototypes)
         .reshape([slot_count, 1, height, width]);
-    let targets = target_masks
-        .reshape([batch * target_count, height, width])
-        .select(0, target_indices)
-        .unsqueeze_dim::<4>(1);
-    let crop_x =
-        Tensor::<4>::from_data(TensorData::new(crop_x, [slot_count, 1, 1, width]), &device);
-    let crop_y =
-        Tensor::<4>::from_data(TensorData::new(crop_y, [slot_count, 1, height, 1]), &device);
+    let logits = if slot_count == matched_count {
+        logits
+    } else {
+        logits.select(
+            0,
+            Tensor::from_data(TensorData::new(valid_indices, [matched_count]), &device),
+        )
+    };
+    let targets = target_masks.select(0, target_indices).unsqueeze_dim::<4>(1);
+    let crop_x = Tensor::<4>::from_data(
+        TensorData::new(crop_x, [matched_count, 1, 1, width]),
+        &device,
+    );
+    let crop_y = Tensor::<4>::from_data(
+        TensorData::new(crop_y, [matched_count, 1, height, 1]),
+        &device,
+    );
     let normalizers =
         Tensor::<2>::from_data(TensorData::new(normalizers, [matched_count, 1]), &device);
     let per_match = (bce_with_logits_tensor(logits, targets) * crop_x * crop_y)
-        .reshape([slot_count, height * width])
-        .sum_dim(1)
-        .select(
-            0,
-            Tensor::<1, Int>::from_data(TensorData::new(valid_indices, [matched_count]), &device),
-        );
+        .reshape([matched_count, height * width])
+        .sum_dim(1);
     Ok((per_match * normalizers).mean())
 }
 
-/// YOLO26 semantic BCE/Dice term. Background remains an all-zero class target; the separate
-/// coverage tensor disambiguates it from object class zero while constructing one-hot targets.
+/// YOLO26 semantic BCE/Dice loss. A label of -1 gives an all-zero background target.
 pub fn semantic_bce_dice_loss(
     logits: Tensor<4>,
-    class_map: Tensor<3, Int>,
-    coverage: Tensor<3, Bool>,
+    labels: Tensor<3, Int>,
 ) -> Result<Tensor<1>, &'static str> {
     let [batch, classes, height, width] = logits.dims();
-    let target_shape = class_map.dims();
-    if target_shape != coverage.dims()
-        || target_shape[0] != batch
+    let target_shape = labels.dims();
+    if target_shape[0] != batch
         || target_shape.contains(&0)
         || [classes, height, width].contains(&0)
     {
@@ -149,7 +208,7 @@ pub fn semantic_bce_dice_loss(
     // Resize the indexed targets before expanding class channels. PyTorch nearest samples
     // floor(output_index * input_size / output_size), including for non-integral ratios.
     let device = logits.device();
-    let mut labels = class_map.mask_fill(coverage.bool_not(), -1);
+    let mut labels = labels;
     for (axis, output) in [(1, height), (2, width)] {
         let input = target_shape[axis];
         if input != output {
@@ -175,8 +234,7 @@ pub fn semantic_bce_dice_loss(
 /// The one-to-one view of the semantic tower is detached.
 pub fn dual_semantic_bce_dice_loss(
     logits: Tensor<4>,
-    class_map: Tensor<3, Int>,
-    coverage: Tensor<3, Bool>,
+    labels: Tensor<3, Int>,
     [has_many, has_one]: [bool; 2],
 ) -> Result<(Tensor<1>, Tensor<1>), &'static str> {
     if !has_many && !has_one {
@@ -190,7 +248,7 @@ pub fn dual_semantic_bce_dice_loss(
     } else {
         logits.clone().detach()
     };
-    let loss = semantic_bce_dice_loss(input, class_map, coverage)?;
+    let loss = semantic_bce_dice_loss(input, labels)?;
     let one = if has_one {
         loss.clone().detach()
     } else {
@@ -206,7 +264,7 @@ pub fn dual_semantic_bce_dice_loss(
 
 #[cfg(test)]
 mod tests {
-    use burn::tensor::{Bool, Int, Tensor, TensorData};
+    use burn::tensor::{Int, Tensor, TensorData};
 
     use super::{
         MaskMatch, dual_semantic_bce_dice_loss, instance_mask_loss, semantic_bce_dice_loss,
@@ -214,33 +272,25 @@ mod tests {
     use crate::training::{geometry::BoxXyxy, loss::common::bce_with_logits};
 
     #[test]
-    fn single_class_semantic_target_uses_coverage_without_one_hot() {
+    fn single_class_semantic_target_distinguishes_class_zero_from_background() {
         let device = burn::tensor::Device::flex();
         let logits = Tensor::<4>::zeros([1, 1, 2, 2], &device);
-        let class_map = Tensor::<3, Int>::from_ints([[[0, 0], [0, 0]]], &device);
-        let coverage = Tensor::<3, Bool>::from_bool([[[true, false], [false, true]]], &device);
-
-        let loss = semantic_bce_dice_loss(logits, class_map, coverage)
-            .unwrap()
-            .into_data();
+        let labels = Tensor::<3, Int>::from_ints([[[0, -1], [-1, 0]]], &device);
+        let loss = semantic_bce_dice_loss(logits, labels).unwrap().into_data();
         let value = loss.as_slice::<f32>().unwrap()[0];
-        assert!(value.is_finite());
-        assert!(value > 0.0);
+        assert!((value - (0.5 * std::f32::consts::LN_2 + 0.2)).abs() < 1e-6);
     }
 
     #[test]
     fn resized_semantic_loss_and_branch_gradients_match_ultralytics() {
         let device = burn::tensor::Device::flex().autodiff();
-        let class_map = Tensor::<3, Int>::from_ints(
+        let labels = Tensor::<3, Int>::from_ints(
             [
                 [[2, 0, 0, 1, 1], [1; 5], [2; 5]],
-                [[1, 2, 2, 0, 0], [1; 5], [0; 5]],
+                [[-1, 2, 2, 0, 0], [1; 5], [0; 5]],
             ],
             &device,
         );
-        let mut covered = [[[true; 5]; 3]; 2];
-        covered[1][0][0] = false;
-        let coverage = Tensor::<3, Bool>::from_bool(covered, &device);
         // Pinned Ultralytics BCEDiceLoss with a one-hot 3x5 target and 1x2 logits.
         let expected = 0.6161529;
         let gradients = [
@@ -272,8 +322,7 @@ mod tests {
                 .require_grad();
                 let (many, one) = dual_semantic_bce_dice_loss(
                     logits.clone(),
-                    class_map.clone(),
-                    coverage.clone(),
+                    labels.clone(),
                     [has_many, has_one],
                 )
                 .unwrap();
@@ -289,6 +338,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_masks_match_dense_loss_and_gradients_across_an_empty_image() {
+        use super::InstanceMaskTargets;
+        use crate::training::data::batch::PackedMaskTargets;
+
+        let device = burn::tensor::Device::flex().autodiff();
+        let coefficients = Tensor::<3>::from_data(
+            TensorData::new(vec![0.2f32, 0.4, 0.1, 0.3, -0.5, 0.8], [3, 1, 2]),
+            &device,
+        );
+        let prototypes = Tensor::<4>::from_data(
+            TensorData::new(vec![1.0f32, -0.5, 2.0], [3, 1, 1, 1]),
+            &device,
+        );
+        let bbox = BoxXyxy::new([0.0, 0.0, 1.0, 1.0]).unwrap();
+        let make_match = |batch_index, anchor_index, target_index| MaskMatch {
+            batch_index,
+            anchor_index,
+            target_index,
+            normalized_box: bbox,
+        };
+        let matches = [
+            make_match(0, 0, 0),
+            make_match(2, 0, 1),
+            make_match(2, 1, 0),
+        ];
+        let dense = Tensor::<4>::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0], [3, 2, 1, 1]),
+            &device,
+        );
+        let packed = PackedMaskTargets {
+            rows: Tensor::<3>::from_data(
+                TensorData::new(vec![1.0f32, 0.0, 1.0], [3, 1, 1]),
+                &device,
+            ),
+            offsets: vec![0, 1, 1, 3],
+        };
+        let evaluate = |targets: &dyn InstanceMaskTargets| {
+            let coefficients = coefficients.clone().detach().require_grad();
+            let prototypes = prototypes.clone().detach().require_grad();
+            let loss = targets
+                .loss(coefficients.clone(), prototypes.clone(), &matches)
+                .unwrap();
+            let value = loss.clone().into_data();
+            let grads = loss.backward();
+            (
+                value,
+                coefficients.grad(&grads).unwrap().into_data(),
+                prototypes.grad(&grads).unwrap().into_data(),
+            )
+        };
+        assert_eq!(evaluate(&packed), evaluate(&dense));
+        assert!(
+            packed
+                .loss(coefficients, prototypes, &[make_match(1, 0, 0)])
+                .is_err()
+        );
     }
 
     #[test]

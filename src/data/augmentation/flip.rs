@@ -2,16 +2,7 @@ use super::sample::{AugSample, AugmentationError};
 
 pub fn horizontal(mut sample: AugSample) -> Result<AugSample, AugmentationError> {
     let w = sample.image.width();
-    for y in 0..sample.image.height() {
-        for x in 0..w / 2 {
-            let opposite = w - 1 - x;
-            for c in 0..sample.image.channels() {
-                let a = sample.image.offset(x, y, c);
-                let b = sample.image.offset(opposite, y, c);
-                sample.image.data_mut().swap(a, b);
-            }
-        }
-    }
+    sample.image.flip_horizontal();
     let extent = if sample.instances.normalized() {
         1.0
     } else {
@@ -23,13 +14,7 @@ pub fn horizontal(mut sample: AugSample) -> Result<AugSample, AugmentationError>
 }
 pub fn vertical(mut sample: AugSample) -> Result<AugSample, AugmentationError> {
     let h = sample.image.height();
-    let row = sample.image.width() * sample.image.channels();
-    for y in 0..h / 2 {
-        let other = h - 1 - y;
-        for x in 0..row {
-            sample.image.data_mut().swap(y * row + x, other * row + x);
-        }
-    }
+    sample.image.flip_vertical();
     let extent = if sample.instances.normalized() {
         1.0
     } else {
@@ -74,5 +59,29 @@ mod tests {
             s.instances.boxes()[0].xyxy(s.instances.format()),
             [1., 0., 2., 1.]
         );
+    }
+
+    #[test]
+    fn flips_preserve_channels_and_odd_middle_pixels() {
+        for (w, h) in [(1, 1), (4, 2), (5, 3)] {
+            for channels in [1, 2, 3, 4] {
+                let bytes = (0..w * h * channels).map(|v| v as u8).collect();
+                let source =
+                    ByteImage::new(w, h, channels, ColorOrder::MultiChannel, bytes).unwrap();
+                let mut flipped = source.clone();
+                flipped.flip_horizontal();
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(flipped.pixel(x, y), source.pixel(w - 1 - x, y));
+                    }
+                }
+                flipped.flip_vertical();
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(flipped.pixel(x, y), source.pixel(w - 1 - x, h - 1 - y));
+                    }
+                }
+            }
+        }
     }
 }

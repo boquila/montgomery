@@ -15,59 +15,80 @@ pub enum IndexedMask {
 }
 
 pub fn polygon_mask(width: usize, height: usize, polygon: &Polygon) -> Vec<u8> {
-    rasterize(width, height, polygon, 1)
+    let mut mask = vec![0; width * height];
+    if width > 0 && polygon.len() >= 3 {
+        let mut crossings = Vec::new();
+        for (y, row) in mask.chunks_exact_mut(width).enumerate() {
+            fill_polygon_row(row, y, polygon, &mut crossings, 1);
+        }
+    }
+    mask
 }
 
-fn rasterize(width: usize, height: usize, polygon: &Polygon, foreground: u8) -> Vec<u8> {
-    let mut out = vec![0; width * height];
-    if polygon.len() < 3 {
-        return out;
-    }
-    let mut intersections = Vec::new();
-    for y in 0..height {
-        let scan = y as f32 + 0.5;
-        intersections.clear();
-        for i in 0..polygon.len() {
-            let a = polygon[i];
-            let b = polygon[(i + 1) % polygon.len()];
-            if (a[1] <= scan && b[1] > scan) || (b[1] <= scan && a[1] > scan) {
-                intersections.push(a[0] + (scan - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
-            }
-        }
-        intersections.sort_by(|a, b| a.total_cmp(b));
-        for pair in intersections.as_chunks::<2>().0 {
-            let start = pair[0].ceil().max(0.) as usize;
-            let end = pair[1].floor().min(width as f32 - 1.) as usize;
-            if start <= end && start < width {
-                out[y * width + start..=y * width + end.min(width - 1)].fill(foreground);
-            }
+fn fill_polygon_row(
+    row: &mut [u8],
+    y: usize,
+    polygon: &Polygon,
+    crossings: &mut Vec<f32>,
+    value: u8,
+) {
+    let scan = y as f32 + 0.5;
+    crossings.clear();
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        if (a[1] <= scan && b[1] > scan) || (b[1] <= scan && a[1] > scan) {
+            crossings.push(a[0] + (scan - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
         }
     }
-    out
+    crossings.sort_by(|a, b| a.total_cmp(b));
+    for pair in crossings.as_chunks::<2>().0 {
+        let start = pair[0].ceil().max(0.) as usize;
+        let end = (pair[1].floor() as usize).min(row.len() - 1);
+        if start <= end {
+            row[start..=end].fill(value);
+        }
+    }
 }
 
 fn downsample_polygon(width: usize, height: usize, polygon: &Polygon, ratio: usize) -> Vec<u8> {
     if ratio == 1 {
         return polygon_mask(width, height, polygon);
     }
-    let image = super::ByteImage::new(
-        width,
-        height,
-        1,
-        super::ColorOrder::Gray,
-        rasterize(width, height, polygon, 255),
-    )
-    .expect("valid mask");
-    let mut mask = resize::resize(
-        &image,
-        width / ratio,
-        height / ratio,
-        super::Interpolation::Bilinear,
-    )
-    .expect("positive validated mask target")
-    .into_data();
-    for pixel in &mut mask {
-        *pixel = u8::from(*pixel > 0);
+    let (w, h) = (width / ratio, height / ratio);
+    let mut mask = vec![0; w * h];
+    if polygon.len() < 3 {
+        return mask;
+    }
+    // Bilinear downsampling only reads two source rows for each output row.
+    let samples = |src: usize, dst: usize| {
+        (0..dst).map(move |i| {
+            let position = resize::resize_center(i, src, dst).clamp(0.0, (src - 1) as f32);
+            resize::bilinear_span(position, src)
+        })
+    };
+    let columns: Vec<_> = samples(width, w).collect();
+    let mut above = vec![0; width];
+    let mut below = vec![0; width];
+    let mut crossings = Vec::new();
+    let (min_y, max_y) = polygon
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[1]), hi.max(p[1]))
+        });
+    for ((y0, y1, wy), row) in samples(height, h).zip(mask.chunks_exact_mut(w)) {
+        if (y1 as f32 + 0.5) < min_y || y0 as f32 + 0.5 >= max_y {
+            continue;
+        }
+        above.fill(0);
+        below.fill(0);
+        fill_polygon_row(&mut above, y0, polygon, &mut crossings, 255);
+        if wy != 0.0 {
+            fill_polygon_row(&mut below, y1, polygon, &mut crossings, 255);
+        }
+        for (pixel, &(x0, x1, wx)) in row.iter_mut().zip(&columns) {
+            *pixel = u8::from(
+                resize::bilinear_value([above[x0], above[x1]], [below[x0], below[x1]], wx, wy) > 0,
+            );
+        }
     }
     mask
 }
@@ -170,27 +191,33 @@ mod tests {
 
     #[test]
     fn downsampled_polygon_matches_resized_binary_mask() {
-        let polygon = vec![[-2.0, 1.0], [8.5, 0.0], [5.0, 6.0], [2.5, 3.5]];
-        let (width, height) = (9, 7);
-        let binary = polygon_mask(width, height, &polygon);
-        let gray = ByteImage::new(
-            width,
-            height,
-            1,
-            ColorOrder::Gray,
-            binary.iter().map(|&v| v * 255).collect(),
-        )
-        .unwrap();
-        for ratio in [1, 2, 4] {
-            let resized = resize::resize(
-                &gray,
-                width / ratio,
-                height / ratio,
-                Interpolation::Bilinear,
+        let (width, height) = (18, 15);
+        for polygon in [
+            vec![[-2.0, 1.0], [8.5, 0.0], [5.0, 6.0], [2.5, 3.5]],
+            vec![[1.0, 4.5], [12.0, 4.5], [12.0, 5.5], [1.0, 5.5]],
+            vec![[0.0, 16.0], [5.0, 19.0], [7.0, 24.0]],
+            vec![],
+        ] {
+            let binary = polygon_mask(width, height, &polygon);
+            let gray = ByteImage::new(
+                width,
+                height,
+                1,
+                ColorOrder::Gray,
+                binary.iter().map(|&v| v * 255).collect(),
             )
             .unwrap();
-            let expected: Vec<_> = resized.data().iter().map(|&v| u8::from(v > 0)).collect();
-            assert_eq!(downsample_polygon(width, height, &polygon, ratio), expected);
+            for ratio in [1, 2, 3, 4, 15] {
+                let resized = resize::resize(
+                    &gray,
+                    width / ratio,
+                    height / ratio,
+                    Interpolation::Bilinear,
+                )
+                .unwrap();
+                let expected: Vec<_> = resized.data().iter().map(|&v| u8::from(v > 0)).collect();
+                assert_eq!(downsample_polygon(width, height, &polygon, ratio), expected);
+            }
         }
     }
 

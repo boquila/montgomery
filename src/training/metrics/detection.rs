@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+use super::average_precision::AveragePrecision;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,171 +34,86 @@ pub struct DetectionMetrics {
 }
 
 pub fn evaluate(predictions: &[MetricPrediction], targets: &[MetricTarget]) -> DetectionMetrics {
-    let classes: BTreeSet<usize> = targets
-        .iter()
-        .filter(|target| !target.crowd)
-        .map(|target| target.class_id)
-        .collect();
-    let mut support = BTreeMap::new();
-    for class in &classes {
-        support.insert(
-            *class,
-            targets
-                .iter()
-                .filter(|target| !target.crowd && target.class_id == *class)
-                .count(),
-        );
-    }
-    if classes.is_empty() {
-        return DetectionMetrics {
-            precision: 0.0,
-            recall: 0.0,
-            map_50_95: 0.0,
-            map_50: 0.0,
-            per_class_support: support,
-        };
-    }
-    let thresholds: Vec<f32> = (0..10).map(|index| 0.5 + index as f32 * 0.05).collect();
-    let mut sums = vec![0.0; thresholds.len()];
-    let mut precision = 0.0;
-    let mut recall = 0.0;
-    for class in &classes {
-        let (class_precision, class_recall) =
-            best_precision_recall(precision_recall_curve(*class, 0.5, predictions, targets));
-        precision += class_precision;
-        recall += class_recall;
-        for (index, threshold) in thresholds.iter().enumerate() {
-            sums[index] += average_precision(*class, *threshold, predictions, targets);
-        }
-    }
-    for value in &mut sums {
-        *value /= classes.len() as f32;
-    }
-    DetectionMetrics {
-        precision: precision / classes.len() as f32,
-        recall: recall / classes.len() as f32,
-        map_50: sums[0],
-        map_50_95: sums.iter().sum::<f32>() / sums.len() as f32,
-        per_class_support: support,
-    }
-}
-
-fn average_precision(
-    class: usize,
-    threshold: f32,
-    predictions: &[MetricPrediction],
-    targets: &[MetricTarget],
-) -> f32 {
-    let (precision, recall) = precision_recall_curve(class, threshold, predictions, targets);
-    // COCO-style 101-point AP.
-    //
-    // pycocotools first builds the precision envelope (`p[i] = max(p[i..])`) and then, for each of
-    // the 101 recall thresholds, reads the envelope at the first recall at or above the threshold.
-    // Taking the maximum over every point whose recall clears the threshold — what this fold does —
-    // is the same number, because the envelope at that index is by definition that maximum. Do not
-    // "fix" this into a linear interpolation between neighbouring points: pycocotools does not
-    // interpolate, and adding it would move every reported mAP away from the reference.
-    (0..=100)
-        .map(|point| {
-            let threshold = point as f32 / 100.0;
-            recall
-                .iter()
-                .zip(&precision)
-                .filter(|(recall, _)| **recall >= threshold)
-                .map(|(_, precision)| *precision)
-                .fold(0.0, f32::max)
-        })
-        .sum::<f32>()
-        / 101.0
-}
-
-fn precision_recall_curve(
-    class: usize,
-    threshold: f32,
-    predictions: &[MetricPrediction],
-    targets: &[MetricTarget],
-) -> (Vec<f32>, Vec<f32>) {
-    let truth: Vec<_> = targets
-        .iter()
-        .filter(|target| target.class_id == class)
-        .collect();
-    let positive_count = truth.iter().filter(|target| !target.crowd).count();
-    if positive_count == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut candidates: Vec<_> = predictions
-        .iter()
-        .filter(|prediction| prediction.class_id == class)
-        .collect();
-    candidates.sort_by(|a, b| {
-        b.confidence
-            .total_cmp(&a.confidence)
-            .then_with(|| a.image_id.cmp(&b.image_id))
-    });
-    let mut matched = BTreeSet::<(String, usize)>::new();
-    let mut true_positives = Vec::with_capacity(candidates.len());
-    let mut false_positives = Vec::with_capacity(candidates.len());
-    for prediction in candidates {
-        let mut possible: Vec<_> = truth
+    evaluate_rows(
+        predictions
             .iter()
-            .enumerate()
-            .filter(|(_, target)| target.image_id == prediction.image_id)
-            .map(|(index, target)| (index, *target, iou(prediction.bbox, target.bbox)))
-            .filter(|(_, _, overlap)| *overlap >= threshold)
-            .collect();
-        possible.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        let owner = possible.into_iter().find(|(index, target, _)| {
-            !target.crowd && !matched.contains(&(target.image_id.clone(), *index))
-        });
-        if let Some((index, target, _)) = owner {
-            matched.insert((target.image_id.clone(), index));
-            true_positives.push(1.0_f32);
-            false_positives.push(0.0_f32);
-        } else if truth.iter().any(|target| {
-            target.crowd
-                && target.image_id == prediction.image_id
-                && iou(prediction.bbox, target.bbox) >= threshold
-        }) {
-            // An otherwise-unmatched prediction on a crowd region is ignored.
-            continue;
-        } else {
-            true_positives.push(0.0);
-            false_positives.push(1.0);
-        }
-    }
-    for index in 1..true_positives.len() {
-        true_positives[index] += true_positives[index - 1];
-        false_positives[index] += false_positives[index - 1];
-    }
-    let mut precision = Vec::with_capacity(true_positives.len());
-    let mut recall = Vec::with_capacity(true_positives.len());
-    for (tp, fp) in true_positives.into_iter().zip(false_positives) {
-        precision.push(tp / (tp + fp).max(1e-9));
-        recall.push(tp / positive_count as f32);
-    }
-    (precision, recall)
+            .map(|p| (p.image_id.as_str(), p.class_id, p.confidence, p.bbox)),
+        targets
+            .iter()
+            .map(|t| (t.image_id.as_str(), t.class_id, t.crowd, t.bbox)),
+    )
 }
 
-fn best_precision_recall(curve: (Vec<f32>, Vec<f32>)) -> (f32, f32) {
-    curve
-        .0
-        .into_iter()
-        .zip(curve.1)
-        .max_by(
-            |(left_precision, left_recall), (right_precision, right_recall)| {
-                let left =
-                    2.0 * left_precision * left_recall / (left_precision + left_recall).max(1e-9);
-                let right = 2.0 * right_precision * right_recall
-                    / (right_precision + right_recall).max(1e-9);
-                left.total_cmp(&right)
-            },
+fn evaluate_rows<'a>(
+    predictions: impl Iterator<Item = (&'a str, usize, f32, BoxXyxy)>,
+    targets: impl Iterator<Item = (&'a str, usize, bool, BoxXyxy)>,
+) -> DetectionMetrics {
+    let mut evaluator = AveragePrecision::default();
+    evaluator.update(predictions, targets, iou);
+    evaluator.finish()
+}
+
+/// Validation retains one image ID for all of its boxes. Resolve the labels at evaluation
+/// so repeated IDs and equal-confidence ordering match the public metric exactly.
+#[derive(Default)]
+pub(crate) struct ValidationBoxes {
+    images: Vec<String>,
+    predictions: Vec<(usize, usize, f32, BoxXyxy)>,
+    targets: Vec<(usize, usize, bool, BoxXyxy)>,
+}
+
+impl ValidationBoxes {
+    pub(crate) fn add_image(
+        &mut self,
+        id: &str,
+        predictions: impl Iterator<Item = (usize, f32, BoxXyxy)>,
+        targets: impl Iterator<Item = (usize, bool, BoxXyxy)>,
+    ) {
+        let index = self.images.len();
+        self.images.push(id.to_owned());
+        self.predictions
+            .extend(predictions.map(|(class, score, bbox)| (index, class, score, bbox)));
+        self.targets
+            .extend(targets.map(|(class, crowd, bbox)| (index, class, crowd, bbox)));
+    }
+
+    pub(crate) fn finish(self) -> DetectionMetrics {
+        evaluate_rows(
+            self.predictions
+                .into_iter()
+                .map(|(i, c, s, b)| (self.images[i].as_str(), c, s, b)),
+            self.targets
+                .into_iter()
+                .map(|(i, c, t, b)| (self.images[i].as_str(), c, t, b)),
         )
-        .unwrap_or((0.0, 0.0))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_groups_repeated_image_ids_like_public_metrics() {
+        let bbox = BoxXyxy::new([0., 0., 4., 4.]).unwrap();
+        let mut boxes = ValidationBoxes::default();
+        boxes.add_image("b", [(0, 0.9, bbox)].into_iter(), std::iter::empty());
+        boxes.add_image("a", [(0, 0.9, bbox)].into_iter(), std::iter::empty());
+        boxes.add_image("b", std::iter::empty(), [(0, false, bbox)].into_iter());
+        let predictions = ["b", "a"].map(|id| MetricPrediction {
+            image_id: id.into(),
+            class_id: 0,
+            confidence: 0.9,
+            bbox,
+        });
+        let targets = [MetricTarget {
+            image_id: "b".into(),
+            class_id: 0,
+            bbox,
+            crowd: false,
+        }];
+        assert_eq!(boxes.finish(), evaluate(&predictions, &targets));
+    }
 
     #[test]
     fn average_precision_reads_the_precision_envelope() {
@@ -232,7 +149,7 @@ mod tests {
                 bbox: BoxXyxy::new([50.0, 50.0, 60.0, 60.0]).unwrap(),
             },
         ];
-        let ap = average_precision(0, 0.5, &predictions, &targets);
+        let ap = evaluate(&predictions, &targets).map_50;
         assert!((ap - 51.0 / 101.0).abs() < 1e-5, "{ap}");
     }
 

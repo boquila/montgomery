@@ -28,11 +28,12 @@ fn paste(canvas: &mut ByteImage, image: &ByteImage, origin: [i32; 2]) {
 }
 
 fn merge(
-    mut primary: AugSample,
     placed: Vec<(AugSample, [i32; 2])>,
     canvas: ByteImage,
 ) -> Result<AugSample, AugmentationError> {
-    let mut groups = Vec::new();
+    let mut source = placed[0].0.source.clone();
+    let mut geometry = placed[0].0.geometry.clone();
+    let mut groups = Vec::with_capacity(placed.len());
     let mut classes = Vec::new();
     let mut sources = Vec::new();
     for (mut s, pad) in placed {
@@ -43,23 +44,23 @@ fn merge(
         classes.extend(s.classes);
         sources.push(s.source.primary_index);
     }
-    primary.image = canvas;
-    primary.instances = Instances::concatenate(&groups)?;
-    primary.classes = classes;
-    primary
-        .instances
-        .clip(primary.image.width() as f32, primary.image.height() as f32);
-    let keep = primary.instances.remove_zero_area();
-    primary.classes = keep.iter().map(|&i| primary.classes[i]).collect();
-    primary.source.mixed_indexes.extend(
-        sources
-            .into_iter()
-            .filter(|i| *i != primary.source.primary_index),
-    );
-    primary.geometry.current_shape = [primary.image.height(), primary.image.width()];
-    primary.geometry.reversible = false;
-    primary.validate()?;
-    Ok(primary)
+    let mut instances = Instances::concatenate_owned(groups)?;
+    instances.clip(canvas.width() as f32, canvas.height() as f32);
+    let keep = instances.remove_zero_area();
+    source
+        .mixed_indexes
+        .extend(sources.into_iter().filter(|i| *i != source.primary_index));
+    geometry.current_shape = [canvas.height(), canvas.width()];
+    geometry.reversible = false;
+    let sample = AugSample {
+        image: canvas,
+        instances,
+        classes: keep.iter().map(|&i| classes[i]).collect(),
+        source,
+        geometry,
+    };
+    sample.validate()?;
+    Ok(sample)
 }
 
 fn four(
@@ -73,8 +74,6 @@ fn four(
             "Mosaic-4 requires exactly three partners",
         ));
     }
-    let mut samples = vec![primary.clone()];
-    samples.extend(partners);
     let mut canvas = ByteImage::filled(
         side * 2,
         side * 2,
@@ -83,7 +82,7 @@ fn four(
         114,
     );
     let mut placed = Vec::new();
-    for (i, s) in samples.into_iter().enumerate() {
+    for (i, s) in std::iter::once(primary).chain(partners).enumerate() {
         if s.image.channels() != canvas.channels() {
             return Err(AugmentationError::new("Mosaic channel mismatch"));
         }
@@ -98,7 +97,7 @@ fn four(
         paste(&mut canvas, &s.image, dst);
         placed.push((s, dst));
     }
-    merge(primary, placed, canvas)
+    merge(placed, canvas)
 }
 
 fn nine(
@@ -112,11 +111,9 @@ fn nine(
             "Mosaic-9 requires exactly eight partners",
         ));
     }
-    let mut samples = vec![primary.clone()];
-    samples.extend(partners);
     let mut canvas = ByteImage::filled(
-        side * 3,
-        side * 3,
+        side * 2,
+        side * 2,
         primary.image.channels(),
         primary.image.color(),
         114,
@@ -124,7 +121,7 @@ fn nine(
     let mut placed = Vec::new();
     let mut previous = [-1_i32, -1_i32];
     let mut center_shape = [0_i32, 0_i32];
-    for (index, s) in samples.into_iter().enumerate() {
+    for (index, s) in std::iter::once(primary).chain(partners).enumerate() {
         let width = s.image.width() as i32;
         let height = s.image.height() as i32;
         let [previous_height, previous_width] = previous;
@@ -145,13 +142,12 @@ fn nine(
             7 => [x - width, y + center_height - height],
             _ => [x - width, y + center_height - previous_height - height],
         };
-        paste(&mut canvas, &s.image, dst);
-        placed.push((s, dst.map(|v| v - side as i32 / 2)));
+        let cropped_dst = dst.map(|v| v - side as i32 / 2);
+        paste(&mut canvas, &s.image, cropped_dst);
+        placed.push((s, cropped_dst));
         previous = [height, width];
     }
-    let mut cropped = ByteImage::filled(side * 2, side * 2, canvas.channels(), canvas.color(), 114);
-    cropped.copy_rect_from(&canvas, [side / 2; 2], [0, 0], [side * 2; 2]);
-    merge(primary, placed, cropped)
+    merge(placed, canvas)
 }
 
 #[cfg(test)]
@@ -204,7 +200,7 @@ mod tests {
     #[test]
     fn mosaic_nine_crops_to_double_side() {
         let output = apply(
-            sample(0, 1),
+            sample(0, 0),
             (1..9).map(|i| sample(i, i as u8)).collect(),
             4,
             MosaicGrid::Nine,
@@ -212,5 +208,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!([output.image.height(), output.image.width()], [8, 8]);
+        let tiles = [[8, 1, 2], [7, 0, 3], [6, 5, 4]];
+        for y in 0..8 {
+            for x in 0..8 {
+                let expected = tiles[(y + 2) / 4][(x + 2) / 4];
+                assert_eq!(output.image.pixel(x, y), &[expected; 3]);
+            }
+        }
+        assert_eq!(output.classes, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

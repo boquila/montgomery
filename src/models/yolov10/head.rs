@@ -6,6 +6,7 @@ use burn::{
 
 use super::blocks::{Conv, ConvConfig};
 use super::body::Yolov10Features;
+use crate::models::conv::pointwise_predictions;
 use crate::models::decode::DecodeCache;
 
 const DEFAULT_NUM_CLASSES: usize = 80;
@@ -51,22 +52,15 @@ struct DetectionBranch {
     cls_dw_1: Conv,
     cls_pw_1: Conv,
     cls_out: Conv2d,
-    num_classes: usize,
 }
 
 impl DetectionBranch {
     fn forward(&self, input: Tensor<4>) -> (Tensor<3>, Tensor<3>) {
-        let [batch, _, height, width] = input.dims();
-        let boxes = self
-            .box_out
-            .forward(self.box_1.forward(self.box_0.forward(input.clone())))
-            .reshape([batch, 4 * REG_MAX, height * width]);
-        let cls = self.cls_pw_0.forward(self.cls_dw_0.forward(input.clone()));
+        let boxes = self.box_1.forward(self.box_0.forward(input.clone()));
+        let boxes = pointwise_predictions(&self.box_out, boxes);
+        let cls = self.cls_pw_0.forward(self.cls_dw_0.forward(input));
         let cls = self.cls_pw_1.forward(self.cls_dw_1.forward(cls));
-        let scores = self
-            .cls_out
-            .forward(cls)
-            .reshape([batch, self.num_classes, height * width]);
+        let scores = pointwise_predictions(&self.cls_out, cls);
         (boxes, scores)
     }
 }
@@ -97,7 +91,6 @@ impl DetectionBranchConfig {
             cls_out: Conv2dConfig::new([self.cls_channels, self.num_classes], [1, 1])
                 .with_bias(true)
                 .init(device),
-            num_classes: self.num_classes,
         }
     }
 }
@@ -155,12 +148,19 @@ impl Yolov10Head {
     }
 
     pub fn forward(&self, features: Yolov10Features) -> DecodedPredictions {
+        self.forward_selected(features, None)
+    }
+
+    pub(super) fn forward_selected(
+        &self,
+        features: Yolov10Features,
+        threshold: Option<(f32, usize)>,
+    ) -> DecodedPredictions {
         let p3_shape = features.p3.dims();
         let p4_shape = features.p4.dims();
         let p5_shape = features.p5.dims();
         let device = features.p3.device();
         let raw = self.forward_raw(features);
-        let [batch, _, anchors_count] = raw.boxes.dims();
 
         let grid = self.decode.grid(
             [
@@ -170,7 +170,10 @@ impl Yolov10Head {
             ],
             &device,
         );
-        let distances = grid.dfl_distances(raw.boxes);
+        let (grid, boxes, scores) = grid.select_confident(raw.boxes, raw.scores, threshold);
+        let [batch, _, anchors_count] = boxes.dims();
+
+        let distances = grid.dfl_distances(boxes);
         let anchors = grid.anchors;
         let strides = grid.strides;
         let left_top = distances.clone().slice([0..batch, 0..anchors_count, 0..2]);
@@ -180,7 +183,7 @@ impl Yolov10Head {
 
         DecodedPredictions {
             boxes,
-            scores: activation::sigmoid(raw.scores).swap_dims(1, 2),
+            scores: activation::sigmoid(scores).swap_dims(1, 2),
         }
     }
 }

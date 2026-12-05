@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 #[cfg(feature = "training")]
 use std::{
@@ -25,12 +25,15 @@ use montgomery::training::runtime::{
     validate_burnpack,
 };
 use montgomery::{
-    BenchmarkOptions, InferenceBenchmark, ModelId, ModelTask, PredictOptions, Predictor, annotate,
-    annotate_depth, annotate_segmentation, annotate_semantic, pack_weights, pack_weights_to,
+    BenchmarkOptions, InferenceBenchmark, ModelId, ModelTask, PredictOptions, Prediction,
+    Predictor, annotate, annotate_depth, annotate_segmentation, annotate_semantic, pack_weights,
+    pack_weights_to,
 };
 use serde::Serialize;
 
 mod data_cli;
+#[cfg(windows)]
+mod windows_allocator;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +156,9 @@ struct TrainArgs {
     data: Option<PathBuf>,
     #[arg(long, default_value_t = 100)]
     epochs: usize,
+    /// Initial optimizer learning rate for a new run. Resume restores its saved schedule.
+    #[arg(long, conflicts_with = "resume")]
+    learning_rate: Option<f64>,
     /// Images per microbatch; use -1 to benchmark this model and choose a conservative hardware-specific value.
     #[arg(long, default_value_t, allow_hyphen_values = true)]
     batch: RequestedBatchSize,
@@ -316,9 +322,13 @@ struct PackWeightsArgs {
     after_long_help = "BOUNDING BOXES:\n  Output coordinates are unnormalized, continuous XYXY pixel edges in the source image.\n  (xmin, ymin) is the top-left edge; (xmax, ymax) is the bottom-right edge.\n  Values are clipped to [0, width] x [0, height]."
 )]
 struct PredictArgs {
-    /// Input JPEG, PNG, or WebP image.
+    /// Input JPEG, PNG, or WebP image, or a directory of these images.
     #[arg(long)]
     source: PathBuf,
+
+    /// Maximum images per folder batch. Detection and instance segmentation group matching canvases.
+    #[arg(long, default_value = "1")]
+    batch: std::num::NonZeroUsize,
 
     /// Montgomery .bpk model to run; architecture and task are read from artifact metadata.
     #[arg(long, value_name = "MODEL.bpk")]
@@ -330,7 +340,8 @@ struct PredictArgs {
 
     /// Annotated output image (defaults to <input-stem>-detections.png, or
     /// <input-stem>-segmentation.png with --masks, <input-stem>-semantic.png for semantic models,
-    /// or <input-stem>-depth.png for depth models). Classification writes no image.
+    /// or <input-stem>-depth.png for depth models). For folders this is an output directory
+    /// (default <source>/predictions). Classification writes no image.
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -349,7 +360,7 @@ struct PredictArgs {
     #[arg(long)]
     masks: bool,
 
-    /// Print results as JSON instead of a compact table.
+    /// Print JSON. A folder produces one JSON object per line, in filename order.
     #[arg(long)]
     json: bool,
 }
@@ -668,6 +679,7 @@ fn main() -> montgomery::Result<()> {
                 initialization,
                 data: args.data,
                 epochs: args.epochs,
+                learning_rate: args.learning_rate,
                 batch_size: match requested_batch {
                     RequestedBatchSize::Fixed(value) => value,
                     RequestedBatchSize::Auto => 1,
@@ -957,63 +969,191 @@ fn print_bench_report(report: &BenchReport, json: bool) -> montgomery::Result<()
 }
 
 fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<()> {
-    let output = args
-        .output
-        .clone()
-        .unwrap_or_else(|| default_output(&args.source, args.masks));
-
+    if args.masks && predictor.task() == ModelTask::Detection {
+        return Err("--masks requires a segmentation model".into());
+    }
     eprintln!(
         "Loaded {} ({}) with Burn.",
         args.model.display(),
         predictor.model_id()
     );
-
-    match predictor.task() {
-        ModelTask::Classification => {
-            let (image, classifications) = predictor.predict_classification_path(&args.source)?;
-            report_classifications(
-                args,
-                &image,
-                &output,
-                predictor.input_size(),
-                &classifications,
-            )?;
-            return Ok(());
-        }
-        ModelTask::Segmentation => {
-            let (image, detections) = predictor.predict_segmentation_path(&args.source)?;
-            report_segmentations(args, &image, &output, &detections)?;
-            return Ok(());
-        }
-        ModelTask::Semantic => {
-            let output = match &args.output {
-                Some(output) => output.clone(),
-                None => semantic_default_output(&args.source),
-            };
-            let (image, mask) = predictor.predict_semantic_path(&args.source)?;
-            report_semantic(args, &image, &output, predictor.class_names(), &mask)?;
-            return Ok(());
-        }
-        ModelTask::Depth => {
-            let output = match &args.output {
-                Some(output) => output.clone(),
-                None => depth_default_output(&args.source),
-            };
-            let (image, map) = predictor.predict_depth_path(&args.source)?;
-            report_depth(args, &image, &output, &map)?;
-            return Ok(());
-        }
-        ModelTask::Detection => {}
+    if args.source.is_dir() {
+        return predict_folder(args, &predictor);
     }
-    if args.masks {
-        return Err(
-            "--masks requires a segmentation model (yolo11n/s/m/l/x-seg, yolov8n/s/m/l/x-seg, or \
-             yolo26n/s/m/l/x-seg)"
-                .into(),
-        );
-    }
-    let (image, detections) = predictor.predict_path(&args.source)?;
 
+    let image = image::open(&args.source)?;
+    let result = predictor.inference(&image)?;
+    let output = args
+        .output
+        .clone()
+        .unwrap_or_else(|| match predictor.task() {
+            ModelTask::Semantic => semantic_default_output(&args.source),
+            ModelTask::Depth => depth_default_output(&args.source),
+            _ => default_output(&args.source, args.masks),
+        });
+    let report = Report {
+        json: args.json,
+        masks: args.masks,
+        source: None,
+    };
+    report.write(
+        &image,
+        &output,
+        predictor.input_size(),
+        predictor.class_names(),
+        &result,
+    )
+}
+
+fn predict_folder(args: &PredictArgs, predictor: &Predictor) -> montgomery::Result<()> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&args.source)? {
+        let path = entry?.path();
+        if path.is_file()
+            && path.extension().is_some_and(|ext| {
+                ["jpg", "jpeg", "png", "webp"]
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            })
+        {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!("no supported images in {}", args.source.display()).into());
+    }
+    paths.sort_unstable();
+    let output = args
+        .output
+        .clone()
+        .unwrap_or_else(|| args.source.join("predictions"));
+    if predictor.task() != ModelTask::Classification {
+        std::fs::create_dir_all(&output)?;
+        if output.canonicalize()? == args.source.canonicalize()? {
+            return Err("select an output directory separate from the input images".into());
+        }
+    }
+    let batch = args.batch.get();
+    let size = predictor.input_size();
+    let classes = predictor.class_names();
+    std::thread::scope(|scope| {
+        // Rendezvous channels bound decoded images and pending renderings to one batch per stage.
+        let (decoded, inputs) = std::sync::mpsc::sync_channel(0);
+        let (predicted, outputs) =
+            std::sync::mpsc::sync_channel::<(Vec<image::DynamicImage>, Vec<Prediction>)>(0);
+        let chunks = paths.chunks(batch);
+        scope.spawn(move || {
+            for files in chunks {
+                let images = files
+                    .iter()
+                    .map(|path| image::open(path).map_err(|e| format!("{}: {e}", path.display())))
+                    .collect::<Result<Vec<_>, _>>();
+                if decoded.send(images).is_err() {
+                    break;
+                }
+            }
+        });
+        let output_chunks = paths.chunks(batch);
+        let writer = scope.spawn(move || -> montgomery::Result<()> {
+            for (files, (images, results)) in output_chunks.zip(outputs) {
+                for ((file, image), result) in files.iter().zip(images).zip(results) {
+                    let mut name = file.file_name().unwrap().to_os_string();
+                    name.push(".png");
+                    let report = Report {
+                        json: args.json,
+                        masks: args.masks,
+                        source: Some(file),
+                    };
+                    if !args.json {
+                        println!("{}", file.display());
+                    }
+                    report.write(&image, &output.join(name), size, classes, &result)?;
+                }
+            }
+            Ok(())
+        });
+        let infer = (|| -> montgomery::Result<()> {
+            for images in inputs {
+                let images = images?;
+                let results = match predictor.task() {
+                    ModelTask::Detection => predictor
+                        .predict_batch(&images)
+                        .into_iter()
+                        .map(Prediction::Detections)
+                        .collect(),
+                    ModelTask::Segmentation => predictor
+                        .predict_segmentation_batch(&images)?
+                        .into_iter()
+                        .map(Prediction::Segmentations)
+                        .collect(),
+                    _ => images
+                        .iter()
+                        .map(|image| predictor.inference(image))
+                        .collect::<montgomery::Result<_>>()?,
+                };
+                if predicted.send((images, results)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        drop(predicted);
+        let saved = writer.join().map_err(|_| "image output worker panicked")?;
+        infer.and(saved)
+    })
+}
+
+struct Report<'a> {
+    json: bool,
+    masks: bool,
+    source: Option<&'a Path>,
+}
+
+impl Report<'_> {
+    fn print_json(&self, value: &impl Serialize) -> montgomery::Result<()> {
+        if let Some(source) = self.source {
+            #[derive(Serialize)]
+            struct Record<'a, T> {
+                source: &'a Path,
+                prediction: &'a T,
+            }
+            println!(
+                "{}",
+                serde_json::to_string(&Record {
+                    source,
+                    prediction: value
+                })?
+            );
+        } else {
+            println!("{}", serde_json::to_string_pretty(value)?);
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        image: &image::DynamicImage,
+        output: &Path,
+        size: usize,
+        classes: &[String],
+        result: &Prediction,
+    ) -> montgomery::Result<()> {
+        match result {
+            Prediction::Detections(items) => report_detections(self, image, output, items),
+            Prediction::Segmentations(items) => report_segmentations(self, image, output, items),
+            Prediction::Semantics(mask) => report_semantic(self, image, output, classes, mask),
+            Prediction::Depth(map) => report_depth(self, output, map),
+            Prediction::Classifications(items) => report_classifications(self, size, items),
+        }
+    }
+}
+
+fn report_detections(
+    args: &Report<'_>,
+    image: &image::DynamicImage,
+    output: &Path,
+    detections: &[montgomery::Detection],
+) -> montgomery::Result<()> {
     if args.json {
         #[derive(Serialize)]
         struct JsonOutput<'a> {
@@ -1023,19 +1163,16 @@ fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<(
             detections: &'a [montgomery::Detection],
         }
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&JsonOutput {
-                coordinate_format: "xyxy",
-                coordinate_units: "pixels",
-                coordinate_space: "source_image",
-                detections: &detections,
-            })?
-        );
+        args.print_json(&JsonOutput {
+            coordinate_format: "xyxy",
+            coordinate_units: "pixels",
+            coordinate_space: "source_image",
+            detections,
+        })?;
     } else if detections.is_empty() {
         println!("No objects detected.");
     } else {
-        for detection in &detections {
+        for detection in detections {
             println!(
                 "{:<16} {:>5.1}%  xyxy_px=[{:>6.1}, {:>6.1}, {:>6.1}, {:>6.1}]",
                 detection.class_name,
@@ -1048,7 +1185,7 @@ fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<(
         }
     }
 
-    annotate(&image, &detections).save(&output)?;
+    annotate(image, detections).save(output)?;
     eprintln!(
         "Saved {} detections to {}",
         detections.len(),
@@ -1063,14 +1200,10 @@ fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<(
 /// image is produced; the strongest class is reported on stderr for parity with the other tasks'
 /// output line.
 fn report_classifications(
-    args: &PredictArgs,
-    image: &image::DynamicImage,
-    output: &std::path::Path,
+    args: &Report<'_>,
     input_size: usize,
     classifications: &[montgomery::Classification],
 ) -> montgomery::Result<()> {
-    let _ = image;
-    let _ = output;
     if args.json {
         #[derive(Serialize)]
         struct JsonOutput<'a> {
@@ -1079,14 +1212,11 @@ fn report_classifications(
             classes: &'a [montgomery::Classification],
         }
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&JsonOutput {
-                task: "classification",
-                input_size_px: input_size,
-                classes: classifications,
-            })?
-        );
+        args.print_json(&JsonOutput {
+            task: "classification",
+            input_size_px: input_size,
+            classes: classifications,
+        })?;
     } else if classifications.is_empty() {
         println!("No classes predicted.");
     } else {
@@ -1100,11 +1230,13 @@ fn report_classifications(
             );
         }
     }
-    eprintln!(
-        "Top-1: {} ({:.2}%)",
-        classifications[0].class_name,
-        classifications[0].confidence * 100.0
-    );
+    if let Some(best) = classifications.first() {
+        eprintln!(
+            "Top-1: {} ({:.2}%)",
+            best.class_name,
+            best.confidence * 100.0
+        );
+    }
     Ok(())
 }
 
@@ -1115,7 +1247,7 @@ fn report_classifications(
 /// the mask outlines stroked under the boxes. Without it, output matches the detect task except
 /// that the annotated image is produced from the same boxes.
 fn report_segmentations(
-    args: &PredictArgs,
+    args: &Report<'_>,
     image: &image::DynamicImage,
     output: &std::path::Path,
     detections: &[montgomery::SegmentationDetection],
@@ -1147,39 +1279,32 @@ fn report_segmentations(
             filled_pixels: u64,
         }
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&JsonOutput {
-                coordinate_format: "xyxy",
-                coordinate_units: "pixels",
-                coordinate_space: "source_image",
-                detections: detections
-                    .iter()
-                    .map(|detection| JsonSegmentationDetection {
-                        class_id: detection.class_id,
-                        class_name: detection.class_name.clone(),
-                        confidence: detection.confidence,
-                        box_xyxy_px: [
-                            detection.xmin,
-                            detection.ymin,
-                            detection.xmax,
-                            detection.ymax
-                        ],
-                        mask: masks.then(|| JsonMaskSummary {
-                            width: detection.mask.width,
-                            height: detection.mask.height,
-                            coordinate_space: "source_image",
-                            filled_pixels: detection
-                                .mask
-                                .data
-                                .iter()
-                                .filter(|pixel| **pixel)
-                                .count() as u64,
-                        }),
-                    })
-                    .collect(),
-            })?
-        );
+        args.print_json(&JsonOutput {
+            coordinate_format: "xyxy",
+            coordinate_units: "pixels",
+            coordinate_space: "source_image",
+            detections: detections
+                .iter()
+                .map(|detection| JsonSegmentationDetection {
+                    class_id: detection.class_id,
+                    class_name: detection.class_name.clone(),
+                    confidence: detection.confidence,
+                    box_xyxy_px: [
+                        detection.xmin,
+                        detection.ymin,
+                        detection.xmax,
+                        detection.ymax,
+                    ],
+                    mask: masks.then(|| JsonMaskSummary {
+                        width: detection.mask.width,
+                        height: detection.mask.height,
+                        coordinate_space: "source_image",
+                        filled_pixels: detection.mask.data.iter().filter(|pixel| **pixel).count()
+                            as u64,
+                    }),
+                })
+                .collect(),
+        })?;
     } else if detections.is_empty() {
         println!("No objects detected.");
     } else {
@@ -1235,7 +1360,7 @@ fn report_segmentations(
 /// The JSON carries the source-space dimensions plus per-class pixel counts; the full class
 /// map itself is rendered into the overlay image rather than printed.
 fn report_semantic(
-    args: &PredictArgs,
+    args: &Report<'_>,
     image: &image::DynamicImage,
     output: &std::path::Path,
     class_names: &[String],
@@ -1261,25 +1386,22 @@ fn report_semantic(
             fraction: f64,
         }
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&JsonOutput {
-                task: "semantic",
-                width: mask.width,
-                height: mask.height,
-                coordinate_space: "source_image",
-                classes: class_names
-                    .iter()
-                    .enumerate()
-                    .map(|(class_id, class_name)| JsonClassCoverage {
-                        class_id,
-                        class_name: class_name.clone(),
-                        pixels: histogram[class_id],
-                        fraction: histogram[class_id] as f64 / total.max(1) as f64,
-                    })
-                    .collect(),
-            })?
-        );
+        args.print_json(&JsonOutput {
+            task: "semantic",
+            width: mask.width,
+            height: mask.height,
+            coordinate_space: "source_image",
+            classes: class_names
+                .iter()
+                .enumerate()
+                .map(|(class_id, class_name)| JsonClassCoverage {
+                    class_id,
+                    class_name: class_name.clone(),
+                    pixels: histogram[class_id],
+                    fraction: histogram[class_id] as f64 / total.max(1) as f64,
+                })
+                .collect(),
+        })?;
     } else {
         println!(
             "Semantic mask {}x{} ({} classes):",
@@ -1318,12 +1440,10 @@ fn report_semantic(
 /// The JSON carries the source-space dimensions plus the map statistics in meters; the full
 /// float map itself is rendered into the output image rather than printed.
 fn report_depth(
-    args: &PredictArgs,
-    image: &image::DynamicImage,
+    args: &Report<'_>,
     output: &std::path::Path,
     map: &montgomery::DepthMap,
 ) -> montgomery::Result<()> {
-    let _ = image;
     let stats = map.stats();
     if args.json {
         #[derive(Serialize)]
@@ -1338,19 +1458,16 @@ fn report_depth(
             mean_meters: f32,
         }
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&JsonOutput {
-                task: "depth",
-                width: map.width,
-                height: map.height,
-                coordinate_space: "source_image",
-                units: "meters",
-                min_meters: stats.min,
-                max_meters: stats.max,
-                mean_meters: stats.mean,
-            })?
-        );
+        args.print_json(&JsonOutput {
+            task: "depth",
+            width: map.width,
+            height: map.height,
+            coordinate_space: "source_image",
+            units: "meters",
+            min_meters: stats.min,
+            max_meters: stats.max,
+            mean_meters: stats.mean,
+        })?;
     } else {
         println!(
             "Depth map {}x{} (meters): min {:.2}, max {:.2}, mean {:.2}",
@@ -1389,6 +1506,37 @@ mod tests {
         assert_eq!(
             depth_default_output(std::path::Path::new("photos/dog.jpg")),
             PathBuf::from("photos/dog-depth.png")
+        );
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn learning_rate_can_be_set_for_new_runs_only() {
+        let args = Args::try_parse_from([
+            "montgomery",
+            "train",
+            "--model",
+            "model.bpk",
+            "--data",
+            "data.yaml",
+            "--learning-rate",
+            "1e-4",
+        ])
+        .unwrap();
+        let Command::Train(train) = args.command else {
+            panic!("expected train")
+        };
+        assert_eq!(train.learning_rate, Some(0.0001));
+        assert!(
+            Args::try_parse_from([
+                "montgomery",
+                "train",
+                "--resume",
+                "last",
+                "--learning-rate",
+                "1e-4",
+            ])
+            .is_err()
         );
     }
 

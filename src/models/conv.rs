@@ -5,12 +5,116 @@ use burn::{
         BatchNorm, BatchNormConfig, PaddingConfig2d,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{Device, Tensor, activation::silu},
+    tensor::{Device, Tensor},
 };
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_activation;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_conv;
+#[cfg(feature = "training")]
+mod training;
+
+// Flex exposes the underlying storage, so a uniquely owned convolution output needs
+// one elementwise pass. Shared views retain Flex's copy-on-write semantics.
+fn flex_activation(
+    input: Tensor<4>,
+    activate: impl Fn(f32) -> f32 + Sync,
+    fallback: impl FnOnce(Tensor<4>) -> Tensor<4>,
+) -> Tensor<4> {
+    use burn_flex::Flex;
+    use rayon::prelude::*;
+    if input.dtype() != burn::tensor::DType::F32 {
+        return fallback(input);
+    }
+    let Ok(mut x) = input.clone().try_into_primitive::<Flex>() else {
+        return fallback(input);
+    };
+    let Some((start, end)) = x.layout().contiguous_offsets() else {
+        drop(x);
+        return fallback(input);
+    };
+    drop(input);
+    let values = &mut x.storage_mut::<f32>()[start..end];
+    let apply = |chunk: &mut [f32]| {
+        for value in chunk {
+            *value = activate(*value);
+        }
+    };
+    if values.len() < 32_768 {
+        apply(values);
+    } else {
+        values.par_chunks_mut(16_384).for_each(apply);
+    }
+    Tensor::from_primitive::<Flex>(x)
+}
+
+fn prepared_silu(input: Tensor<4>) -> Tensor<4> {
+    flex_activation(
+        input,
+        |x| x / (1. + (-x).exp()),
+        |x| x.clone() / ((-x).exp() + 1.),
+    )
+}
+
+pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff()
+        && input.dtype() == burn::tensor::DType::F32
+        && let Some(output) = training::silu(&input)
+    {
+        return output;
+    }
+    flex_activation(
+        input,
+        |x| {
+            let sigmoid = if x >= 0. {
+                1. / (1. + (-x).exp())
+            } else {
+                let e = x.exp();
+                e / (1. + e)
+            };
+            x * sigmoid
+        },
+        burn::tensor::activation::silu,
+    )
+}
+
+pub(super) fn batch_norm_silu(bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if let Some(output) = training::batch_norm_silu(bn, &input) {
+        return output;
+    }
+    silu(bn.forward(input))
+}
+
+/// Apply an unpadded, stride-one 1x1 prediction layer to every spatial position.
+pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff() && input.dtype() == burn::tensor::DType::F32 {
+        let weight = conv.weight.val();
+        let [outputs, inputs, kh, kw] = weight.dims();
+        debug_assert_eq!([kh, kw], [1, 1]);
+        // Each image contributes its own filter gradient before autodiff sums across the batch.
+        let output = weight
+            .reshape([1, outputs, inputs])
+            .matmul(input.flatten(2, 3));
+        return match &conv.bias {
+            Some(bias) => output + bias.val().reshape([1, outputs, 1]),
+            None => output,
+        };
+    }
+    conv.forward(input).flatten(2, 3)
+}
+
+pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff()
+        && let Some(output) = training::forward(conv, &input)
+    {
+        return output;
+    }
+    conv.forward(input)
+}
 
 /// Ultralytics `Conv` module: convolution, batch normalization, and optional SiLU activation.
 ///
@@ -47,7 +151,7 @@ impl Conv {
         {
             return output;
         }
-        let x = self.conv.forward(input);
+        let x = spatial_conv(&self.conv, input);
         if self.folded {
             // The prepared FP32 inference graph can express SiLU directly, avoiding
             // the extra log and exp used by Burn's general sigmoid implementation.
@@ -57,10 +161,13 @@ impl Conv {
             #[cfg(all(feature = "pretrained", feature = "gpu"))]
             return dense_activation::silu(x);
             #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
-            return x.clone() / ((-x).exp() + 1.0);
+            return prepared_silu(x);
         }
-        let x = self.bn.forward(x);
-        if self.act { silu(x) } else { x }
+        if self.act {
+            batch_norm_silu(&self.bn, x)
+        } else {
+            self.bn.forward(x)
+        }
     }
 
     #[cfg(feature = "pretrained")]
@@ -239,8 +346,13 @@ impl ConvConfig {
         }
     }
 
-    pub fn depthwise(mut self) -> Self {
-        self.groups = self.out_channels;
+    pub fn depthwise(self) -> Self {
+        let groups = self.out_channels;
+        self.with_groups(groups)
+    }
+
+    pub(super) fn with_groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
         self
     }
 
@@ -334,6 +446,14 @@ pub(crate) mod inference {
         }
     }
 
+    impl<T: PrepareForInference> PrepareForInference for Option<T> {
+        fn prepare_for_inference(&mut self, policy: KernelPolicy) {
+            if let Some(block) = self {
+                block.prepare_for_inference(policy);
+            }
+        }
+    }
+
     impl<T: PrepareForInference> PrepareForInference for Vec<T> {
         fn prepare_for_inference(&mut self, policy: KernelPolicy) {
             for block in self {
@@ -370,6 +490,52 @@ pub(crate) mod inference {
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "training")]
+    #[test]
+    fn pointwise_predictions_accumulate_filter_and_bias_gradients_across_images() {
+        use burn::{module::Param, tensor::TensorData};
+
+        let device = Device::flex().autodiff();
+        let mut conv = Conv2dConfig::new([2, 2], [1, 1]).init(&device);
+        conv.weight = Param::from_data(
+            TensorData::new(vec![2_f32, -1., 0.5, 3.], [2, 2, 1, 1]),
+            &device,
+        );
+        conv.bias = Some(Param::from_data([1_f32, -2.], &device));
+        let x = Tensor::from_data(
+            TensorData::new(vec![1_f32, 2., 3., 4., 5., 6., 7., 8.], [2, 2, 1, 2]),
+            &device,
+        )
+        .require_grad();
+        let dy = Tensor::from_data(
+            TensorData::new(vec![1_f32, 2., -1., 1., 2., 1., 0., -2.], [2, 2, 2]),
+            &device,
+        );
+        let prediction = pointwise_predictions(&conv, x.clone());
+        assert_eq!(prediction.dims(), [2, 2, 2]);
+        let grads = (prediction.clone() * dy).sum().backward();
+        for (tensor, expected) in [
+            (
+                prediction.inner().into_data(),
+                &[0., 1., 7.5, 11., 4., 5., 21.5, 25.][..],
+            ),
+            (
+                x.grad(&grads).unwrap().into_data(),
+                &[1.5, 4.5, -4., 1., 4., 1., -2., -7.],
+            ),
+            (
+                conv.weight.val().grad(&grads).unwrap().into_data(),
+                &[21., 33., -11., -15.],
+            ),
+            (
+                conv.bias.unwrap().val().grad(&grads).unwrap().into_data(),
+                &[6., -2.],
+            ),
+        ] {
+            assert_eq!(tensor.as_slice::<f32>().unwrap(), expected);
+        }
+    }
+
     #[test]
     fn native_burnpack_preserves_unfolded_output_for_extreme_batch_norm() {
         use burn::module::{Param, RunningState};

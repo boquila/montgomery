@@ -159,15 +159,17 @@ SCENARIOS = [
 ]
 
 
-def command_for(framework: str, scenario: Scenario, project: Path, name: str) -> list[str]:
+def command_for(framework: str, scenario: Scenario, project: Path, name: str, *,
+                binary: Path | None = None, weights: Path | None = None, data: Path | None = None,
+                seed: int = 0) -> list[str]:
     if framework == "native":
         return [
-            str(NATIVE),
+            str(binary or NATIVE),
             "train",
             "--model",
-            str(scenario.native_weights),
+            str(weights or scenario.native_weights),
             "--data",
-            str(scenario.native_data),
+            str(data or scenario.native_data),
             "--epochs",
             str(scenario.epochs),
             "--batch",
@@ -179,7 +181,7 @@ def command_for(framework: str, scenario: Scenario, project: Path, name: str) ->
             "--prefetch",
             "2",
             "--seed",
-            "0",
+            str(seed),
             "--project",
             str(project),
             "--name",
@@ -192,8 +194,8 @@ def command_for(framework: str, scenario: Scenario, project: Path, name: str) ->
     return [
         sys.executable,
         str(ULTRA_SCRIPT),
-        str(scenario.ultralytics_weights),
-        str(scenario.ultralytics_data),
+        str(weights or scenario.ultralytics_weights),
+        str(data or scenario.ultralytics_data),
         str(project),
         "--name",
         name,
@@ -208,7 +210,7 @@ def command_for(framework: str, scenario: Scenario, project: Path, name: str) ->
         "--workers",
         "4",
         "--seed",
-        "0",
+        str(seed),
     ]
 
 
@@ -262,10 +264,14 @@ def find_native_run(stdout: str) -> Path:
 
 
 def run_observed(
-    command: list[str], resource_interval_seconds: float | None
+    command: list[str], resource_interval_seconds: float | None, *,
+    epoch_ends: list[float] | None = None, env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], float, dict[str, Any] | None]:
     """Run a command while observing its complete process tree."""
     environment = os.environ.copy()
+    environment.update(env or {})
+    environment["YOLO_OFFLINE"] = "true"
+    environment["PYTHONIOENCODING"] = "utf-8"
     # Performance/debug knobs inherited from a developer shell must never affect only one side of
     # the comparison. The benchmark owns its runtime policy explicitly.
     for variable in (
@@ -286,7 +292,7 @@ def run_observed(
         encoding="utf-8",
         errors="replace",
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.PIPE if epoch_ends is None else subprocess.STDOUT,
     )
     monitor = (
         ResourceMonitor(process.pid, resource_interval_seconds)
@@ -296,7 +302,17 @@ def run_observed(
     if monitor is not None:
         monitor.start()
     try:
-        stdout, stderr = process.communicate()
+        if epoch_ends is None:
+            stdout, stderr = process.communicate()
+        else:
+            lines = []
+            with process.stdout as stream:
+                for line in stream:
+                    if line.startswith("epoch ") and ": loss " in line:
+                        epoch_ends.append(time.perf_counter() - started)
+                    lines.append(line)
+            process.wait()
+            stdout, stderr = "".join(lines), ""
         wall_seconds = time.perf_counter() - started
     finally:
         resources = monitor.stop() if monitor is not None else None

@@ -19,8 +19,8 @@ pub enum MaskTargets {
     },
 }
 #[derive(Debug, Clone, PartialEq)]
-pub struct FormattedDetectionSample {
-    pub image_chw_u8: Vec<u8>,
+pub struct FormattedDetectionSample<P = Vec<u8>> {
+    pub image_chw_u8: P,
     pub image_shape: [usize; 3],
     pub classes: Vec<u32>,
     pub boxes_xywh_normalized: Vec<[f32; 4]>,
@@ -29,13 +29,14 @@ pub struct FormattedDetectionSample {
     pub geometry: GeometryMetadata,
 }
 
-pub fn apply(
+pub(super) fn apply<P>(
     mut sample: AugSample,
     mask_ratio: usize,
     mask_overlap: bool,
     segment: bool,
     retain_bgr: bool,
-) -> Result<FormattedDetectionSample, AugmentationError> {
+    format: impl FnOnce(super::ByteImage, bool) -> Result<P, AugmentationError>,
+) -> Result<FormattedDetectionSample<P>, AugmentationError> {
     sample.validate()?;
     let geometry = sample.geometry.clone();
     let w = sample.image.width();
@@ -81,21 +82,8 @@ pub fn apply(
     sample.instances.convert(super::BoxFormat::Xywh);
     let boxes = sample.instances.boxes().iter().map(|b| b.0).collect();
     let c = sample.image.channels();
-    let mut chw = vec![0; sample.image.data().len()];
-    for y in 0..h {
-        for x in 0..w {
-            for oc in 0..c {
-                let sc = if !retain_bgr && c == 3 && sample.image.color() == ColorOrder::Bgr {
-                    2 - oc
-                } else {
-                    oc
-                };
-                chw[(oc * h + y) * w + x] = sample.image.pixel(x, y)[sc];
-            }
-        }
-    }
     Ok(FormattedDetectionSample {
-        image_chw_u8: chw,
+        image_chw_u8: format(sample.image, retain_bgr)?,
         image_shape: [c, h, w],
         classes: sample.classes,
         boxes_xywh_normalized: boxes,
@@ -104,12 +92,76 @@ pub fn apply(
     })
 }
 
+impl super::ByteImage {
+    pub(crate) fn into_chw(self, retain_bgr: bool) -> Vec<u8> {
+        let channels = self.channels();
+        if channels == 1 {
+            return self.into_data();
+        }
+        let mut chw = vec![0; self.data().len()];
+        self.write_chw(retain_bgr, &mut chw)
+            .expect("image-sized destination");
+        chw
+    }
+
+    pub(crate) fn write_chw(
+        &self,
+        retain_bgr: bool,
+        dest: &mut [u8],
+    ) -> Result<(), AugmentationError> {
+        if dest.len() != self.data().len() {
+            return Err(AugmentationError::new("batch slot and image sizes differ"));
+        }
+        let channels = self.channels();
+        let plane = self.width() * self.height();
+        if channels == 3 {
+            let order = if !retain_bgr && self.color() == ColorOrder::Bgr {
+                [2, 1, 0]
+            } else {
+                [0, 1, 2]
+            };
+            let pixels = self.data().as_chunks::<3>().0;
+            for (out, channel) in dest.chunks_exact_mut(plane).zip(order) {
+                for (dst, pixel) in out.iter_mut().zip(pixels) {
+                    *dst = pixel[channel];
+                }
+            }
+        } else {
+            for (channel, out) in dest.chunks_exact_mut(plane).enumerate() {
+                for (dst, pixel) in out.iter_mut().zip(self.data().chunks_exact(channels)) {
+                    *dst = pixel[channel];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
         BBox, BoxFormat, ByteImage, ColorOrder, GeometryMetadata, Instances, SourceMetadata,
     };
     use super::*;
+    #[test]
+    fn pixels_are_contiguous_in_each_output_plane() {
+        for (c, color, retain, expected) in [
+            (1, ColorOrder::Gray, false, vec![0, 1]),
+            (3, ColorOrder::Bgr, false, vec![2, 5, 1, 4, 0, 3]),
+            (3, ColorOrder::Bgr, true, vec![0, 3, 1, 4, 2, 5]),
+            (3, ColorOrder::Rgb, false, vec![0, 3, 1, 4, 2, 5]),
+            (
+                4,
+                ColorOrder::MultiChannel,
+                false,
+                vec![0, 4, 1, 5, 2, 6, 3, 7],
+            ),
+        ] {
+            let image = ByteImage::new(2, 1, c, color, (0..2 * c as u8).collect()).unwrap();
+            assert_eq!(image.into_chw(retain), expected);
+        }
+    }
+
     #[test]
     fn bgr_to_rgb_chw_and_normalized_box() {
         let s = AugSample {
@@ -130,7 +182,10 @@ mod tests {
                 reversible: true,
             },
         };
-        let o = apply(s, 1, true, false, false).unwrap();
+        let o = apply(s, 1, true, false, false, |image, bgr| {
+            Ok(image.into_chw(bgr))
+        })
+        .unwrap();
         assert_eq!(o.image_chw_u8, [3, 2, 1]);
         assert_eq!(o.boxes_xywh_normalized, [[0.5, 0.5, 1., 1.]]);
     }
@@ -161,7 +216,10 @@ mod tests {
             },
         };
 
-        let formatted = apply(s, 1, true, false, false).unwrap();
+        let formatted = apply(s, 1, true, false, false, |image, bgr| {
+            Ok(image.into_chw(bgr))
+        })
+        .unwrap();
         assert_eq!(formatted.classes, [7]);
         let box_xywh = formatted.boxes_xywh_normalized[0];
         for (actual, expected) in box_xywh.into_iter().zip([0.5, 0.5, 0.8, 0.8]) {

@@ -1,14 +1,10 @@
 use burn::{
     module::{Module, Param},
-    tensor::{
-        Device, Tensor,
-        activation::softmax,
-        module::interpolate,
-        ops::{InterpolateMode, InterpolateOptions},
-    },
+    tensor::{Device, Tensor, activation::softmax},
 };
 
 pub use crate::models::conv::{Conv, ConvConfig};
+pub use crate::models::resample::upsample_nearest_2x;
 
 /// Ultralytics `Bottleneck` with two 3x3 convolutions and an explicit hidden width.
 ///
@@ -115,18 +111,9 @@ pub struct C3k2 {
 
 impl C3k2 {
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let y = self.cv1.forward(input);
-        let [batch, channels, height, width] = y.dims();
-        let half = channels / 2;
-        let skip = y.clone().slice([0..batch, 0..half, 0..height, 0..width]);
-        let mut hidden = y.slice([0..batch, half..channels, 0..height, 0..width]);
-        // The bottleneck chain consumes the second chunk, mirroring torch's `m(y[-1])`.
-        let mut outputs = vec![skip, hidden.clone()];
-        for bottleneck in &self.m {
-            hidden = bottleneck.forward(hidden);
-            outputs.push(hidden.clone());
-        }
-        self.cv2.forward(Tensor::cat(outputs, 1))
+        let features =
+            crate::models::c2f_features(self.cv1.forward(input), &self.m, Bottleneck::forward);
+        self.cv2.forward(features)
     }
 }
 
@@ -199,17 +186,8 @@ pub struct C3k2C3k {
 
 impl C3k2C3k {
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let y = self.cv1.forward(input);
-        let [batch, channels, height, width] = y.dims();
-        let half = channels / 2;
-        let skip = y.clone().slice([0..batch, 0..half, 0..height, 0..width]);
-        let mut hidden = y.slice([0..batch, half..channels, 0..height, 0..width]);
-        let mut outputs = vec![skip, hidden.clone()];
-        for c3k in &self.m {
-            hidden = c3k.forward(hidden);
-            outputs.push(hidden.clone());
-        }
-        self.cv2.forward(Tensor::cat(outputs, 1))
+        let features = crate::models::c2f_features(self.cv1.forward(input), &self.m, C3k::forward);
+        self.cv2.forward(features)
     }
 }
 
@@ -526,15 +504,6 @@ impl A2C2fC3kConfig {
                 .collect(),
         }
     }
-}
-
-/// Nearest-neighbor 2x upsample used by the neck.
-pub fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
-    let [_, _, height, width] = input.dims();
-    interpolate(
-        input,
-        InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([height * 2, width * 2]),
-    )
 }
 
 fold_children!(Bottleneck => [cv1, cv2]);

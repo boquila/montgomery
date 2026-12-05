@@ -7,6 +7,7 @@ use burn::{
 use super::blocks::{Conv, ConvConfig};
 use super::body::Yolo11Features;
 use super::head::{RawPredictions, Yolo11Head, Yolo11HeadConfig};
+use crate::models::conv::pointwise_predictions;
 
 /// Number of mask prototypes and per-detection mask coefficients (`nm`).
 pub const NUM_MASKS: usize = 32;
@@ -68,11 +69,8 @@ pub struct MaskBranch {
 
 impl MaskBranch {
     fn forward(&self, input: Tensor<4>) -> Tensor<3> {
-        let [batch, _, height, width] = input.dims();
         let x = self.mask_1.forward(self.mask_0.forward(input));
-        self.mask_out
-            .forward(x)
-            .reshape([batch, NUM_MASKS, height * width])
+        pointwise_predictions(&self.mask_out, x)
     }
 }
 

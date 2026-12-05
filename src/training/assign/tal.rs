@@ -1,10 +1,6 @@
-use crate::training::geometry::{AnchorPoint, BoxXyxy, iou::ciou};
+use crate::training::geometry::{AnchorPoint, BoxXyxy, FeatureLevelLayout, iou::CiouTarget};
 
-#[derive(Debug, Clone)]
-pub struct TalGroundTruth {
-    pub class_id: usize,
-    pub bbox: BoxXyxy,
-}
+pub use super::GroundTruth as TalGroundTruth;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TalPredictions<'a> {
@@ -107,21 +103,22 @@ pub fn assign(
     anchors: &[AnchorPoint],
     top_k: usize,
 ) -> Result<Vec<TalMatch>, &'static str> {
-    assign_inner(ground_truth, predictions, anchors, top_k, false)
+    assign_inner(ground_truth, predictions, anchors, None, top_k, false)
 }
 
 /// Select one aligned anchor per target after overlapping targets resolve ownership.
-pub(crate) fn assign_one_to_one(
+#[cfg(test)]
+fn assign_one_to_one(
     ground_truth: &[TalGroundTruth],
     predictions: TalPredictions<'_>,
     anchors: &[AnchorPoint],
     top_k: usize,
 ) -> Result<Vec<TalMatch>, &'static str> {
-    assign_inner(ground_truth, predictions, anchors, top_k, true)
+    assign_inner(ground_truth, predictions, anchors, None, top_k, true)
 }
 
 struct TargetRegion {
-    bbox: BoxXyxy,
+    truth: CiouTarget,
     region: BoxXyxy,
     score_offset: usize,
     score_stride: usize,
@@ -129,11 +126,55 @@ struct TargetRegion {
 
 impl TargetRegion {
     fn contains(&self, anchor: AnchorPoint) -> bool {
-        let [x, y] = anchor.grid_xy.map(|v| v * anchor.stride);
+        let [x, y] = anchor.center_xy();
         x - self.region.xmin > 1e-9
             && y - self.region.ymin > 1e-9
             && self.region.xmax - x > 1e-9
             && self.region.ymax - y > 1e-9
+    }
+
+    /// Outside the target, only the first k indices can win a zero-score tie.
+    /// Keep their global order, then visit the interior of each regular grid row.
+    fn visit_candidates(
+        &self,
+        anchors: &[AnchorPoint],
+        levels: Option<&[FeatureLevelLayout]>,
+        k: usize,
+        mut visit: impl FnMut(usize, bool),
+    ) {
+        for (index, &anchor) in anchors[..k].iter().enumerate() {
+            visit(index, self.contains(anchor));
+        }
+        let Some(levels) = levels else {
+            for (index, &anchor) in anchors.iter().enumerate().skip(k) {
+                if self.contains(anchor) {
+                    visit(index, true);
+                }
+            }
+            return;
+        };
+        let mut offset = 0;
+        for level in levels.iter().filter(|l| l.height > 0 && l.width > 0) {
+            let width = level.width;
+            let end = offset + width * level.height;
+            let first_row = &anchors[offset..offset + width];
+            let after_left = |p: &AnchorPoint| p.grid_xy[0] * p.stride - self.region.xmin > 1e-9;
+            let left = first_row.partition_point(|p| !after_left(p));
+            let right =
+                first_row.partition_point(|p| self.region.xmax - p.grid_xy[0] * p.stride > 1e-9);
+            if left < right {
+                for (y, row) in anchors[offset..end].chunks_exact(width).enumerate() {
+                    let center_y = row[0].grid_xy[1] * row[0].stride;
+                    if center_y - self.region.ymin > 1e-9 && self.region.ymax - center_y > 1e-9 {
+                        let start = offset + y * width;
+                        for index in (start + left).max(k)..start + right {
+                            visit(index, true);
+                        }
+                    }
+                }
+            }
+            offset = end;
+        }
     }
 
     fn alignment(&self, predictions: TalPredictions<'_>, index: usize, overlap: f32) -> f32 {
@@ -144,10 +185,11 @@ impl TargetRegion {
     }
 }
 
-fn assign_inner(
+pub(crate) fn assign_inner(
     ground_truth: &[TalGroundTruth],
     predictions: TalPredictions<'_>,
     anchors: &[AnchorPoint],
+    levels: Option<&[FeatureLevelLayout]>,
     top_k: usize,
     one_to_one: bool,
 ) -> Result<Vec<TalMatch>, &'static str> {
@@ -180,21 +222,15 @@ fn assign_inner(
             region.height = small_extent;
         }
         let target = TargetRegion {
-            bbox: gt.bbox,
+            truth: CiouTarget::new(gt.bbox),
             region: region.to_xyxy(),
             score_offset,
             score_stride,
         };
         candidates.clear();
-        for (anchor_index, &anchor) in anchors.iter().enumerate() {
-            let inside = target.contains(anchor);
-            // Ranking precedes the in-box mask. With lower indices winning ties, an
-            // out-of-box (zero metric) anchor past the first k can never enter the top k.
-            if !inside && anchor_index >= top_k {
-                continue;
-            }
+        target.visit_candidates(anchors, levels, top_k, |anchor_index, inside| {
             let overlap = if inside {
-                ciou(gt.bbox, predictions.bbox(anchor_index)).max(0.0)
+                target.truth.ciou(predictions.bbox(anchor_index)).max(0.0)
             } else {
                 0.0
             };
@@ -215,7 +251,7 @@ fn assign_inner(
                     },
                 );
             }
-        }
+        });
         matches.extend(
             candidates
                 .iter()
@@ -234,7 +270,7 @@ fn assign_inner(
             let mut best = (0, 0.0);
             for (gt_index, target) in regions.iter().enumerate() {
                 if target.contains(anchors[index]) {
-                    let overlap = ciou(target.bbox, predictions.bbox(index)).max(0.0);
+                    let overlap = target.truth.ciou(predictions.bbox(index)).max(0.0);
                     if overlap > best.1 {
                         best = (gt_index, overlap);
                     }
@@ -272,6 +308,60 @@ fn assign_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangular_grid_visits_preserve_dense_matches_and_ties() {
+        use crate::training::geometry::make_anchors;
+        let levels = [
+            FeatureLevelLayout {
+                height: 7,
+                width: 13,
+                stride: 8,
+            },
+            FeatureLevelLayout {
+                height: 3,
+                width: 6,
+                stride: 16,
+            },
+            FeatureLevelLayout {
+                height: 1,
+                width: 3,
+                stride: 32,
+            },
+        ];
+        let anchors = make_anchors(&levels);
+        let mut boxes = Vec::new();
+        let mut scores = Vec::new();
+        for (i, p) in anchors.iter().enumerate() {
+            let [x, y] = p.center_xy();
+            boxes.extend([x - 9., y - 7., x + 9., y + 7.]);
+            scores.extend([if i % 3 == 0 { 0.5 } else { 0. }, (i % 7) as f32 / 7.]);
+        }
+        let predictions = TalPredictions::new(&boxes, &scores, 2).unwrap();
+        for x in [-40., 0., 4., 7.99, 12., 70., 120.] {
+            for width in [1., 8., 28., 140.] {
+                let targets = [
+                    TalGroundTruth {
+                        class_id: 0,
+                        bbox: BoxXyxy::new([x, 4., x + width, 28.]).unwrap(),
+                    },
+                    TalGroundTruth {
+                        class_id: 1,
+                        bbox: BoxXyxy::new([5., 8., 33., 36.]).unwrap(),
+                    },
+                ];
+                for k in [1, 7, 10, 200] {
+                    for one in [false, true] {
+                        assert_eq!(
+                            assign_inner(&targets, predictions, &anchors, Some(&levels), k, one)
+                                .unwrap(),
+                            assign_inner(&targets, predictions, &anchors, None, k, one).unwrap()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn equal_scores_at_top_k_cutoff_retain_lower_anchor() {

@@ -1,0 +1,385 @@
+use super::Primitive;
+use burn::tensor::{DType, Tensor as BurnTensor};
+use burn_fusion::custom::{
+    CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
+};
+use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
+use cubecl::prelude::*;
+
+pub(super) const LANES: usize = 128;
+
+/// Reduce tile statistics in FP64, then normalize and apply SiLU in one pass.
+pub(super) fn forward(
+    x: &Primitive,
+    gamma: &Primitive,
+    beta: &Primitive,
+    epsilon: f64,
+) -> Option<[Primitive; 4]> {
+    let [batch, channels, height, width] = x.shape.dims();
+    let spatial = height.checked_mul(width)?;
+    let samples = batch.checked_mul(spatial)?;
+    // Equal-sized tiles let both final reductions take an unweighted mean.
+    let tile = if spatial.is_multiple_of(32) { 32 } else { 16 };
+    if samples < 1024 || channels < 4 || !spatial.is_multiple_of(tile) {
+        return None;
+    }
+    let tensor = BurnTensor::<4>::from_primitive::<Wgpu>(x.clone());
+    if !tensor.device().supports_dtype(DType::F64) {
+        return None;
+    }
+    let groups = samples / tile;
+    let shape = [2, channels, groups];
+    let bytes = groups
+        .checked_mul(channels)?
+        .checked_mul(2 * size_of::<f64>())?;
+    let client = &x.client;
+    let elements = samples.checked_mul(channels)?;
+    let limit = client
+        .device()
+        .client()
+        .properties()
+        .memory
+        .max_page_size
+        .min(u32::MAX as u64);
+    if bytes.max(elements.checked_mul(size_of::<f32>())?) as u64 > limit {
+        return None;
+    }
+    let ids = std::array::from_fn::<_, 4, _>(|_| client.create_empty_handle());
+    let inputs = [x, gamma, beta].map(|t| t.clone().into_ir());
+    let outputs = [
+        TensorIr::uninit(ids[0], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[1], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[2], [channels].into(), DType::F32),
+        TensorIr::uninit(ids[3], x.shape.clone(), DType::F32),
+    ];
+    let op = CustomOpIr::new("montgomery::batch_norm_silu", &inputs, &outputs);
+    let run = OperationFn(move |handles: &mut HandleContainer<_>| {
+        let [x, gamma, beta] = inputs
+            .each_ref()
+            .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
+        let client = &x.client;
+        let partials = empty(&x, shape, DType::F64);
+        let dim = CubeDim::new_1d(LANES as u32);
+        if packed_channels(&x) {
+            packed_moments::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, channels * groups / 4, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                partials.clone().into_tensor_arg(),
+                tile,
+            );
+        } else {
+            tile_moments::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, groups * channels, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                partials.clone().into_tensor_arg(),
+                tile,
+                x.meta.strides()[1] == 1,
+                x.meta.strides()[2] == width * x.meta.strides()[3],
+            );
+        }
+        let [mean, variance, inv] = std::array::from_fn(|_| empty(&x, [channels], DType::F32));
+        finish_moments::launch(
+            client,
+            cubecl::calculate_cube_count_elemwise(client, channels * LANES, dim),
+            dim,
+            partials.into_tensor_arg(),
+            mean.clone().into_tensor_arg(),
+            variance.clone().into_tensor_arg(),
+            inv.clone().into_tensor_arg(),
+            epsilon as f32,
+        );
+        let channels_last = x.meta.strides()[1] == 1;
+        let y = empty(
+            &x,
+            if channels_last {
+                [batch, height, width, channels]
+            } else {
+                [batch, channels, height, width]
+            },
+            DType::F32,
+        );
+        let packed = packed_channels(&x) && packed_parameter(&gamma) && packed_parameter(&beta);
+        if packed {
+            normalize_packed::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, elements / 4, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                mean.clone().into_tensor_arg(),
+                inv.clone().into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                beta.into_tensor_arg(),
+                y.clone().into_tensor_arg(),
+            );
+        } else {
+            normalize_silu::launch(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, elements, dim),
+                dim,
+                x.clone().into_tensor_arg(),
+                mean.clone().into_tensor_arg(),
+                inv.clone().into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                beta.into_tensor_arg(),
+                y.clone().into_tensor_arg(),
+                channels_last,
+            );
+        }
+        let y = if channels_last {
+            burn_cubecl::ops::permute_nhwc_to_nchw(y)
+        } else {
+            y
+        };
+        for (id, value) in ids.iter().zip([mean, variance, inv, y]) {
+            handles.register_float_tensor::<CubeBackend>(id, value);
+        }
+        Ok(())
+    });
+    client
+        .register(StreamId::current(), OperationIr::Custom(op), run)
+        .try_into()
+        .ok()
+}
+
+pub(super) fn packed_channels(x: &CubeTensor) -> bool {
+    let [_, channels, height, width] = x.meta.shape().dims();
+    channels.is_multiple_of(4)
+        && quad_aligned(x)
+        && **x.meta.strides() == [height * width * channels, 1, width * channels, channels]
+}
+
+fn quad_aligned(tensor: &CubeTensor) -> bool {
+    tensor
+        .handle
+        .offset_start
+        .unwrap_or(0)
+        .is_multiple_of(4 * size_of::<f32>() as u64)
+}
+
+pub(super) fn packed_parameter(tensor: &CubeTensor) -> bool {
+    tensor.is_contiguous() && quad_aligned(tensor)
+}
+
+pub(super) type WideQuad = Vector<f64, Const<4>>;
+pub(super) type Quad = Vector<f32, Const<4>>;
+
+#[cube(launch)]
+fn normalize_packed(
+    x: &Tensor<Quad>,
+    mean: &Tensor<Quad>,
+    inv: &Tensor<Quad>,
+    gamma: &Tensor<Quad>,
+    beta: &Tensor<Quad>,
+    y: &mut Tensor<Quad>,
+) {
+    let p = ABSOLUTE_POS;
+    if p >= y.len() {
+        terminate!();
+    }
+    let c = p % mean.len();
+    let z = (x[p] - mean[c]) * inv[c] * gamma[c] + beta[c];
+    y[p] = z * (Quad::one() / (Quad::one() + Quad::exp(-z)));
+}
+
+pub(super) fn empty<const D: usize>(x: &CubeTensor, shape: [usize; D], dtype: DType) -> CubeTensor {
+    CubeTensor::new_contiguous(
+        x.client.clone(),
+        x.device.clone(),
+        shape.into(),
+        x.client
+            .empty(shape.iter().product::<usize>() * dtype.size()),
+        dtype,
+    )
+}
+
+#[cube]
+pub(super) fn spatial_offset(t: &Tensor<f32>, flat: usize, #[comptime] linear: bool) -> usize {
+    if comptime!(linear) {
+        flat * t.stride(3)
+    } else {
+        (flat / t.shape(3)) * t.stride(2) + (flat % t.shape(3)) * t.stride(3)
+    }
+}
+
+#[cube]
+pub(super) fn pixel(
+    x: &Tensor<f32>,
+    pos: usize,
+    #[comptime] channels_last: bool,
+) -> (usize, usize) {
+    let spatial = x.shape(2) * x.shape(3);
+    let channels = x.shape(1);
+    let n = pos / (channels * spatial);
+    let (c, flat) = if comptime!(channels_last) {
+        (pos % channels, pos / channels % spatial)
+    } else {
+        (pos / spatial % channels, pos % spatial)
+    };
+    (
+        c,
+        n * x.stride(0)
+            + c * x.stride(1)
+            + flat / x.shape(3) * x.stride(2)
+            + flat % x.shape(3) * x.stride(3),
+    )
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn normalize_silu(
+    x: &Tensor<f32>,
+    mean: &Tensor<f32>,
+    inv: &Tensor<f32>,
+    gamma: &Tensor<f32>,
+    beta: &Tensor<f32>,
+    y: &mut Tensor<f32>,
+    #[comptime] channels_last: bool,
+) {
+    let pos = ABSOLUTE_POS;
+    if pos >= y.len() {
+        terminate!();
+    }
+    let (c, offset) = pixel(x, pos, channels_last);
+    let z = (x[offset] - mean[c]) * inv[c] * gamma[c * gamma.stride(0)] + beta[c * beta.stride(0)];
+    y[pos] = z * (1.0 / (1.0 + f32::exp(-z)));
+}
+
+#[cube]
+pub(super) fn workgroup_sum(value: f64) -> f64 {
+    let lane = UNIT_POS as usize;
+    let mut shared = Shared::<[f64]>::new_slice(LANES);
+    shared[lane] = value;
+    sync_cube();
+    #[unroll]
+    for level in 0..comptime!(LANES.ilog2() as usize) {
+        let half = LANES >> (level + 1);
+        if lane < half {
+            let left = shared[lane];
+            let right = shared[lane + half];
+            shared[lane] = left + right;
+        }
+        sync_cube();
+    }
+    let sum = shared[0];
+    sync_cube();
+    sum
+}
+
+#[cube(launch)]
+fn finish_moments(
+    partials: &Tensor<f64>,
+    mean: &mut Tensor<f32>,
+    variance: &mut Tensor<f32>,
+    inv: &mut Tensor<f32>,
+    epsilon: f32,
+) {
+    let channel = CUBE_POS;
+    let channels = mean.len();
+    if channel >= channels {
+        terminate!();
+    }
+    let groups = partials.shape(2);
+    let base = channel * groups;
+    let mut sum = 0.0f64;
+    let mut group = UNIT_POS as usize;
+    while group < groups {
+        sum += partials[base + group];
+        group += LANES;
+    }
+    let center = f32::cast_from(workgroup_sum(sum) / groups as f64);
+    // Variance is centered on the rounded mean actually used by normalization.
+    let mut sum = 0.0f64;
+    let mut group = UNIT_POS as usize;
+    while group < groups {
+        let delta = partials[base + group] - f64::cast_from(center);
+        sum += partials[channels * groups + base + group] + delta * delta;
+        group += LANES;
+    }
+    let var = f32::cast_from(workgroup_sum(sum) / groups as f64);
+    if UNIT_POS == 0 {
+        mean[channel] = center;
+        variance[channel] = var;
+        inv[channel] = 1.0 / f32::sqrt(var + epsilon);
+    }
+}
+
+// Four adjacent channels share one vector load at each spatial position.
+#[cube(launch)]
+fn packed_moments(x: &Tensor<Quad>, output: &mut Tensor<f64>, #[comptime] tile: usize) {
+    let pos = ABSOLUTE_POS;
+    let channels = output.shape(1) / 4;
+    let groups = output.shape(2);
+    if pos >= groups * channels {
+        terminate!();
+    }
+    let c = pos % channels;
+    let group = pos / channels;
+    let spatial = x.shape(2) * x.shape(3);
+    let per_image = spatial / tile;
+    let start = (group / per_image * spatial + group % per_image) * channels + c;
+    let origin = WideQuad::cast_from(x[start]);
+    let mut sum = WideQuad::new(0.0);
+    let mut squares = WideQuad::new(0.0);
+    #[unroll]
+    for i in 1..tile {
+        let delta = WideQuad::cast_from(x[start + i * per_image * channels]) - origin;
+        sum += delta;
+        squares += delta * delta;
+    }
+    let shift = sum / WideQuad::new(tile as f64);
+    let center = origin + shift;
+    let variance = squares / WideQuad::new(tile as f64) - shift * shift;
+    #[unroll]
+    for lane in 0..4usize {
+        let base = (4 * c + lane) * groups + group;
+        output[base] = center.extract(lane);
+        output[4 * channels * groups + base] = variance.extract(lane);
+    }
+}
+
+#[cube(launch)]
+fn tile_moments(
+    x: &Tensor<f32>,
+    output: &mut Tensor<f64>,
+    #[comptime] tile: usize,
+    #[comptime] channels_last: bool,
+    #[comptime] linear_spatial: bool,
+) {
+    let pos = ABSOLUTE_POS;
+    let channels = output.shape(1);
+    let groups = output.shape(2);
+    if pos >= groups * channels {
+        terminate!();
+    }
+    let (channel, group) = if comptime!(channels_last) {
+        (pos % channels, pos / channels)
+    } else {
+        (pos / groups, pos % groups)
+    };
+    let per_image = x.shape(2) * x.shape(3) / tile;
+    let base = group / per_image * x.stride(0) + channel * x.stride(1);
+    let first = group % per_image;
+    let mut origin = 0.0f64;
+    let mut sum = 0.0f64;
+    let mut squares = 0.0f64;
+    #[unroll]
+    for i in 0..tile {
+        let flat = first + i * per_image;
+        let offset = spatial_offset(x, flat, linear_spatial);
+        let value = f64::cast_from(x[base + offset]);
+        if i == 0 {
+            origin = value;
+        }
+        let delta = value - origin;
+        sum += delta;
+        squares += delta * delta;
+    }
+    let shift = sum / tile as f64;
+    let out = channel * groups + group;
+    output[out] = origin + shift;
+    output[channels * groups + out] = squares / tile as f64 - shift * shift;
+}

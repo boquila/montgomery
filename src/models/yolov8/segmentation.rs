@@ -7,6 +7,7 @@ use burn::{
 use super::blocks::{Conv, ConvConfig};
 use super::body::Yolov8Features;
 use super::head::{Yolov8Head, Yolov8HeadConfig};
+use crate::models::conv::pointwise_predictions;
 
 /// Raw segmentation tensors used by TAL/DFL assignment and prototype-mask loss.
 pub struct SegmentTrainOutput {
@@ -75,11 +76,8 @@ pub struct MaskBranch {
 
 impl MaskBranch {
     fn forward(&self, input: Tensor<4>) -> Tensor<3> {
-        let [batch, _, height, width] = input.dims();
         let x = self.mask_1.forward(self.mask_0.forward(input));
-        self.mask_out
-            .forward(x)
-            .reshape([batch, NUM_MASKS, height * width])
+        pointwise_predictions(&self.mask_out, x)
     }
 }
 

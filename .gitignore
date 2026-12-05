@@ -1,4 +1,5 @@
 /target
+/.montgomery-local/
 /*.bpk
 .venv/
 __pycache__/

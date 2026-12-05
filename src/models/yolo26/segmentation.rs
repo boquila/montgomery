@@ -30,6 +30,7 @@ use super::body::{Yolo26BodyLarge, Yolo26BodySmall};
 #[cfg(feature = "training")]
 use super::head::DualRawPredictions;
 use super::head::{DecodedPredictions, Yolo26Head, Yolo26HeadConfig};
+use crate::models::conv::pointwise_predictions;
 
 #[cfg(feature = "pretrained")]
 use super::weights;
@@ -67,9 +68,7 @@ impl Proto26 {
 
     fn fuse_features(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> Tensor<4> {
         let feat = p3 + super::blocks::upsample_nearest_2x(self.feat_refine_0.forward(p4));
-        feat + super::blocks::upsample_nearest_2x(super::blocks::upsample_nearest_2x(
-            self.feat_refine_1.forward(p5),
-        ))
+        feat + crate::models::resample::upsample_nearest(self.feat_refine_1.forward(p5), 4)
     }
 
     fn prototypes(&self, feat: Tensor<4>) -> Tensor<4> {
@@ -82,10 +81,14 @@ impl Proto26 {
     fn forward_train(&self, p3: Tensor<4>, p4: Tensor<4>, p5: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
         let feat = self.fuse_features(p3, p4, p5);
         let prototypes = self.prototypes(feat.clone());
-        let semantic = self
-            .sem_out
-            .forward(self.sem_1.forward(self.sem_0.forward(feat)));
-        (prototypes, semantic)
+        let [_, _, height, width] = feat.dims();
+        let semantic =
+            pointwise_predictions(&self.sem_out, self.sem_1.forward(self.sem_0.forward(feat)));
+        let [batch, classes, _] = semantic.dims();
+        (
+            prototypes,
+            semantic.reshape([batch, classes, height, width]),
+        )
     }
 }
 
@@ -140,11 +143,8 @@ struct MaskBranch {
 
 impl MaskBranch {
     fn forward(&self, input: Tensor<4>) -> Tensor<3> {
-        let [batch, _, height, width] = input.dims();
         let x = self.mask_1.forward(self.mask_0.forward(input));
-        self.mask_out
-            .forward(x)
-            .reshape([batch, NUM_MASKS, height * width])
+        pointwise_predictions(&self.mask_out, x)
     }
 }
 

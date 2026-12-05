@@ -1,12 +1,10 @@
 use alloc::vec;
 use burn::{
     module::Module,
-    tensor::{
-        Device, Tensor,
-        module::interpolate,
-        ops::{InterpolateMode, InterpolateOptions},
-    },
+    tensor::{Device, Tensor},
 };
+
+use crate::models::resample::upsample_nearest_2x;
 
 use super::{
     blocks::{BaseConv, BaseConvConfig, Conv, ConvConfig, expand},
@@ -32,6 +30,8 @@ pub struct Pafpn {
     bu_conv2: Conv, // bottom-up conv
 }
 
+fold_children!(Pafpn => [backbone, lateral_conv0, c3_n3, c3_n4, c3_p3, c3_p4, reduce_conv1, bu_conv1, bu_conv2]);
+
 impl Pafpn {
     /// The CSPDarknet backbone, exposed for checkpoint parity tests.
     #[cfg(test)]
@@ -40,25 +40,16 @@ impl Pafpn {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> FpnFeatures {
-        fn upsample(x_in: Tensor<4>, scale: usize) -> Tensor<4> {
-            let [_, _, h, w] = x_in.dims();
-            interpolate(
-                x_in,
-                InterpolateOptions::new(InterpolateMode::Nearest)
-                    .with_output_size([h * scale, w * scale]),
-            )
-        }
-
         // Backbone features
         let features = self.backbone.forward(x);
 
         let fpn_out0 = self.lateral_conv0.forward(features.2);
-        let f_out0 = upsample(fpn_out0.clone(), 2);
+        let f_out0 = upsample_nearest_2x(fpn_out0.clone());
         let f_out0 = Tensor::cat(vec![f_out0, features.1], 1);
         let f_out0 = self.c3_p4.forward(f_out0);
 
         let fpn_out1 = self.reduce_conv1.forward(f_out0);
-        let f_out1 = upsample(fpn_out1.clone(), 2);
+        let f_out1 = upsample_nearest_2x(fpn_out1.clone());
         let f_out1 = Tensor::cat(vec![f_out1, features.0], 1);
         let pan_out2 = self.c3_p3.forward(f_out1);
 
