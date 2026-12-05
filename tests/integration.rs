@@ -168,7 +168,7 @@ fn classification_families_run_complete_public_graphs() {
 
 #[test]
 fn model_catalog_is_a_consistent_public_registry() {
-    assert_eq!(ModelId::ALL.len(), 74);
+    assert_eq!(ModelId::ALL.len(), 78);
     assert_eq!(ModelId::default(), ModelId::YoloxNano);
 
     let mut canonical_names = HashSet::new();

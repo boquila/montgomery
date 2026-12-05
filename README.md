@@ -41,7 +41,7 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO11 | `n, s, m, l, x` | Detect, segment, classify |
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify |
-| YOLO26 point | `yolo26n-point` | Class-agnostic point detection (experimental) |
+| YOLO26 point | `n, s, m, l, x` | Class-agnostic point detection (experimental) |
 
 ## Rust API
 
@@ -72,9 +72,19 @@ Benchmark cold-start and steady-state inference without loading an image:
 montgomery bench --device gpu --model best.bpk
 ```
 
-A trained `yolo26n-point.bpk` returns an array of `[x, y]` centers in original-image pixels.
-Use `Predictor::predict_points` in Rust or `predict --json` on the command line.
-Training can initialize from a YOLO26n detector Burnpack. [Point detection workflow and release checks](docs/POINT_DETECT_PLAN.md)
+All five YOLO26 point scales (`yolo26n-point` through `yolo26x-point`) train directly on normalized
+XY labels. A detector Burnpack initializes the point backbone of the same scale. The Rust API
+and CLI return `[x, y]` in original-image pixels. Use overlapping tiles when a full-image
+resize would make targets too small.
+
+```console
+montgomery train --model yolo26l.bpk --data points/data.yaml --imgsz 640 --batch -1
+montgomery predict --model <run>/exports/best.bpk --source image.jpg --tile-size 640 --tile-overlap 128 --json
+```
+
+Use the run directory printed by `train` for `<run>`. Both `predict` and `val` accept the tile settings.
+See the [point detection workflow](docs/POINT_DETECT_PLAN.md#running-the-implementation) for
+checkpoint export, validation settings, and the original Nano measurements.
 
 ## Datasets
 

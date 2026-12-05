@@ -17,7 +17,10 @@ pub mod depth;
 pub mod head;
 pub mod model;
 pub mod point;
-pub use point::{Yolo26NPoint, Yolo26NPointConfig};
+pub use point::{
+    Yolo26LPoint, Yolo26LPointConfig, Yolo26MPoint, Yolo26MPointConfig, Yolo26NPoint,
+    Yolo26NPointConfig, Yolo26SPoint, Yolo26SPointConfig, Yolo26XPoint, Yolo26XPointConfig,
+};
 pub mod segmentation;
 pub mod semantic;
 pub mod weights;

@@ -1,5 +1,5 @@
 use crate::{
-    PointDetection, Result,
+    PointDetection, PointTiling, Result,
     data::LetterboxedImage,
     models::yolo26::point::{POINT_STRIDE, PointOutput},
 };
@@ -63,10 +63,130 @@ pub(crate) fn decode(
     Ok(peaks)
 }
 
+/// Positions are spread over the full axis so an edge tile does not nearly duplicate
+/// its neighbor. A point on a midpoint belongs to the tile on its right.
+fn tile_axis(extent: u32, side: u32, overlap: u32) -> Vec<(u32, std::ops::Range<f64>)> {
+    let travel = extent.saturating_sub(side);
+    let steps = travel.div_ceil(side - overlap);
+    let origin = |i: u32| (u64::from(i) * u64::from(travel) / u64::from(steps.max(1))) as u32;
+    let midpoint = |i| (f64::from(origin(i)) + f64::from(side) + f64::from(origin(i + 1))) / 2.;
+    (0..=steps)
+        .map(|i| {
+            let start = if i == 0 { 0. } else { midpoint(i - 1) };
+            let end = if i == steps {
+                f64::INFINITY
+            } else {
+                midpoint(i)
+            };
+            (origin(i), start..end)
+        })
+        .collect()
+}
+
+pub(crate) fn tiled(
+    image: &image::DynamicImage,
+    PointTiling {
+        size: side,
+        overlap,
+    }: PointTiling,
+    infer: impl Fn(&image::DynamicImage) -> Result<Vec<PointDetection>>,
+) -> Result<Vec<PointDetection>> {
+    if side == 0 || overlap >= side {
+        return Err("tile size must be positive and overlap smaller than tile size".into());
+    }
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err("point prediction requires a nonempty image".into());
+    }
+    if width <= side && height <= side {
+        return infer(image);
+    }
+    let columns = tile_axis(width, side, overlap);
+    let mut peaks = Vec::new();
+    for (top, rows) in tile_axis(height, side, overlap) {
+        for (left, cols) in &columns {
+            let crop = image.crop_imm(*left, top, width.min(side), height.min(side));
+            for mut p in infer(&crop)? {
+                let x = f64::from(*left) + f64::from(p.x);
+                let y = f64::from(top) + f64::from(p.y);
+                if cols.contains(&x) && rows.contains(&y) {
+                    p.x = x as f32;
+                    p.y = y as f32;
+                    peaks.push(p);
+                }
+            }
+        }
+    }
+    peaks.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    Ok(peaks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::{Device, Tensor, TensorData};
+    #[test]
+    fn tile_midpoints_preserve_close_points_edges_and_confidence_order() {
+        // Pixel color encodes the tile's source origin for a deterministic stand-in model.
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(11, 9, |x, y| {
+            image::Rgb([x as u8, y as u8, 0])
+        }));
+        let expected = [[11., 9.], [5., 4.5], [5.5, 4.5], [6., 4.5], [0., 0.]];
+        let points = tiled(
+            &image,
+            PointTiling {
+                size: 7,
+                overlap: 3,
+            },
+            |crop| {
+                let [left, top, _] = crop.as_rgb8().unwrap().get_pixel(0, 0).0;
+                Ok(expected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, [x, y])| {
+                        let x = x - f32::from(left);
+                        let y = y - f32::from(top);
+                        ((0.0..=crop.width() as f32).contains(&x)
+                            && (0.0..=crop.height() as f32).contains(&y))
+                        .then_some(PointDetection {
+                            x,
+                            y,
+                            confidence: 1. - i as f32 / 10.,
+                        })
+                    })
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            tiled(
+                &image,
+                PointTiling {
+                    size: 7,
+                    overlap: 7
+                },
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+        assert!(
+            tiled(
+                &image,
+                PointTiling {
+                    size: 0,
+                    overlap: 0
+                },
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+        assert_eq!(tile_axis(5, 7, 2).len(), 1);
+    }
+
     #[test]
     fn padding_adjacent_peaks_and_cell_offsets() {
         let device = Device::flex();

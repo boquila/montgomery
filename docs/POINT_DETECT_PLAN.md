@@ -64,10 +64,25 @@ montgomery export-checkpoint --checkpoint <run>/checkpoints/best --output yolo26
 montgomery predict --model yolo26n-point.bpk --source held-out.jpg --json
 ```
 
-The detector Burnpack initializes all backbone and neck layers through P3. The point tower starts
-fresh. Use `--architecture yolo26n-point` to train from scratch, or pass a trained point Burnpack
-to `--model` for a new fine-tuning run. A normal completed run also writes `exports/best.bpk`
-and `exports/last.bpk`.
+Use a native `task: point-detect` dataset directly with `train`. The conversion command above is
+only for an existing box dataset. Each of `yolo26n-point`, `yolo26s-point`, `yolo26m-point`,
+`yolo26l-point`, and `yolo26x-point` supports scratch training, initialization from a matching
+YOLO26 detector Burnpack, fine-tuning a point Burnpack, resume, and export. The detector loads
+all shared layers through P3. The point tower starts fresh. A completed run writes
+`exports/best.bpk` and `exports/last.bpk`.
+
+All five heads have output stride 8. Their P3 widths are 64, 128, 256, 256, and 384 channels
+respectively. M, L, and X use their detector's larger C3k backbone blocks. Choosing L or X
+changes capacity, while training crop size and input resolution control how many grid cells
+separate nearby targets. For large images, assign source images to splits before cropping.
+Train on patches that preserve the desired target scale and retain background patches.
+
+For overlapping inference use `predict --tile-size 640 --tile-overlap 128` on files or folders,
+or `Predictor::predict_points_tiled` in Rust. Both settings are in source pixels. The default
+minimum overlap is one quarter of the tile side. Tiles are spaced to reach both image edges.
+Each tile owns predictions up to the midpoint of each overlap. The merged result is confidence ordered and may exceed 300 points across the image.
+Choose the tile side to match the field of view of your training patches. Standalone `val` accepts
+both tile flags and matches the merged predictions to the full-image labels.
 
 Training applies a centered letterbox, a sampled affine transform and flips jointly to the image
 and labels. The stride-8 head uses a radius-one Gaussian around each center, focal heatmap loss,
@@ -78,8 +93,11 @@ Inference uses a stride-aligned rectangular letterbox. The decoder takes 3-by-3 
 resolves equal neighboring scores in row-major order, rejects offsets landing in padding, and
 keeps up to 300 peaks above the confidence floor (default 0.25). The Rust API and single-image
 CLI JSON return arrays such as `[[160.0, 360.0]]` or `[]`. Validation visits predictions in
-score order and matches the nearest unused label within **8 source-image pixels**. An extra
-prediction counts as a false positive. With zero matches the median distance is `null`.
+score order and matches the nearest unused label within **8 source-image pixels** by default.
+Set `train --point-radius` to choose the matching tolerance for checkpoint selection.
+On a saved checkpoint or Burnpack,
+`val --point-radius R --confidence C --json` reports precision, recall, F1, and median matched
+distance at the specified settings. An extra prediction counts as a false positive. With zero matches the median distance is `null`.
 
 ## Release check results
 
@@ -108,3 +126,17 @@ On `docs/dog_bike_man.jpg` both devices returned three XY pairs.
 A separate spacing check on the 64-image training subset counted same-cell collisions in the
 first augmented epoch. At input size 192, 14 of 363 targets collided on the 24-by-24 grid.
 At input size 384, 2 of 363 collided on the 48-by-48 grid.
+
+## Scale verification
+
+All five pretrained P3 outputs matched the layer-16 tensor fixtures from the official YOLO26
+detectors. Each of S, M, L, and X then trained for one epoch from its detector Burnpack on a
+small native XY dataset, validated from both its checkpoint and exported Burnpack, and ran
+standalone on CPU and WGPU. On the reference image, each scale returned the same number of
+points on both devices, with at most 0.0001 px between corresponding predictions. Tiled
+validation also counted the same predictions as tiled CLI inference. An interrupted X run
+resumed from epoch 1 and finished epoch 3 with six optimizer steps in total. The original
+Nano point checkpoint and Burnpack also loaded successfully.
+
+These checks exercise transfer, training, and inference. Accuracy estimates for the larger
+scales require training and evaluation on a representative dataset.

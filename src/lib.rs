@@ -63,10 +63,11 @@ use crate::models::yolo26::point::POINT_MAX_DETECTIONS;
 use crate::models::yolo26::{
     Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig, Yolo26ClsXConfig,
     Yolo26DepthLConfig, Yolo26DepthMConfig, Yolo26DepthNConfig, Yolo26DepthSConfig,
-    Yolo26DepthXConfig, Yolo26LConfig, Yolo26MConfig, Yolo26NConfig, Yolo26NPointConfig,
-    Yolo26SConfig, Yolo26SegLConfig, Yolo26SegMConfig, Yolo26SegNConfig, Yolo26SegSConfig,
-    Yolo26SegXConfig, Yolo26SemLConfig, Yolo26SemMConfig, Yolo26SemNConfig, Yolo26SemSConfig,
-    Yolo26SemXConfig, Yolo26XConfig,
+    Yolo26DepthXConfig, Yolo26LConfig, Yolo26LPointConfig, Yolo26MConfig, Yolo26MPointConfig,
+    Yolo26NConfig, Yolo26NPointConfig, Yolo26SConfig, Yolo26SPointConfig, Yolo26SegLConfig,
+    Yolo26SegMConfig, Yolo26SegNConfig, Yolo26SegSConfig, Yolo26SegXConfig, Yolo26SemLConfig,
+    Yolo26SemMConfig, Yolo26SemNConfig, Yolo26SemSConfig, Yolo26SemXConfig, Yolo26XConfig,
+    Yolo26XPointConfig,
 };
 use crate::models::yolov3_tiny::Yolov3Tiny;
 #[cfg(feature = "pretrained")]
@@ -190,11 +191,19 @@ pub enum ModelId {
     Yolo26XCls,
     #[serde(rename = "yolo26n-point", alias = "yolo26-n-point")]
     Yolo26NPoint,
+    #[serde(rename = "yolo26s-point")]
+    Yolo26SPoint,
+    #[serde(rename = "yolo26m-point")]
+    Yolo26MPoint,
+    #[serde(rename = "yolo26l-point")]
+    Yolo26LPoint,
+    #[serde(rename = "yolo26x-point")]
+    Yolo26XPoint,
 }
 
 impl ModelId {
     /// Exhaustive catalog used by registries whose coverage must track every public model.
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 78] = [
         Self::YoloxNano,
         Self::YoloxTiny,
         Self::YoloxS,
@@ -269,6 +278,10 @@ impl ModelId {
         Self::Yolo26LCls,
         Self::Yolo26XCls,
         Self::Yolo26NPoint,
+        Self::Yolo26SPoint,
+        Self::Yolo26MPoint,
+        Self::Yolo26LPoint,
+        Self::Yolo26XPoint,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -347,6 +360,10 @@ impl ModelId {
             Self::Yolo26LCls => "yolo26l-cls",
             Self::Yolo26XCls => "yolo26x-cls",
             Self::Yolo26NPoint => "yolo26n-point",
+            Self::Yolo26SPoint => "yolo26s-point",
+            Self::Yolo26MPoint => "yolo26m-point",
+            Self::Yolo26LPoint => "yolo26l-point",
+            Self::Yolo26XPoint => "yolo26x-point",
         }
     }
 
@@ -441,7 +458,11 @@ impl ModelId {
             | Self::Yolo26MCls
             | Self::Yolo26LCls
             | Self::Yolo26XCls => ModelTask::Classification,
-            Self::Yolo26NPoint => ModelTask::PointDetection,
+            Self::Yolo26NPoint
+            | Self::Yolo26SPoint
+            | Self::Yolo26MPoint
+            | Self::Yolo26LPoint
+            | Self::Yolo26XPoint => ModelTask::PointDetection,
             _ => ModelTask::Detection,
         }
     }
@@ -550,12 +571,16 @@ impl FromStr for ModelId {
             "yolo26l-cls" | "yolo26l_cls" => Ok(Self::Yolo26LCls),
             "yolo26x-cls" | "yolo26x_cls" => Ok(Self::Yolo26XCls),
             "yolo26n-point" | "yolo26n_point" => Ok(Self::Yolo26NPoint),
+            "yolo26s-point" | "yolo26s_point" => Ok(Self::Yolo26SPoint),
+            "yolo26m-point" | "yolo26m_point" => Ok(Self::Yolo26MPoint),
+            "yolo26l-point" | "yolo26l_point" => Ok(Self::Yolo26LPoint),
+            "yolo26x-point" | "yolo26x_point" => Ok(Self::Yolo26XPoint),
             _ => Err(format!(
                 "unknown model '{value}'; available models: yolox-nano/tiny/s/m/l/x, \
                  yolov3-tinyu, yolov10n/s/m/b/l/x, yolo11n/s/m/l/x, yolo11n/s/m/l/x-seg, \
                  yolo11n/s/m/l/x-cls, yolov8n/s/m/l/x, yolov8n/s/m/l/x-seg, yolov8n/s/m/l/x-cls, \
                  yolo12n/s/m/l/x, yolo26n/s/m/l/x, yolo26n/s/m/l/x-seg, yolo26n/s/m/l/x-sem, \
-                 yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n-point"
+                 yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n/s/m/l/x-point"
             )),
         }
     }
@@ -634,6 +659,13 @@ pub struct Classification {
     pub class_id: usize,
     pub class_name: String,
     pub confidence: f32,
+}
+
+/// Square point-prediction crops and overlap measured on the source image, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointTiling {
+    pub size: u32,
+    pub overlap: u32,
 }
 
 /// Internal scored peak for filtering and one-to-one validation.
@@ -1031,7 +1063,7 @@ enum RuntimeModel {
     Yolo26ClsM(Box<crate::models::yolo26::Yolo26ClsM>),
     Yolo26ClsL(Box<crate::models::yolo26::Yolo26ClsL>),
     Yolo26ClsX(Box<crate::models::yolo26::Yolo26ClsX>),
-    Yolo26NPoint(Box<crate::models::yolo26::point::Yolo26NPoint>),
+    Yolo26Point(Box<dyn crate::models::yolo26::point::PointForward>),
 }
 
 /// A ready-to-run detection, segmentation, point, depth, or classification model on a Burn device.
@@ -1448,9 +1480,11 @@ fn run_model_loader(
         ModelId::Yolo26MCls => Box::new(prepared!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
         ModelId::Yolo26LCls => Box::new(prepared!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
         ModelId::Yolo26XCls => Box::new(prepared!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
-        ModelId::Yolo26NPoint => {
-            Box::new(prepared!(Yolo26NPointConfig, RuntimeModel::Yolo26NPoint))
-        }
+        ModelId::Yolo26NPoint => Box::new(prepared!(Yolo26NPointConfig, RuntimeModel::Yolo26Point)),
+        ModelId::Yolo26SPoint => Box::new(prepared!(Yolo26SPointConfig, RuntimeModel::Yolo26Point)),
+        ModelId::Yolo26MPoint => Box::new(prepared!(Yolo26MPointConfig, RuntimeModel::Yolo26Point)),
+        ModelId::Yolo26LPoint => Box::new(prepared!(Yolo26LPointConfig, RuntimeModel::Yolo26Point)),
+        ModelId::Yolo26XPoint => Box::new(prepared!(Yolo26XPointConfig, RuntimeModel::Yolo26Point)),
     };
     // Native targets build and load on a dedicated large-stack worker; wasm32 is single-threaded
     // and runs on the calling stack.
@@ -2388,7 +2422,7 @@ impl Predictor {
         let input_size = metadata
             .input_size
             .unwrap_or_else(|| catalog_input_size(model_id));
-        if model_id == ModelId::Yolo26NPoint && class_names.len() != 1 {
+        if model_id.task() == ModelTask::PointDetection && class_names.len() != 1 {
             return Err("point-detect Burnpack must declare one class".into());
         }
         let model = run_model_loader(model_id, class_names.len(), store, device.clone(), mode)?;
@@ -2589,22 +2623,47 @@ impl Predictor {
 
     /// Detect class-agnostic centers in source-image XY pixels, in descending confidence order.
     pub fn predict_points(&self, image: &DynamicImage) -> Result<Vec<[f32; 2]>> {
-        let RuntimeModel::Yolo26NPoint(model) = &self.model else {
+        Ok(self
+            .scored_points(image)?
+            .into_iter()
+            .map(|p| [p.x, p.y])
+            .collect())
+    }
+
+    /// Predict on overlapping crops measured in source pixels and return full-image XY
+    /// coordinates in descending confidence order. Each crop owns the region up to the
+    /// overlap midpoint with its neighbors. The peak limit applies independently per crop.
+    pub fn predict_points_tiled(
+        &self,
+        image: &DynamicImage,
+        tile_size: u32,
+        overlap: u32,
+    ) -> Result<Vec<[f32; 2]>> {
+        let peaks = postprocess::points::tiled(
+            image,
+            PointTiling {
+                size: tile_size,
+                overlap,
+            },
+            |crop| self.scored_points(crop),
+        )?;
+        Ok(peaks.into_iter().map(|p| [p.x, p.y]).collect())
+    }
+
+    fn scored_points(&self, image: &DynamicImage) -> Result<Vec<PointDetection>> {
+        let RuntimeModel::Yolo26Point(model) = &self.model else {
             return Err(format!("{} requires a point-detect model", self.model_id).into());
         };
         if image.width() == 0 || image.height() == 0 {
             return Err("point prediction requires a nonempty image".into());
         }
         let (geometry, input) = self.detection_input(image);
-        Ok(postprocess::points::decode(
-            model.forward(input),
+        postprocess::points::decode(
+            model.forward_points(input),
             &geometry,
             self.options.confidence,
             POINT_MAX_DETECTIONS,
-        )?
-        .into_iter()
-        .map(|p| [p.x, p.y])
-        .collect())
+        )
     }
 
     /// Run object detection on an already-decoded image.
@@ -3161,12 +3220,8 @@ pub fn pack_weights_to(
                 ModelId::Yolo26LCls => pack_variant!(Yolo26ClsLConfig),
                 ModelId::Yolo26XCls => pack_variant!(Yolo26ClsXConfig),
                 // A point model is trained natively; it has no upstream checkpoint to pack.
-                ModelId::Yolo26NPoint => {
-                    return Err(
-                        "yolo26n-point has no upstream checkpoint; train it with montgomery \
-                         train --architecture yolo26n-point and use the run's exported .bpk"
-                            .into(),
-                    );
+                ModelId::Yolo26NPoint | ModelId::Yolo26SPoint | ModelId::Yolo26MPoint | ModelId::Yolo26LPoint | ModelId::Yolo26XPoint => {
+                    return Err(format!("{model_id} is trained natively; use montgomery train --architecture {model_id} and the run's exported .bpk").into());
                 }
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(())

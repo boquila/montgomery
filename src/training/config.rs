@@ -48,7 +48,9 @@ impl TaskKind {
             Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls | Yolov8NCls
             | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls | Yolo26SCls
             | Yolo26MCls | Yolo26LCls | Yolo26XCls => Self::Classify,
-            Yolo26NPoint => Self::PointDetect,
+            Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint | Yolo26XPoint => {
+                Self::PointDetect
+            }
             _ => Self::Detect,
         }
     }
@@ -146,6 +148,8 @@ pub struct ValidationConfig {
     pub confidence: f32,
     pub iou: f32,
     pub max_detections: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_radius: Option<f32>,
 }
 
 impl Default for ValidationConfig {
@@ -154,6 +158,7 @@ impl Default for ValidationConfig {
             confidence: 0.001,
             iou: 0.7,
             max_detections: 300,
+            point_radius: None,
         }
     }
 }
@@ -288,6 +293,21 @@ impl TrainingConfig {
                 "weight_decay must be finite and non-negative",
             ));
         }
+        self.validate_thresholds()?;
+        self.augmentation
+            .resolve(self.model.task, true)
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_thresholds(&self) -> Result<(), ConfigError> {
+        if let Some(radius) = self.validation.point_radius
+            && (self.model.task != TaskKind::PointDetect || !radius.is_finite() || radius <= 0.)
+        {
+            return Err(ConfigError::new(
+                "point radius requires point detection and a finite positive pixel distance",
+            ));
+        }
         if !self.validation.confidence.is_finite()
             || !(0.0..=1.0).contains(&self.validation.confidence)
             || !self.validation.iou.is_finite()
@@ -298,9 +318,6 @@ impl TrainingConfig {
                 "validation confidence/IoU must be in [0, 1] and max_detections must be positive",
             ));
         }
-        self.augmentation
-            .resolve(self.model.task, true)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
         Ok(())
     }
 }

@@ -28,8 +28,9 @@ use crate::{
         yolo12::{Yolo12LConfig, Yolo12MConfig, Yolo12NConfig, Yolo12SConfig, Yolo12XConfig},
         yolo26::{
             Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig,
-            Yolo26ClsXConfig, Yolo26LConfig, Yolo26MConfig, Yolo26NConfig, Yolo26SConfig,
-            Yolo26XConfig,
+            Yolo26ClsXConfig, Yolo26LConfig, Yolo26LPointConfig, Yolo26MConfig, Yolo26MPointConfig,
+            Yolo26NConfig, Yolo26NPointConfig, Yolo26SConfig, Yolo26SPointConfig, Yolo26XConfig,
+            Yolo26XPointConfig,
         },
         yolov3_tiny::Yolov3TinyConfig,
         yolov8::{
@@ -1273,6 +1274,7 @@ pub struct TrainingRequest {
     pub dry_run: bool,
     pub val_confidence: Option<f32>,
     pub val_iou: Option<f32>,
+    pub point_radius: Option<f32>,
     pub max_detections: Option<usize>,
     pub validation_enabled: bool,
     pub export_artifacts: bool,
@@ -1325,6 +1327,29 @@ fn spawn_training(
     })?
 }
 
+pub(crate) fn load_point_body<M: Module>(
+    model: &mut M,
+    store: burn_store::BurnpackStore,
+) -> crate::Result<()> {
+    // The detector and point graph share every P3 body path. Apply only that
+    // subtree, leaving the new heatmap and offset projections at initialization.
+    let mut store = store
+        .with_regex(r"^body\.")
+        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
+        .allow_partial(true);
+    let result = model.load_from(&mut store)?;
+    if result.applied.is_empty()
+        || !result.errors.is_empty()
+        || result
+            .missing
+            .iter()
+            .any(|(path, _)| path.starts_with("body."))
+    {
+        return Err(format!("incomplete detector body transfer: {result}").into());
+    }
+    Ok(())
+}
+
 fn train_inner(
     request: TrainingRequest,
     probe_only: bool,
@@ -1371,14 +1396,19 @@ fn train_inner(
         .or_else(|| request.data.clone())
         .ok_or("scratch and pretrained training require --data")?;
     let dataset = DatasetManifest::load(&dataset_path)?;
-    let transfer_point_body = model_id == ModelId::Yolo26N
-        && pretrained.is_some()
-        && dataset.format == DatasetFormat::PointDetect;
-    let model_id = if transfer_point_body {
-        ModelId::Yolo26NPoint
+    let point_variant = if pretrained.is_some() && dataset.format == DatasetFormat::PointDetect {
+        match model_id {
+            ModelId::Yolo26N => Some(ModelId::Yolo26NPoint),
+            ModelId::Yolo26S => Some(ModelId::Yolo26SPoint),
+            ModelId::Yolo26M => Some(ModelId::Yolo26MPoint),
+            ModelId::Yolo26L => Some(ModelId::Yolo26LPoint),
+            ModelId::Yolo26X => Some(ModelId::Yolo26XPoint),
+            _ => None,
+        }
     } else {
-        model_id
+        None
     };
+    let model_id = point_variant.unwrap_or(model_id);
     let spec = if let Some(manifest) = &resume_manifest {
         if manifest.config.model.class_names != dataset.class_names {
             return Err("resume checkpoint class table differs from the resolved dataset".into());
@@ -1434,6 +1464,7 @@ fn train_inner(
         if let Some(value) = request.val_confidence {
             config.validation.confidence = value;
         }
+        config.validation.point_radius = request.point_radius;
         if let Some(value) = request.val_iou {
             config.validation.iou = value;
         }
@@ -1654,26 +1685,12 @@ fn train_inner(
             )
         }};
     }
-    let run = match model_id {
-        ModelId::Yolo26NPoint => {
-            let mut model = crate::models::yolo26::Yolo26NPointConfig.init(&device);
+    macro_rules! run_point {
+        ($config:expr) => {{
+            let mut model = $config.init(&device);
             if let Some((store, _)) = pretrained {
-                if transfer_point_body {
-                    // The detector and point graph share every P3 body path. Apply only that
-                    // subtree, leaving the new heatmap and offset projections at initialization.
-                    let mut store = store
-                        .with_regex(r"^body\.")
-                        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
-                        .allow_partial(true);
-                    let result = model.load_from(&mut store)?;
-                    if result.applied.is_empty()
-                        || result
-                            .missing
-                            .iter()
-                            .any(|(path, _)| path.starts_with("body."))
-                    {
-                        return Err(format!("incomplete detector body transfer: {result}").into());
-                    }
+                if point_variant.is_some() {
+                    load_point_body(&mut model, store)?;
                 } else {
                     model = crate::load_burnpack(model, store)?;
                 }
@@ -1685,7 +1702,7 @@ fn train_inner(
                 trainer,
                 batches(epoch),
                 |epoch| Ok(batches(epoch)),
-                |model| validate_point_loaded(model, &dataset, &config, &validation_device),
+                |model| validate_point_loaded(model, &dataset, &config, &validation_device, None),
                 RunTaskOptions {
                     dry_run: request.dry_run,
                     probe_only,
@@ -1693,7 +1710,14 @@ fn train_inner(
                     device: &device,
                 },
             )
-        }
+        }};
+    }
+    let run = match model_id {
+        ModelId::Yolo26NPoint => run_point!(Yolo26NPointConfig),
+        ModelId::Yolo26SPoint => run_point!(Yolo26SPointConfig),
+        ModelId::Yolo26MPoint => run_point!(Yolo26MPointConfig),
+        ModelId::Yolo26LPoint => run_point!(Yolo26LPointConfig),
+        ModelId::Yolo26XPoint => run_point!(Yolo26XPointConfig),
         ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
         ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
         ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
@@ -2351,7 +2375,7 @@ where
 
 fn validation_fitness(summary: &ValidationSummary) -> f64 {
     if let Some(m) = &summary.point_metrics {
-        return f64::from(2. * m.precision * m.recall / (m.precision + m.recall).max(f32::EPSILON));
+        return f64::from(m.f1);
     }
     if let Some(top1) = summary.top1_accuracy {
         return f64::from(top1);
@@ -2480,25 +2504,70 @@ pub struct ValidationSummary {
     pub point_metrics: Option<crate::training::metrics::point::PointMetrics>,
 }
 
-pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
-    let worker = std::thread::Builder::new()
-        .name("montgomery-training-validation".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || validate_inner(checkpoint))?;
-    worker.join().map_err(|_| {
-        Box::<dyn Error + Send + Sync>::from("native validation worker thread panicked")
-    })?
+/// Choose the saved EMA checkpoint or inference artifact for standalone validation.
+pub enum ValidationSource {
+    Checkpoint(PathBuf),
+    Burnpack { model: PathBuf, data: PathBuf },
+}
+
+pub fn validate(checkpoint: PathBuf) -> crate::Result<ValidationSummary> {
+    validate_with_options(
+        ValidationSource::Checkpoint(checkpoint),
+        ValidationOptions::default(),
+    )
 }
 
 /// Validate a native inference Burnpack against the validation split in a dataset manifest.
-pub fn validate_burnpack(
-    model: PathBuf,
-    data: PathBuf,
-) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
+pub fn validate_burnpack(model: PathBuf, data: PathBuf) -> crate::Result<ValidationSummary> {
+    validate_with_options(
+        ValidationSource::Burnpack { model, data },
+        ValidationOptions::default(),
+    )
+}
+
+/// Optional settings for standalone validation. Pixel distances refer to the source image.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ValidationOptions {
+    pub confidence: Option<f32>,
+    pub point_radius: Option<f32>,
+    pub tiling: Option<crate::PointTiling>,
+}
+
+/// Evaluate a checkpoint or Burnpack with the supplied settings.
+pub fn validate_with_options(
+    source: ValidationSource,
+    options: ValidationOptions,
+) -> crate::Result<ValidationSummary> {
     let worker = std::thread::Builder::new()
-        .name("montgomery-burnpack-validation".into())
+        .name("montgomery-validation".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || validate_burnpack_inner(model, data))?;
+        .spawn(move || {
+            let (mut config, weights, epoch) = match source {
+                ValidationSource::Checkpoint(checkpoint) => {
+                    let manifest = crate::training::checkpoint::load(&checkpoint)?;
+                    let bytes = std::fs::read(checkpoint.join("ema.bin"))
+                        .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
+                    (
+                        manifest.config,
+                        ValidationWeights::Checkpoint(bytes),
+                        manifest.state.epoch as u64,
+                    )
+                }
+                ValidationSource::Burnpack { model, data } => {
+                    let config = burnpack_validation_config(&model, data)?;
+                    (config, ValidationWeights::Burnpack(model), 0)
+                }
+            };
+            if let Some(value) = options.confidence {
+                config.validation.confidence = value;
+            }
+            if options.point_radius.is_some() {
+                config.validation.point_radius = options.point_radius;
+            }
+            config.validate_thresholds()?;
+            let dataset = DatasetManifest::load(&config.data)?;
+            validate_resolved(config, dataset, epoch, weights, options.tiling)
+        })?;
     worker.join().map_err(|_| {
         Box::<dyn Error + Send + Sync>::from("native validation worker thread panicked")
     })?
@@ -2527,26 +2596,12 @@ where
     }
 }
 
-fn validate_inner(checkpoint: PathBuf) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
-    let manifest = crate::training::checkpoint::load(&checkpoint)?;
-    let dataset = DatasetManifest::load(&manifest.config.data)?;
-    let bytes = std::fs::read(checkpoint.join("ema.bin"))
-        .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
-    validate_resolved(
-        manifest.config,
-        dataset,
-        manifest.state.epoch as u64,
-        ValidationWeights::Checkpoint(bytes),
-    )
-}
-
-fn validate_burnpack_inner(
-    model: PathBuf,
+fn burnpack_validation_config(
+    model: &std::path::Path,
     data: PathBuf,
-) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
-    let model_id = ModelId::from_burnpack(&model)?;
-    let metadata = crate::artifact_metadata(&model)?;
-    let dataset = DatasetManifest::load(&data)?;
+) -> crate::Result<TrainingConfig> {
+    let model_id = ModelId::from_burnpack(model)?;
+    let metadata = crate::artifact_metadata(model)?;
     let class_names = metadata
         .class_names
         .unwrap_or_else(|| crate::catalog_class_names(model_id));
@@ -2554,8 +2609,7 @@ fn validate_burnpack_inner(
         .input_size
         .unwrap_or_else(|| model_id.default_input_size());
     let spec = ModelSpec::new(model_id, class_names, Some([input_size, input_size]))?;
-    let config = TrainingConfig::yolox(spec, data, PathBuf::from("runs"));
-    validate_resolved(config, dataset, 0, ValidationWeights::Burnpack(model))
+    Ok(TrainingConfig::yolox(spec, data, PathBuf::from("runs")))
 }
 
 fn validate_dataset_task(
@@ -2563,7 +2617,7 @@ fn validate_dataset_task(
     format: DatasetFormat,
 ) -> crate::Result<()> {
     if (task == crate::training::TaskKind::PointDetect) != (format == DatasetFormat::PointDetect) {
-        return Err("yolo26n-point requires a point-detect manifest and XY labels".into());
+        return Err("point models require a point-detect manifest with XY labels".into());
     }
     if (task == crate::training::TaskKind::Classify)
         != (format == DatasetFormat::ClassificationFolders)
@@ -2578,7 +2632,11 @@ fn validate_resolved(
     dataset: crate::training::data::ResolvedDataset,
     epoch: u64,
     weights: ValidationWeights,
+    tiling: Option<crate::PointTiling>,
 ) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
+    if tiling.is_some() && config.model.task != crate::training::TaskKind::PointDetect {
+        return Err("tiled validation requires a point-detection model".into());
+    }
     if dataset.class_names != config.model.class_names {
         return Err("validation dataset class table differs from model metadata".into());
     }
@@ -2590,12 +2648,20 @@ fn validate_resolved(
     eprintln!("Validation adapter: {adapter}");
     let classes = config.model.num_classes;
     if config.model.task == crate::training::TaskKind::PointDetect {
-        let model = load_validation_model(
-            crate::models::yolo26::Yolo26NPointConfig.init(&device),
-            weights,
-            &device,
-        )?;
-        return validate_point_loaded(model, &dataset, &config, &device);
+        macro_rules! validate_point {
+            ($config:expr) => {{
+                let model = load_validation_model($config.init(&device), weights, &device)?;
+                validate_point_loaded(model, &dataset, &config, &device, tiling)
+            }};
+        }
+        return match config.model.architecture {
+            ModelId::Yolo26NPoint => validate_point!(Yolo26NPointConfig),
+            ModelId::Yolo26SPoint => validate_point!(Yolo26SPointConfig),
+            ModelId::Yolo26MPoint => validate_point!(Yolo26MPointConfig),
+            ModelId::Yolo26LPoint => validate_point!(Yolo26LPointConfig),
+            ModelId::Yolo26XPoint => validate_point!(Yolo26XPointConfig),
+            _ => Err("unsupported point architecture".into()),
+        };
     }
     if config.model.task == crate::training::TaskKind::Detect {
         let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
@@ -2787,13 +2853,32 @@ fn validate_resolved(
 }
 
 fn validate_point_loaded(
-    model: crate::models::yolo26::Yolo26NPoint,
+    model: impl Module + crate::models::yolo26::point::PointForward,
     dataset: &crate::training::data::ResolvedDataset,
     config: &TrainingConfig,
     device: &Device,
+    tiling: Option<crate::PointTiling>,
 ) -> crate::Result<ValidationSummary> {
     let model = model.valid();
-    let mut evaluator = crate::training::metrics::point::PointEvaluator::default();
+    let mut evaluator = crate::training::metrics::point::PointEvaluator::new(
+        config
+            .validation
+            .point_radius
+            .unwrap_or(crate::training::metrics::point::MATCH_RADIUS_PX),
+    );
+    let infer = |crop: &image::DynamicImage| {
+        let (geometry, input) = crate::data::LetterboxedImage::detection_tensor(
+            crop,
+            config.model.input_size[0],
+            device,
+        );
+        crate::postprocess::points::decode(
+            model.forward_points(input),
+            &geometry,
+            config.validation.confidence,
+            config.validation.max_detections,
+        )
+    };
     for path in &dataset.val_images {
         let image = image::open(path)?;
         let (labels, _) = crate::dataset::read_point_labels(path)?;
@@ -2806,17 +2891,10 @@ fn validate_point_loaded(
                 ]
             })
             .collect();
-        let (geometry, input) = crate::data::LetterboxedImage::detection_tensor(
-            &image,
-            config.model.input_size[0],
-            device,
-        );
-        let points = crate::postprocess::points::decode(
-            model.forward(input),
-            &geometry,
-            config.validation.confidence,
-            config.validation.max_detections,
-        )?;
+        let points = match tiling {
+            Some(tiles) => crate::postprocess::points::tiled(&image, tiles, infer)?,
+            None => infer(&image)?,
+        };
         evaluator.update(&points, &labels);
     }
     Ok(ValidationSummary {
@@ -2828,7 +2906,7 @@ fn validate_point_loaded(
         top5_accuracy: None,
         box_metrics: None,
         mask_metrics: None,
-        point_metrics: Some(evaluator.finish(config.validation.confidence)),
+        point_metrics: Some(evaluator.finish(config.validation.confidence, tiling)),
     })
 }
 
@@ -3317,7 +3395,11 @@ fn export_inner(
             ModelId::Yolo12M => save!(Yolo12MConfig),
             ModelId::Yolo12L => save!(Yolo12LConfig),
             ModelId::Yolo12X => save!(Yolo12XConfig),
-            ModelId::Yolo26NPoint => save!(crate::models::yolo26::Yolo26NPointConfig),
+            ModelId::Yolo26NPoint => save!(Yolo26NPointConfig),
+            ModelId::Yolo26SPoint => save!(Yolo26SPointConfig),
+            ModelId::Yolo26MPoint => save!(Yolo26MPointConfig),
+            ModelId::Yolo26LPoint => save!(Yolo26LPointConfig),
+            ModelId::Yolo26XPoint => save!(Yolo26XPointConfig),
             ModelId::Yolo26N => save!(Yolo26NConfig),
             ModelId::Yolo26S => save!(Yolo26SConfig),
             ModelId::Yolo26M => save!(Yolo26MConfig),

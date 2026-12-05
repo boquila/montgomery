@@ -690,7 +690,7 @@ mod tests {
     }
 
     macro_rules! golden_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
+        ($fn_name:ident, $config:ty, $point_config:ident, $id:literal) => {
             #[test]
             #[ignore]
             fn $fn_name() {
@@ -712,10 +712,25 @@ mod tests {
                     .spawn(move || {
                         let device = Device::flex();
                         let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
+                        model.load_burnpack_weights(&checkpoint).unwrap();
                         let input = load_reference_image($id, &device);
-                        let features = model.body.forward(input);
+                        let features = model.body.forward(input.clone());
                         assert_parity_tensors(features, &model.head, &fixture);
+                        #[cfg(feature = "training")]
+                        {
+                            drop(model);
+                            let mut point = crate::models::yolo26::$point_config.init(&device);
+                            crate::training::runtime::load_point_body(
+                                &mut point,
+                                BurnpackStore::from_file(checkpoint),
+                            )
+                            .unwrap();
+                            assert_golden(
+                                "transferred point P3",
+                                point.body.forward(input).p3,
+                                &fixture.tensors["body_p3"],
+                            );
+                        }
                     })
                     .unwrap();
                 worker.join().unwrap();
@@ -809,26 +824,31 @@ mod tests {
     golden_test!(
         yolo26n_matches_ultralytics_golden_tensors,
         Yolo26NConfig,
+        Yolo26NPointConfig,
         "yolo26n"
     );
     golden_test!(
         yolo26s_matches_ultralytics_golden_tensors,
         Yolo26SConfig,
+        Yolo26SPointConfig,
         "yolo26s"
     );
     golden_test!(
         yolo26m_matches_ultralytics_golden_tensors,
         Yolo26MConfig,
+        Yolo26MPointConfig,
         "yolo26m"
     );
     golden_test!(
         yolo26l_matches_ultralytics_golden_tensors,
         Yolo26LConfig,
+        Yolo26LPointConfig,
         "yolo26l"
     );
     golden_test!(
         yolo26x_matches_ultralytics_golden_tensors,
         Yolo26XConfig,
+        Yolo26XPointConfig,
         "yolo26x"
     );
 

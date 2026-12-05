@@ -564,6 +564,30 @@ impl ExportSpec {
                 "n",
                 "yolo26n-point",
             ),
+            Yolo26SPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "s",
+                "yolo26s-point",
+            ),
+            Yolo26MPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "m",
+                "yolo26m-point",
+            ),
+            Yolo26LPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "l",
+                "yolo26l-point",
+            ),
+            Yolo26XPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "x",
+                "yolo26x-point",
+            ),
             Yolo26XCls => (
                 ExportFamily::Yolo26,
                 ExportTask::Classify,

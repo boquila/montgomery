@@ -82,12 +82,14 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
             reg_max: 1,
             end_to_end: false,
         },
-        Yolo26NPoint => TrainingRecipe {
-            loss: LossFamily::PointHeatmap,
-            levels: 1,
-            reg_max: 0,
-            end_to_end: false,
-        },
+        Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint | Yolo26XPoint => {
+            TrainingRecipe {
+                loss: LossFamily::PointHeatmap,
+                levels: 1,
+                reg_max: 0,
+                end_to_end: false,
+            }
+        }
         Yolov3TinyU => TrainingRecipe {
             loss: LossFamily::TalDfl,
             levels: 2,
@@ -164,7 +166,7 @@ fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<GroundTruth>], Stri
     Ok(&batch.targets)
 }
 
-impl TrainableTask for crate::models::yolo26::Yolo26NPoint {
+impl<M: burn::module::Module + crate::models::yolo26::point::PointForward> TrainableTask for M {
     type Batch = crate::training::data::point::PointBatch;
 
     fn forward_loss(
@@ -172,7 +174,10 @@ impl TrainableTask for crate::models::yolo26::Yolo26NPoint {
         batch: &Self::Batch,
         _: LossContext,
     ) -> Result<crate::training::loss::common::LossOutput, String> {
-        crate::training::loss::point::point_loss(self.forward(batch.images.clone()), &batch.points)
+        crate::training::loss::point::point_loss(
+            self.forward_points(batch.images.clone()),
+            &batch.points,
+        )
     }
 }
 
