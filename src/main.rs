@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Instant;
 #[cfg(feature = "training")]
 use std::{
@@ -31,6 +32,7 @@ use montgomery::{
 };
 use serde::Serialize;
 
+mod check_gpu;
 mod data_cli;
 #[cfg(windows)]
 mod windows_allocator;
@@ -64,6 +66,8 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Test GPU acceleration.
+    CheckGpu,
     /// Inspect, convert, and resize datasets without loading a model.
     Data(data_cli::DataArgs),
     /// Run detection, instance segmentation, semantic segmentation, depth estimation, or
@@ -636,7 +640,7 @@ fn run_batch_probe(args: BatchProbeArgs) -> montgomery::Result<()> {
     Ok(())
 }
 
-fn main() -> montgomery::Result<()> {
+fn main() -> montgomery::Result<ExitCode> {
     #[cfg(all(windows, feature = "training", debug_assertions))]
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         // Burn/CubeCL creates deep named worker threads after CLI startup. Windows' default Rust
@@ -647,6 +651,7 @@ fn main() -> montgomery::Result<()> {
     }
     let args = Args::parse();
     match args.command {
+        Command::CheckGpu => return Ok(check_gpu::run()),
         Command::Data(args) => data_cli::run(args),
         Command::Predict(args) => predict(args),
         Command::Bench(args) => bench(args),
@@ -776,7 +781,8 @@ fn main() -> montgomery::Result<()> {
             eprintln!("Exported inference artifact to {}", output.display());
             Ok(())
         }
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(feature = "onnx")]
