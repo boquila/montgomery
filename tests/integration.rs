@@ -50,6 +50,17 @@ fn with_model_stack(body: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
+fn point_head_outputs_one_logit_and_two_offsets_at_stride_eight() {
+    with_model_stack(|| {
+        let device = Device::flex();
+        let model = montgomery::models::yolo26::Yolo26NPointConfig.init(&device);
+        let output = model.forward(Tensor::zeros([1, 3, 32, 64], &device));
+        assert_eq!(output.heatmap.dims(), [1, 1, 4, 8]);
+        assert_eq!(output.offsets.dims(), [1, 2, 4, 8]);
+    });
+}
+
+#[test]
 fn detection_families_run_complete_public_graphs() {
     with_model_stack(|| {
         let device = Device::new(FlexDevice);
@@ -157,7 +168,7 @@ fn classification_families_run_complete_public_graphs() {
 
 #[test]
 fn model_catalog_is_a_consistent_public_registry() {
-    assert_eq!(ModelId::ALL.len(), 73);
+    assert_eq!(ModelId::ALL.len(), 74);
     assert_eq!(ModelId::default(), ModelId::YoloxNano);
 
     let mut canonical_names = HashSet::new();
@@ -187,7 +198,9 @@ fn model_catalog_is_a_consistent_public_registry() {
             expected_size,
             "input size {name}"
         );
-        let expected_task = if name.ends_with("-cls") {
+        let expected_task = if name.ends_with("-point") {
+            ModelTask::PointDetection
+        } else if name.ends_with("-cls") {
             ModelTask::Classification
         } else if name.ends_with("-sem") {
             ModelTask::Semantic
@@ -239,6 +252,14 @@ fn simple_model_api_has_a_concrete_cpu_default_and_task_aware_results() {
     assert!(detections.depth().is_none());
     assert!(detections.classifications().is_none());
     assert!(detections.is_empty());
+
+    let points = Prediction::Points(vec![[160.25, 360.5]]);
+    assert_eq!(points.points(), Some([[160.25, 360.5]].as_slice()));
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&points).unwrap(),
+        serde_json::json!({"points":[[160.25,360.5]]})
+    );
 
     let mask = Prediction::Semantics(SemanticMask {
         width: 2,

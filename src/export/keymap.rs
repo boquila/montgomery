@@ -13,6 +13,7 @@ pub(crate) fn reverse_rules(spec: ExportSpec) -> Vec<(String, String)> {
 
     let mut rules = Vec::new();
     match spec.task {
+        ExportTask::PointDetect => {}
         ExportTask::Classify => classification_rules(spec, &mut rules),
         ExportTask::Detect => detection_rules(spec, "head", &mut rules),
         ExportTask::Segment => {

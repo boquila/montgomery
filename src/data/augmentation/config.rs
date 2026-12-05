@@ -221,6 +221,18 @@ pub struct ResolvedAugmentationConfig {
 
 impl AugmentationConfig {
     pub fn for_task(task: TaskKind) -> Self {
+        if task == TaskKind::PointDetect {
+            // The point pipeline uses a single image with affine geometry and flips.
+            return Self {
+                mosaic: 0.,
+                hsv_h: 0.,
+                hsv_s: 0.,
+                hsv_v: 0.,
+                photometric: Vec::new(),
+                compatibility: Compatibility::Native,
+                ..Default::default()
+            };
+        }
         Self {
             imgsz: if task == TaskKind::Classify { 224 } else { 640 },
             ..Self::default()

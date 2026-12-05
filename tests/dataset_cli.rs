@@ -1097,3 +1097,54 @@ fn override_preflight_errors_preserve_the_entire_source() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("dedicated dataset"));
     assert!(f.root.join("source/data.yaml").exists());
 }
+
+#[test]
+fn point_conversion_keeps_original_centers_splits_and_backgrounds() {
+    let f = Fixture::new();
+    f.yolo();
+    f.file(
+        "source/labels/train/nested/same.txt",
+        "1 0 1 0.3 0.4\n0 0.25 0.75 0.1 0.2\n",
+    );
+    f.json(&[
+        "data",
+        "convert",
+        "--path",
+        "source/data.yaml",
+        "--to",
+        "point-detect",
+        "--out-dir",
+        "points",
+        "--json",
+    ]);
+    let report = f.json(&[
+        "data",
+        "inspect",
+        "--path",
+        "points/data.yaml",
+        "--json",
+        "--check",
+    ]);
+    assert_eq!(report["task"], "point-detect");
+    assert_eq!(report["label_types"], json!({"point":3}));
+    assert_eq!(report["splits"]["train"]["background_images"], 1);
+    assert_eq!(report["splits"]["val"]["labels"], 1);
+    let labeled = fs::read_dir(f.root.join("points/labels/train"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| fs::metadata(p).unwrap().len() > 0)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&labeled).unwrap(), "0 1\n0.25 0.75\n");
+    for invalid in ["NaN 0", "0 inf", "1.01 0", "0.1", "0 0 0", "-0.01 0.5"] {
+        fs::write(&labeled, invalid).unwrap();
+        let report = f.json(&["data", "inspect", "--path", "points/data.yaml", "--json"]);
+        assert_eq!(report["invalid_images"], 1);
+        assert!(
+            report["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("line 1")
+        );
+    }
+}

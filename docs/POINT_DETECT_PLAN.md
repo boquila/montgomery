@@ -49,3 +49,62 @@ Convert a box dataset, train and resume `yolo26n-point` on WGPU, export its Burn
 standalone prediction on held-out images. Compare CPU and GPU XY results and confirm the public
 output contains one coordinate pair per accepted peak. Publish the matching radius with the
 validation results so localization accuracy can be reproduced.
+
+## Running the implementation
+
+Build the CLI with `cargo build --release --features training`. Run these commands with that
+binary on the path. The trainer prints the run directory to use in subsequent commands.
+
+```console
+montgomery data convert --path boxes/data.yaml --to point-detect --out-dir points
+montgomery train --model yolo26n.bpk --data points/data.yaml --batch 8 --epochs 30 --imgsz 384
+montgomery train --resume <run>/checkpoints/last
+montgomery val --checkpoint <run>/checkpoints/best --json
+montgomery export-checkpoint --checkpoint <run>/checkpoints/best --output yolo26n-point.bpk
+montgomery predict --model yolo26n-point.bpk --source held-out.jpg --json
+```
+
+The detector Burnpack initializes all backbone and neck layers through P3. The point tower starts
+fresh. Use `--architecture yolo26n-point` to train from scratch, or pass a trained point Burnpack
+to `--model` for a new fine-tuning run. A normal completed run also writes `exports/best.bpk`
+and `exports/last.bpk`.
+
+Training applies a centered letterbox, a sampled affine transform and flips jointly to the image
+and labels. The stride-8 head uses a radius-one Gaussian around each center, focal heatmap loss,
+and L1 cell offsets. If several labels occupy one cell, its first label supplies the offsets.
+Each batch's `events.jsonl` record includes `targets` and `components.point_collisions`.
+
+Inference uses a stride-aligned rectangular letterbox. The decoder takes 3-by-3 local peaks,
+resolves equal neighboring scores in row-major order, rejects offsets landing in padding, and
+keeps up to 300 peaks above the confidence floor (default 0.25). The Rust API and single-image
+CLI JSON return arrays such as `[[160.0, 360.0]]` or `[]`. Validation visits predictions in
+score order and matches the nearest unused label within **8 source-image pixels**. An extra
+prediction counts as a false positive. With zero matches the median distance is `null`.
+
+## Release check results
+
+Release-mode WGPU training on an NVIDIA GeForce RTX 5080 used a pretrained YOLO26n detector
+body. On a synthetic set of visible markers, training resumed from the epoch-1 checkpoint
+and reached epoch 40. The final exported Burnpack located all 17 training markers and all 7
+validation markers, including images containing two markers and backgrounds.
+
+For natural images, the input was the repository's COCO scaling dataset converted from polygons
+to enclosing YOLO boxes and then to center points. The run used 512 training images, input
+size 384, batch 8, seed 0, and 20 epochs. Epoch 16 had the best point F1 on the 16-image
+validation split. Its exported Burnpack was evaluated on a separate 192-image split with no
+image IDs shared with training or checkpoint selection. [COCO split construction](../tools/prepare_scaling_data.py)
+
+| Evaluation split | Images | Matches / predictions / labels | Precision | Recall | Median matched distance |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Synthetic markers, training | 16 | 17 / 17 / 17 | 100% | 100% | 0.51 px |
+| Synthetic markers, validation | 6 | 7 / 7 / 7 | 100% | 100% | 0.55 px |
+| COCO, held out | 192 | 257 / 1,579 / 1,304 | 16.3% | 19.7% | 4.38 px |
+
+All rows use a confidence floor of 0.25 and an 8 px matching radius. The COCO artifact missed
+1,047 labeled centers at this operating point. CPU and GPU standalone predictions agreed on
+the point count for each of the 192 images. The largest positional difference was 0.00014 px.
+On `docs/dog_bike_man.jpg` both devices returned three XY pairs.
+
+A separate spacing check on the 64-image training subset counted same-cell collisions in the
+first augmented epoch. At input size 192, 14 of 363 targets collided on the 24-by-24 grid.
+At input size 384, 2 of 363 collided on the 48-by-48 grid.

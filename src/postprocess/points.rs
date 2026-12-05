@@ -1,0 +1,93 @@
+use crate::{
+    PointDetection, Result,
+    data::LetterboxedImage,
+    models::yolo26::point::{POINT_STRIDE, PointOutput},
+};
+use burn::tensor::activation::sigmoid;
+
+pub(crate) fn decode(
+    output: PointOutput,
+    geometry: &LetterboxedImage,
+    confidence: f32,
+    limit: usize,
+) -> Result<Vec<PointDetection>> {
+    let [batch, channels, h, w] = output.heatmap.dims();
+    if w == 0 || h == 0 || [batch, channels] != [1, 1] || output.offsets.dims() != [1, 2, h, w] {
+        return Err("invalid point head output shape".into());
+    }
+    let scores: Vec<f32> = sigmoid(output.heatmap)
+        .into_data()
+        .convert::<f32>()
+        .try_into_vec()?;
+    let offsets: Vec<f32> = output.offsets.into_data().convert::<f32>().try_into_vec()?;
+    let [left, top, content_w, content_h] =
+        crate::source_crop(geometry, [w * POINT_STRIDE, h * POINT_STRIDE]);
+    let (sw, sh) = geometry.source_dimensions();
+    let mut candidates = vec![None; w * h];
+    for (i, &score) in scores.iter().enumerate() {
+        if !score.is_finite() || score < confidence {
+            continue;
+        }
+        let x = (((i % w) as f32 + offsets[i]) * POINT_STRIDE as f32 - left as f32)
+            / content_w as f32
+            * sw as f32;
+        let y = (((i / w) as f32 + offsets[w * h + i]) * POINT_STRIDE as f32 - top as f32)
+            / content_h as f32
+            * sh as f32;
+        if (0.0..=sw as f32).contains(&x) && (0.0..=sh as f32).contains(&y) {
+            candidates[i] = Some(PointDetection {
+                x,
+                y,
+                confidence: score,
+            });
+        }
+    }
+    let mut peaks = Vec::new();
+    for (i, candidate) in candidates.iter().enumerate() {
+        let Some(p) = candidate else { continue };
+        let (row, col) = (i / w, i % w);
+        let dominated = (row.saturating_sub(1)..=(row + 1).min(h - 1)).any(|r| {
+            (col.saturating_sub(1)..=(col + 1).min(w - 1)).any(|c| {
+                let j = r * w + c;
+                candidates[j].is_some_and(|q| {
+                    q.confidence > p.confidence || (q.confidence == p.confidence && j < i)
+                })
+            })
+        });
+        if !dominated {
+            peaks.push(*p);
+        }
+    }
+    peaks.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    peaks.truncate(limit);
+    Ok(peaks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::{Device, Tensor, TensorData};
+    #[test]
+    fn padding_adjacent_peaks_and_cell_offsets() {
+        let device = Device::flex();
+        // 64 x 16 content centered vertically on a 64 x 32 rectangular canvas.
+        let image = image::DynamicImage::new_rgb8(128, 32);
+        let geometry = LetterboxedImage::ultralytics(&image, 64, 32);
+        let mut logits = vec![-20.; 32];
+        logits[1] = 15.; // padding, adjacent to the first real peak
+        logits[9] = 8.;
+        logits[10] = 6.;
+        logits[21] = 7.;
+        let output = || PointOutput {
+            heatmap: Tensor::from_data(TensorData::new(logits.clone(), [1, 1, 4, 8]), &device),
+            offsets: Tensor::full([1, 2, 4, 8], 0.5, &device),
+        };
+        let xy: Vec<_> = decode(output(), &geometry, 0.5, 300)
+            .unwrap()
+            .into_iter()
+            .map(|p| [p.x, p.y])
+            .collect();
+        assert_eq!(xy, [[24., 8.], [88., 24.]]);
+        assert!(decode(output(), &geometry, 1., 300).unwrap().is_empty());
+    }
+}

@@ -57,6 +57,7 @@ use crate::{
                 ClassificationBatch, DetectionBatch, FormattedDetectionBatch,
                 FormattedSegmentationBatch, PackedSegmentationBatch,
             },
+            point::PointBatch,
             prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
@@ -92,28 +93,22 @@ fn prefetch_sample_capacity(batch_size: usize, prefetch: usize) -> usize {
     batch_size.saturating_mul(prefetch).max(1)
 }
 
-struct HostBatch<P, T> {
+struct HostBatch<P, T, M = ImageMeta> {
     pixels: Vec<P>,
     samples: Vec<T>,
-    metadata: Vec<ImageMeta>,
+    metadata: Vec<M>,
 }
 
 /// Workers write disjoint image slots in the final batch allocation. Joining in permutation
 /// order preserves the logical seed positions and the order seen by the optimizer.
-fn prepare_window<W: Send, P: Default + Clone + Send, T: Send>(
+fn prepare_window<W: Send, P: Default + Clone + Send, T: Send, M: Send>(
     workers: impl ExactSizeIterator<Item = W>,
     indices: &[usize],
     start: usize,
     batch_size: usize,
     image_shape: [usize; 3],
-    prepare: impl Fn(
-        &mut W,
-        usize,
-        usize,
-        &mut [P],
-    ) -> Result<(T, ImageMeta), Box<dyn Error + Send + Sync>>
-    + Sync,
-) -> Result<Vec<HostBatch<P, T>>, Box<dyn Error + Send + Sync>> {
+    prepare: impl Fn(&mut W, usize, usize, &mut [P]) -> crate::Result<(T, M)> + Sync,
+) -> crate::Result<Vec<HostBatch<P, T, M>>> {
     let image_len = image_shape
         .into_iter()
         .try_fold(1usize, usize::checked_mul)
@@ -174,6 +169,96 @@ fn prepare_window<W: Send, P: Default + Clone + Send, T: Send>(
             }
         })
         .collect())
+}
+
+struct PointBatchSource<'a> {
+    config: &'a TrainingConfig,
+    images: &'a [PathBuf],
+    device: &'a Device,
+    order: Vec<usize>,
+    epoch: u64,
+    next: usize,
+}
+
+impl<'a> PointBatchSource<'a> {
+    fn new(
+        config: &'a TrainingConfig,
+        images: &'a [PathBuf],
+        device: &'a Device,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            config,
+            images,
+            device,
+            epoch,
+            next: 0,
+            order: crate::training::data::loader::epoch_permutation(
+                images.len(),
+                config.seed,
+                epoch,
+            ),
+        }
+    }
+}
+
+impl EpochBatchSource<PointBatch> for PointBatchSource<'_> {
+    fn batch_count(&self) -> usize {
+        self.images.len().div_ceil(self.config.batch_size)
+    }
+    fn next_batch(&mut self) -> Result<Option<PointBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl PrepareBatch<PointBatch> for PointBatchSource<'_> {
+    type Host = (TensorData, Vec<Vec<[f32; 2]>>);
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
+        if self.next >= self.order.len() {
+            return Ok(None);
+        }
+        let end = (self.next + self.config.batch_size).min(self.order.len());
+        let side = self.config.model.input_size[0];
+        let mut batches = prepare_window(
+            std::iter::repeat_n((), self.config.workers.min(end - self.next)),
+            &self.order[self.next..end],
+            self.next,
+            self.config.batch_size,
+            [3, side, side],
+            |_, position, index, pixels| {
+                let path = &self.images[index];
+                let key = SeedKey {
+                    run_seed: self.config.seed,
+                    epoch: self.epoch,
+                    logical_position: position as u64,
+                    sample_index: index as u64,
+                    rank: 0,
+                    path: &path.to_string_lossy(),
+                };
+                crate::training::data::point::prepare(path, &self.config.augmentation, key, pixels)
+                    .map(|points| (points, ()))
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        self.next = end;
+        let batch = batches.pop().expect("nonempty point batch");
+        Ok(Some((
+            TensorData::new(batch.pixels, [batch.samples.len(), 3, side, side]),
+            batch.samples,
+        )))
+    }
+    fn upload((data, points): Self::Host, device: &Device) -> Result<PointBatch, String> {
+        Ok(PointBatch {
+            images: crate::training::data::batch::rgb_tensor(
+                data,
+                device,
+                crate::training::dispatch::PixelRange::Unit,
+            ),
+            points,
+        })
+    }
 }
 
 struct HostClassificationBatch {
@@ -380,6 +465,9 @@ impl<'a> VisionSampleLoader<'a> {
         split: VisionDatasetSplit,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         match dataset.format {
+            DatasetFormat::PointDetect => {
+                Err("expected box or mask labels, found point labels".into())
+            }
             DatasetFormat::Yolo => Ok(Self::Yolo { dataset, images }),
             DatasetFormat::Coco => {
                 // Auto-batch probes may reorder samples, so never infer the split from equality.
@@ -1283,6 +1371,14 @@ fn train_inner(
         .or_else(|| request.data.clone())
         .ok_or("scratch and pretrained training require --data")?;
     let dataset = DatasetManifest::load(&dataset_path)?;
+    let transfer_point_body = model_id == ModelId::Yolo26N
+        && pretrained.is_some()
+        && dataset.format == DatasetFormat::PointDetect;
+    let model_id = if transfer_point_body {
+        ModelId::Yolo26NPoint
+    } else {
+        model_id
+    };
     let spec = if let Some(manifest) = &resume_manifest {
         if manifest.config.model.class_names != dataset.class_names {
             return Err("resume checkpoint class table differs from the resolved dataset".into());
@@ -1306,11 +1402,7 @@ fn train_inner(
             "depth estimation models are inference-only; native training is not supported".into(),
         );
     }
-    if (spec.task == crate::training::TaskKind::Classify)
-        != (dataset.format == DatasetFormat::ClassificationFolders)
-    {
-        return Err("classification models require classification folders; detector models require YOLO/COCO annotations".into());
-    }
+    validate_dataset_task(spec.task, dataset.format)?;
     let mut config = resume_manifest
         .as_ref()
         .map(|manifest| manifest.config.clone())
@@ -1563,6 +1655,45 @@ fn train_inner(
         }};
     }
     let run = match model_id {
+        ModelId::Yolo26NPoint => {
+            let mut model = crate::models::yolo26::Yolo26NPointConfig.init(&device);
+            if let Some((store, _)) = pretrained {
+                if transfer_point_body {
+                    // The detector and point graph share every P3 body path. Apply only that
+                    // subtree, leaving the new heatmap and offset projections at initialization.
+                    let mut store = store
+                        .with_regex(r"^body\.")
+                        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
+                        .allow_partial(true);
+                    let result = model.load_from(&mut store)?;
+                    if result.applied.is_empty()
+                        || result
+                            .missing
+                            .iter()
+                            .any(|(path, _)| path.starts_with("body."))
+                    {
+                        return Err(format!("incomplete detector body transfer: {result}").into());
+                    }
+                } else {
+                    model = crate::load_burnpack(model, store)?;
+                }
+            }
+            let batches =
+                |epoch| PointBatchSource::new(&config, &dataset.train_images, &device, epoch);
+            run_task(
+                model,
+                trainer,
+                batches(epoch),
+                |epoch| Ok(batches(epoch)),
+                |model| validate_point_loaded(model, &dataset, &config, &validation_device),
+                RunTaskOptions {
+                    dry_run: request.dry_run,
+                    probe_only,
+                    resume,
+                    device: &device,
+                },
+            )
+        }
         ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
         ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
         ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
@@ -2219,6 +2350,9 @@ where
 }
 
 fn validation_fitness(summary: &ValidationSummary) -> f64 {
+    if let Some(m) = &summary.point_metrics {
+        return f64::from(2. * m.precision * m.recall / (m.precision + m.recall).max(f32::EPSILON));
+    }
     if let Some(top1) = summary.top1_accuracy {
         return f64::from(top1);
     }
@@ -2342,6 +2476,8 @@ pub struct ValidationSummary {
     pub box_metrics: Option<crate::training::metrics::detection::DetectionMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mask_metrics: Option<crate::training::metrics::segmentation::SegmentationMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_metrics: Option<crate::training::metrics::point::PointMetrics>,
 }
 
 pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
@@ -2422,6 +2558,21 @@ fn validate_burnpack_inner(
     validate_resolved(config, dataset, 0, ValidationWeights::Burnpack(model))
 }
 
+fn validate_dataset_task(
+    task: crate::training::TaskKind,
+    format: DatasetFormat,
+) -> crate::Result<()> {
+    if (task == crate::training::TaskKind::PointDetect) != (format == DatasetFormat::PointDetect) {
+        return Err("yolo26n-point requires a point-detect manifest and XY labels".into());
+    }
+    if (task == crate::training::TaskKind::Classify)
+        != (format == DatasetFormat::ClassificationFolders)
+    {
+        return Err("classification models require classification folders; detector models require YOLO/COCO annotations".into());
+    }
+    Ok(())
+}
+
 fn validate_resolved(
     config: TrainingConfig,
     dataset: crate::training::data::ResolvedDataset,
@@ -2431,17 +2582,21 @@ fn validate_resolved(
     if dataset.class_names != config.model.class_names {
         return Err("validation dataset class table differs from model metadata".into());
     }
-    if (config.model.task == crate::training::TaskKind::Classify)
-        != (dataset.format == DatasetFormat::ClassificationFolders)
-    {
-        return Err("classification models require classification folders; detector models require YOLO/COCO annotations".into());
-    }
+    validate_dataset_task(config.model.task, dataset.format)?;
     if dataset.val_images.is_empty() {
         return Err("dataset manifest has no validation images".into());
     }
     let (device, adapter) = crate::default_wgpu_device();
     eprintln!("Validation adapter: {adapter}");
     let classes = config.model.num_classes;
+    if config.model.task == crate::training::TaskKind::PointDetect {
+        let model = load_validation_model(
+            crate::models::yolo26::Yolo26NPointConfig.init(&device),
+            weights,
+            &device,
+        )?;
+        return validate_point_loaded(model, &dataset, &config, &device);
+    }
     if config.model.task == crate::training::TaskKind::Detect {
         let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
         macro_rules! run_detect {
@@ -2631,6 +2786,52 @@ fn validate_resolved(
     }
 }
 
+fn validate_point_loaded(
+    model: crate::models::yolo26::Yolo26NPoint,
+    dataset: &crate::training::data::ResolvedDataset,
+    config: &TrainingConfig,
+    device: &Device,
+) -> crate::Result<ValidationSummary> {
+    let model = model.valid();
+    let mut evaluator = crate::training::metrics::point::PointEvaluator::default();
+    for path in &dataset.val_images {
+        let image = image::open(path)?;
+        let (labels, _) = crate::dataset::read_point_labels(path)?;
+        let labels: Vec<_> = labels
+            .into_iter()
+            .map(|[x, y]| {
+                [
+                    (x * f64::from(image.width())) as f32,
+                    (y * f64::from(image.height())) as f32,
+                ]
+            })
+            .collect();
+        let (geometry, input) = crate::data::LetterboxedImage::detection_tensor(
+            &image,
+            config.model.input_size[0],
+            device,
+        );
+        let points = crate::postprocess::points::decode(
+            model.forward(input),
+            &geometry,
+            config.validation.confidence,
+            config.validation.max_detections,
+        )?;
+        evaluator.update(&points, &labels);
+    }
+    Ok(ValidationSummary {
+        model: config.model.architecture,
+        split: "val".into(),
+        images: dataset.val_images.len(),
+        mean_loss: None,
+        top1_accuracy: None,
+        top5_accuracy: None,
+        box_metrics: None,
+        mask_metrics: None,
+        point_metrics: Some(evaluator.finish(config.validation.confidence)),
+    })
+}
+
 fn validate_classification_loaded<M, S>(
     model: M,
     mut batches: S,
@@ -2676,6 +2877,7 @@ where
         top1_accuracy: Some(top1 as f32 / count as f32),
         top5_accuracy: Some(top5 as f32 / count as f32),
         box_metrics: None,
+        point_metrics: None,
         mask_metrics: None,
     })
 }
@@ -2824,6 +3026,7 @@ where
         top1_accuracy: None,
         top5_accuracy: None,
         box_metrics: Some(boxes.finish()),
+        point_metrics: None,
         mask_metrics: None,
     })
 }
@@ -2998,6 +3201,7 @@ where
         top1_accuracy: None,
         top5_accuracy: None,
         box_metrics: Some(boxes.finish()),
+        point_metrics: None,
         mask_metrics: Some(mask_evaluator.finish()),
     })
 }
@@ -3113,6 +3317,7 @@ fn export_inner(
             ModelId::Yolo12M => save!(Yolo12MConfig),
             ModelId::Yolo12L => save!(Yolo12LConfig),
             ModelId::Yolo12X => save!(Yolo12XConfig),
+            ModelId::Yolo26NPoint => save!(crate::models::yolo26::Yolo26NPointConfig),
             ModelId::Yolo26N => save!(Yolo26NConfig),
             ModelId::Yolo26S => save!(Yolo26SConfig),
             ModelId::Yolo26M => save!(Yolo26MConfig),
@@ -3169,6 +3374,7 @@ where
     M: Module,
 {
     let task = match spec.task {
+        crate::training::TaskKind::PointDetect => "point-detect",
         crate::training::TaskKind::Detect => "detect",
         crate::training::TaskKind::Segment => "segment",
         crate::training::TaskKind::Semantic => "semantic",

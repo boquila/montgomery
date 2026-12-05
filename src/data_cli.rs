@@ -153,7 +153,11 @@ pub(crate) fn run(args: DataArgs) -> montgomery::Result<()> {
             false,
         ),
     };
-    if operation == Some(Conversion::Detect) && (padding != 0. || include_crowd) {
+    if matches!(
+        operation,
+        Some(Conversion::Detect | Conversion::PointDetect)
+    ) && (padding != 0. || include_crowd)
+    {
         return Err("--padding and --include-crowd apply only to --to classify".into());
     }
     if size.is_none() && (image.mode != ResizeMode::Fit || image.upscale) {

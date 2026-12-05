@@ -1002,6 +1002,9 @@ pub(crate) fn smoke_from_bytes(bytes: &[u8], model_name: &str) -> Result<String,
                     .all(|id| (*id as usize) < model.class_names().len())
                 && mask.data.iter().any(|id| *id != mask.data[0])
         }
+        Prediction::Points(points) => points.iter().all(|[x, y]| {
+            (0.0..=source_size.0 as f32).contains(x) && (0.0..=source_size.1 as f32).contains(y)
+        }),
         Prediction::Depth(map) => {
             (map.width, map.height) == source_size
                 && map.data.len() == (source_size.0 * source_size.1) as usize

@@ -9,6 +9,7 @@ fn main() -> montgomery::Result<()> {
     let prediction = model.inference(std::path::PathBuf::from(image))?;
 
     match prediction {
+        Prediction::Points(points) => println!("{points:?}"),
         Prediction::Detections(items) => println!("{} detections", items.len()),
         Prediction::Segmentations(items) => println!("{} segmented instances", items.len()),
         Prediction::Semantics(mask) => println!(

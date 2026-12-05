@@ -25,6 +25,8 @@ pub enum ExportTask {
     Semantic,
     Depth,
     Classify,
+    #[serde(rename = "point-detect")]
+    PointDetect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -556,6 +558,12 @@ impl ExportSpec {
                 "l",
                 "yolo26l-cls.yaml",
             ),
+            Yolo26NPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "n",
+                "yolo26n-point",
+            ),
             Yolo26XCls => (
                 ExportFamily::Yolo26,
                 ExportTask::Classify,
@@ -566,6 +574,18 @@ impl ExportSpec {
 
         let default_size = model_id.default_input_size();
         let outputs = match task {
+            ExportTask::PointDetect => &[
+                OutputTensorSpec {
+                    name: "heatmap",
+                    rank: 4,
+                    semantic: "stride-eight center logits",
+                },
+                OutputTensorSpec {
+                    name: "offsets",
+                    rank: 4,
+                    semantic: "XY in cell units",
+                },
+            ][..],
             ExportTask::Detect => DETECT_OUTPUTS,
             ExportTask::Segment => SEGMENT_OUTPUTS,
             ExportTask::Semantic => SEMANTIC_OUTPUTS,
@@ -573,13 +593,18 @@ impl ExportSpec {
             ExportTask::Classify => CLASSIFY_OUTPUTS,
         };
         let box_format = match (family, task) {
-            (_, ExportTask::Classify) | (_, ExportTask::Semantic) | (_, ExportTask::Depth) => None,
+            (_, ExportTask::PointDetect)
+            | (_, ExportTask::Classify)
+            | (_, ExportTask::Semantic)
+            | (_, ExportTask::Depth) => None,
             (ExportFamily::Yolo11 | ExportFamily::Yolov8 | ExportFamily::Yolo12, _) => {
                 Some(BoxFormat::Xywh)
             }
             _ => Some(BoxFormat::Xyxy),
         };
-        let graph_source = if family == ExportFamily::Yolox {
+        let graph_source = if task == ExportTask::PointDetect {
+            "montgomery"
+        } else if family == ExportFamily::Yolox {
             "yolox@0.1.1rc0"
         } else {
             "ultralytics@461196cf09175b64c9b9bd8babebf081c0540520"
@@ -601,7 +626,7 @@ impl ExportSpec {
                 1000
             } else if task == ExportTask::Semantic {
                 19
-            } else if task == ExportTask::Depth {
+            } else if matches!(task, ExportTask::Depth | ExportTask::PointDetect) {
                 1
             } else {
                 80
@@ -624,6 +649,9 @@ impl ExportSpec {
     }
 
     pub fn supports_profile(self, profile: OnnxProfile) -> bool {
+        if self.task == ExportTask::PointDetect {
+            return false;
+        }
         match profile {
             OnnxProfile::Portable => true,
             OnnxProfile::Ultralytics => self.family != ExportFamily::Yolox,

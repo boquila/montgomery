@@ -83,6 +83,9 @@ pub(crate) fn write_snapshot(
         };
     }
     match &predictor.model {
+        RuntimeModel::Yolo26NPoint(_) => {
+            return Err("point-detect supports native Burnpack export only".into());
+        }
         RuntimeModel::Yolox(model) => save!(model.as_ref()),
         RuntimeModel::Yolov3Tiny(model) => save!(model.as_ref()),
         RuntimeModel::Yolov10N(model) => save!(model.as_ref()),
@@ -295,6 +298,9 @@ pub(crate) fn write_references(
             }};
         }
         match &predictor.model {
+            RuntimeModel::Yolo26NPoint(_) => {
+                return Err("point-detect supports native Burnpack export only".into());
+            }
             RuntimeModel::Yolox(model) => {
                 let output = model.forward(input);
                 let [batch, anchors, channels] = output.dims();

@@ -247,7 +247,13 @@ pub(super) fn index(path: &Path, verify: bool, workers: usize) -> Result<Index, 
             let bytes = fs::metadata(image)
                 .map_err(|e| error(image.display(), e))?
                 .len();
+            let mut points = Vec::new();
             let (objects, missing_label, class_id) = match dataset.format {
+                DatasetFormat::PointDetect => {
+                    let (labels, missing) = annotations::read_point_labels(image)?;
+                    points = labels;
+                    (Vec::new(), missing, None)
+                }
                 DatasetFormat::Yolo => {
                     let (objects, missing) = annotations::yolo(image, dataset.class_names.len())?;
                     (objects, missing, None)
@@ -280,6 +286,7 @@ pub(super) fn index(path: &Path, verify: bool, workers: usize) -> Result<Index, 
                 size,
                 bytes,
                 objects,
+                points,
                 class_id,
                 missing_label,
             })
@@ -304,11 +311,21 @@ pub(super) fn index(path: &Path, verify: bool, workers: usize) -> Result<Index, 
                             .or_default() += 1;
                         seen_classes.insert(class);
                     } else {
-                        if record.objects.is_empty() {
+                        if !record.points.is_empty() {
+                            let n = record.points.len();
+                            summary.classes[0].labels += n;
+                            summary.labels += n;
+                            *summary.label_types.entry("point".into()).or_default() += n;
+                            seen_classes.insert(0);
+                        }
+                        if record.objects.is_empty() && record.points.is_empty() {
                             summary.background_images += 1;
                             if record.missing_label {
                                 summary.missing_label_files += 1;
-                            } else if dataset.format == DatasetFormat::Yolo {
+                            } else if matches!(
+                                dataset.format,
+                                DatasetFormat::Yolo | DatasetFormat::PointDetect
+                            ) {
                                 summary.empty_label_files += 1;
                             }
                         }
@@ -355,7 +372,9 @@ pub(super) fn index(path: &Path, verify: bool, workers: usize) -> Result<Index, 
     }
     report.unique_images = memberships.len();
     report.cross_split_images = memberships.values().filter(|s| s.len() > 1).count();
-    report.task = if dataset.format == DatasetFormat::ClassificationFolders {
+    report.task = if dataset.format == DatasetFormat::PointDetect {
+        "point-detect"
+    } else if dataset.format == DatasetFormat::ClassificationFolders {
         "classification"
     } else if report.label_types.contains_key("polygon") || report.label_types.contains_key("rle") {
         if report.label_types.contains_key("bounding-box") {

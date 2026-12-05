@@ -5,7 +5,7 @@
 //! YOLOv8 (n/s/m/l/x), and YOLO12 (n/s/m/l/x) inference paths, plus YOLO11-seg (n/s/m/l/x),
 //! YOLO26-seg (n/s/m/l/x), and YOLOv8-seg (n/s/m/l/x) instance segmentation, the
 //! YOLO26-sem (n/s/m/l/x) semantic segmentation, the YOLO26-depth (n/s/m/l/x) monocular
-//! depth estimation, and the
+//! depth estimation, the YOLO26n-point class-agnostic point detection, and the
 //! YOLO26-cls/YOLO11-cls/YOLOv8-cls (n/s/m/l/x) ImageNet-1k classification. Model inference and
 //! post-processing run from Rust, on the Flex CPU backend by default, or on the Wgpu GPU backend
 //! (Vulkan/DX12/Metal) when built with the `gpu` feature. No Python runtime or ONNX runtime is
@@ -58,14 +58,15 @@ use crate::models::yolo12::{
     Yolo12LConfig, Yolo12MConfig, Yolo12NConfig, Yolo12SConfig, Yolo12XConfig,
 };
 use crate::models::yolo26::head::MAX_DETECTIONS as YOLO26_MAX_DETECTIONS;
+use crate::models::yolo26::point::POINT_MAX_DETECTIONS;
 #[cfg(feature = "pretrained")]
 use crate::models::yolo26::{
     Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig, Yolo26ClsXConfig,
     Yolo26DepthLConfig, Yolo26DepthMConfig, Yolo26DepthNConfig, Yolo26DepthSConfig,
-    Yolo26DepthXConfig, Yolo26LConfig, Yolo26MConfig, Yolo26NConfig, Yolo26SConfig,
-    Yolo26SegLConfig, Yolo26SegMConfig, Yolo26SegNConfig, Yolo26SegSConfig, Yolo26SegXConfig,
-    Yolo26SemLConfig, Yolo26SemMConfig, Yolo26SemNConfig, Yolo26SemSConfig, Yolo26SemXConfig,
-    Yolo26XConfig,
+    Yolo26DepthXConfig, Yolo26LConfig, Yolo26MConfig, Yolo26NConfig, Yolo26NPointConfig,
+    Yolo26SConfig, Yolo26SegLConfig, Yolo26SegMConfig, Yolo26SegNConfig, Yolo26SegSConfig,
+    Yolo26SegXConfig, Yolo26SemLConfig, Yolo26SemMConfig, Yolo26SemNConfig, Yolo26SemSConfig,
+    Yolo26SemXConfig, Yolo26XConfig,
 };
 use crate::models::yolov3_tiny::Yolov3Tiny;
 #[cfg(feature = "pretrained")]
@@ -187,11 +188,13 @@ pub enum ModelId {
     Yolo26MCls,
     Yolo26LCls,
     Yolo26XCls,
+    #[serde(rename = "yolo26n-point", alias = "yolo26-n-point")]
+    Yolo26NPoint,
 }
 
 impl ModelId {
     /// Exhaustive catalog used by registries whose coverage must track every public model.
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 74] = [
         Self::YoloxNano,
         Self::YoloxTiny,
         Self::YoloxS,
@@ -265,6 +268,7 @@ impl ModelId {
         Self::Yolo26MCls,
         Self::Yolo26LCls,
         Self::Yolo26XCls,
+        Self::Yolo26NPoint,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -342,6 +346,7 @@ impl ModelId {
             Self::Yolo26MCls => "yolo26m-cls",
             Self::Yolo26LCls => "yolo26l-cls",
             Self::Yolo26XCls => "yolo26x-cls",
+            Self::Yolo26NPoint => "yolo26n-point",
         }
     }
 
@@ -436,6 +441,7 @@ impl ModelId {
             | Self::Yolo26MCls
             | Self::Yolo26LCls
             | Self::Yolo26XCls => ModelTask::Classification,
+            Self::Yolo26NPoint => ModelTask::PointDetection,
             _ => ModelTask::Detection,
         }
     }
@@ -445,7 +451,8 @@ impl ModelId {
 ///
 /// `Segmentation` is per-object instance segmentation (one boolean mask per detection);
 /// `Semantic` is dense scene segmentation (one class id per source-image pixel, no boxes);
-/// `Depth` is dense monocular depth estimation (one distance in meters per pixel, no boxes).
+/// `Depth` is dense monocular depth estimation (one distance in meters per pixel, no boxes);
+/// `PointDetection` is class-agnostic point detection (one `XY` pixel position per object).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelTask {
@@ -454,6 +461,8 @@ pub enum ModelTask {
     Semantic,
     Depth,
     Classification,
+    #[serde(rename = "point-detect")]
+    PointDetection,
 }
 
 impl fmt::Display for ModelId {
@@ -540,12 +549,13 @@ impl FromStr for ModelId {
             "yolo26m-cls" | "yolo26m_cls" => Ok(Self::Yolo26MCls),
             "yolo26l-cls" | "yolo26l_cls" => Ok(Self::Yolo26LCls),
             "yolo26x-cls" | "yolo26x_cls" => Ok(Self::Yolo26XCls),
+            "yolo26n-point" | "yolo26n_point" => Ok(Self::Yolo26NPoint),
             _ => Err(format!(
                 "unknown model '{value}'; available models: yolox-nano/tiny/s/m/l/x, \
                  yolov3-tinyu, yolov10n/s/m/b/l/x, yolo11n/s/m/l/x, yolo11n/s/m/l/x-seg, \
                  yolo11n/s/m/l/x-cls, yolov8n/s/m/l/x, yolov8n/s/m/l/x-seg, yolov8n/s/m/l/x-cls, \
                  yolo12n/s/m/l/x, yolo26n/s/m/l/x, yolo26n/s/m/l/x-seg, yolo26n/s/m/l/x-sem, \
-                 yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls"
+                 yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n-point"
             )),
         }
     }
@@ -624,6 +634,14 @@ pub struct Classification {
     pub class_id: usize,
     pub class_name: String,
     pub confidence: f32,
+}
+
+/// Internal scored peak for filtering and one-to-one validation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PointDetection {
+    x: f32,
+    y: f32,
+    confidence: f32,
 }
 
 /// A dense semantic-segmentation map for one image, in the original source-image coordinate
@@ -712,12 +730,21 @@ pub enum Prediction {
     Semantics(SemanticMask),
     Depth(DepthMap),
     Classifications(Vec<Classification>),
+    Points(Vec<[f32; 2]>),
 }
 
 impl Prediction {
     pub fn detections(&self) -> Option<&[Detection]> {
         match self {
             Self::Detections(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Detected points, for point-detection models; `None` for every other task.
+    pub fn points(&self) -> Option<&[[f32; 2]]> {
+        match self {
+            Self::Points(items) => Some(items),
             _ => None,
         }
     }
@@ -760,6 +787,7 @@ impl Prediction {
             Self::Semantics(mask) => mask.data.len(),
             Self::Depth(map) => map.data.len(),
             Self::Classifications(items) => items.len(),
+            Self::Points(items) => items.len(),
         }
     }
 
@@ -1003,9 +1031,10 @@ enum RuntimeModel {
     Yolo26ClsM(Box<crate::models::yolo26::Yolo26ClsM>),
     Yolo26ClsL(Box<crate::models::yolo26::Yolo26ClsL>),
     Yolo26ClsX(Box<crate::models::yolo26::Yolo26ClsX>),
+    Yolo26NPoint(Box<crate::models::yolo26::point::Yolo26NPoint>),
 }
 
-/// A ready-to-run detection, segmentation, depth, or classification model on a Burn device.
+/// A ready-to-run detection, segmentation, point, depth, or classification model on a Burn device.
 ///
 /// Constructors without a device argument run on the Flex CPU backend in every build. The
 /// `_on_device` variants accept an explicit device, such as the one from `default_wgpu_device()`
@@ -1101,6 +1130,9 @@ fn catalog_class_names(model_id: ModelId) -> Vec<String> {
             .collect()
     } else if model_id.as_str().ends_with("-depth") {
         vec!["depth".to_owned()]
+    } else if model_id.as_str().ends_with("-point") {
+        // Point detection is class-agnostic; the name only satisfies the artifact class table.
+        vec!["point".to_owned()]
     } else {
         COCO_CLASSES.iter().map(|name| (*name).to_owned()).collect()
     }
@@ -1416,6 +1448,9 @@ fn run_model_loader(
         ModelId::Yolo26MCls => Box::new(prepared!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
         ModelId::Yolo26LCls => Box::new(prepared!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
         ModelId::Yolo26XCls => Box::new(prepared!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
+        ModelId::Yolo26NPoint => {
+            Box::new(prepared!(Yolo26NPointConfig, RuntimeModel::Yolo26NPoint))
+        }
     };
     // Native targets build and load on a dedicated large-stack worker; wasm32 is single-threaded
     // and runs on the calling stack.
@@ -2353,6 +2388,9 @@ impl Predictor {
         let input_size = metadata
             .input_size
             .unwrap_or_else(|| catalog_input_size(model_id));
+        if model_id == ModelId::Yolo26NPoint && class_names.len() != 1 {
+            return Err("point-detect Burnpack must declare one class".into());
+        }
         let model = run_model_loader(model_id, class_names.len(), store, device.clone(), mode)?;
         Ok(Self {
             #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
@@ -2539,11 +2577,34 @@ impl Predictor {
             ModelTask::Semantic => Ok(Prediction::Semantics(
                 self.predict_semantic(image.as_ref())?,
             )),
+            ModelTask::PointDetection => {
+                Ok(Prediction::Points(self.predict_points(image.as_ref())?))
+            }
             ModelTask::Depth => Ok(Prediction::Depth(self.predict_depth(image.as_ref())?)),
             ModelTask::Classification => Ok(Prediction::Classifications(
                 self.predict_classification(image.as_ref())?,
             )),
         }
+    }
+
+    /// Detect class-agnostic centers in source-image XY pixels, in descending confidence order.
+    pub fn predict_points(&self, image: &DynamicImage) -> Result<Vec<[f32; 2]>> {
+        let RuntimeModel::Yolo26NPoint(model) = &self.model else {
+            return Err(format!("{} requires a point-detect model", self.model_id).into());
+        };
+        if image.width() == 0 || image.height() == 0 {
+            return Err("point prediction requires a nonempty image".into());
+        }
+        let (geometry, input) = self.detection_input(image);
+        Ok(postprocess::points::decode(
+            model.forward(input),
+            &geometry,
+            self.options.confidence,
+            POINT_MAX_DETECTIONS,
+        )?
+        .into_iter()
+        .map(|p| [p.x, p.y])
+        .collect())
     }
 
     /// Run object detection on an already-decoded image.
@@ -3099,6 +3160,14 @@ pub fn pack_weights_to(
                 ModelId::Yolo26MCls => pack_variant!(Yolo26ClsMConfig),
                 ModelId::Yolo26LCls => pack_variant!(Yolo26ClsLConfig),
                 ModelId::Yolo26XCls => pack_variant!(Yolo26ClsXConfig),
+                // A point model is trained natively; it has no upstream checkpoint to pack.
+                ModelId::Yolo26NPoint => {
+                    return Err(
+                        "yolo26n-point has no upstream checkpoint; train it with montgomery \
+                         train --architecture yolo26n-point and use the run's exported .bpk"
+                            .into(),
+                    );
+                }
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })?;

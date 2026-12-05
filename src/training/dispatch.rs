@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum LossFamily {
     YoloxSimOta,
+    PointHeatmap,
     TalDfl,
     TalDflSegment,
     Yolov10DualDfl,
@@ -79,6 +80,12 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
             loss: LossFamily::YoloxSimOta,
             levels: 3,
             reg_max: 1,
+            end_to_end: false,
+        },
+        Yolo26NPoint => TrainingRecipe {
+            loss: LossFamily::PointHeatmap,
+            levels: 1,
+            reg_max: 0,
             end_to_end: false,
         },
         Yolov3TinyU => TrainingRecipe {
@@ -155,6 +162,18 @@ fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<GroundTruth>], Stri
         return Err("host target batch size differs from image batch".into());
     }
     Ok(&batch.targets)
+}
+
+impl TrainableTask for crate::models::yolo26::Yolo26NPoint {
+    type Batch = crate::training::data::point::PointBatch;
+
+    fn forward_loss(
+        &self,
+        batch: &Self::Batch,
+        _: LossContext,
+    ) -> Result<crate::training::loss::common::LossOutput, String> {
+        crate::training::loss::point::point_loss(self.forward(batch.images.clone()), &batch.points)
+    }
 }
 
 impl TrainableTask for Yolox {

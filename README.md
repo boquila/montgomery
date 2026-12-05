@@ -41,6 +41,7 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO11 | `n, s, m, l, x` | Detect, segment, classify |
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify |
+| YOLO26 point | `yolo26n-point` | Class-agnostic point detection (experimental) |
 
 ## Rust API
 
@@ -70,6 +71,10 @@ Benchmark cold-start and steady-state inference without loading an image:
 ```console
 montgomery bench --device gpu --model best.bpk
 ```
+
+A trained `yolo26n-point.bpk` returns an array of `[x, y]` centers in original-image pixels.
+Use `Predictor::predict_points` in Rust or `predict --json` on the command line.
+Training can initialize from a YOLO26n detector Burnpack. [Point detection workflow and release checks](docs/POINT_DETECT_PLAN.md)
 
 ## Datasets
 

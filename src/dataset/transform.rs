@@ -22,6 +22,8 @@ pub enum Conversion {
     /// Replace polygons/masks with their bounding boxes; retain background images.
     #[value(alias = "detection", alias = "bbox")]
     Detect,
+    /// Copy YOLO box centers into class-agnostic XY labels and retain backgrounds.
+    PointDetect,
     /// Write one class-folder crop per object; background images produce no crops.
     #[value(alias = "classification", alias = "cls")]
     Classify,
@@ -118,12 +120,12 @@ pub fn convert(
     to: Conversion,
     options: &TransformOptions,
 ) -> Result<TransformReport, DatasetError> {
-    if to == Conversion::Detect && options.size.is_some() {
+    if to != Conversion::Classify && options.size.is_some() {
         return Err(DatasetError::new(
             "--imgsz applies to classification crops; use data resize for detection images",
         ));
     }
-    if to == Conversion::Detect
+    if to != Conversion::Classify
         && (options.padding != 0.
             || options.include_crowd
             || options.mode != ResizeMode::Fit
@@ -309,6 +311,23 @@ fn run(
             path.display()
         )));
     }
+    let point_input = index.dataset.format == DatasetFormat::PointDetect;
+    let point_output = point_input || conversion == Some(Conversion::PointDetect);
+    if point_input && conversion.is_some() {
+        return Err(DatasetError::new("point labels support resizing only"));
+    }
+    if conversion == Some(Conversion::PointDetect)
+        && (index.dataset.format != DatasetFormat::Yolo
+            || index
+                .records
+                .iter()
+                .flat_map(|r| &r.objects)
+                .any(|o| o.box_center.is_none()))
+    {
+        return Err(DatasetError::new(
+            "point-detect conversion requires YOLO box labels",
+        ));
+    }
     let classify = conversion == Some(Conversion::Classify);
     let classification = classify || index.dataset.format == DatasetFormat::ClassificationFolders;
     if conversion.is_some() && index.dataset.format == DatasetFormat::ClassificationFolders {
@@ -329,6 +348,7 @@ fn run(
     }
     let operation = match conversion {
         Some(Conversion::Detect) => "detect",
+        Some(Conversion::PointDetect) => "point-detect",
         Some(Conversion::Classify) => "classify",
         None => "resize",
     };
@@ -391,7 +411,7 @@ fn run(
         report.output_labels += if classify || classification {
             count
         } else {
-            record.objects.len()
+            record.objects.len() + record.points.len()
         };
     }
     if per_split.get("train").copied().unwrap_or(0) == 0 {
@@ -494,11 +514,19 @@ fn run(
         "yolo"
     };
     let mut manifest = serde_yaml::Mapping::new();
+    if point_output {
+        manifest.insert("task".into(), "point-detect".into());
+    }
     manifest.insert("path".into(), ".".into());
     manifest.insert("format".into(), format.into());
     manifest.insert(
         "names".into(),
-        serde_yaml::to_value(&index.dataset.class_names).map_err(|e| error("names", e))?,
+        if conversion == Some(Conversion::PointDetect) {
+            serde_yaml::to_value(["point"])
+        } else {
+            serde_yaml::to_value(&index.dataset.class_names)
+        }
+        .map_err(|e| error("names", e))?,
     );
     for (split, count) in per_split {
         if count == 0 {
@@ -579,7 +607,10 @@ fn transform_record(
         }
         return Ok(output);
     }
-    let copied = conversion == Some(Conversion::Detect);
+    let copied = matches!(
+        conversion,
+        Some(Conversion::Detect | Conversion::PointDetect)
+    );
     let name = filename(record, id, copied);
     let relative = if let Some(class) = record.class_id {
         PathBuf::from(record.split)
@@ -629,7 +660,16 @@ fn transform_record(
     } else if record.class_id.is_none() {
         let mut labels = String::new();
         use std::fmt::Write;
+        for point in &record.points {
+            let [x, y] = geometry.point(*point);
+            let _ = writeln!(labels, "{x} {y}");
+        }
         for object in &record.objects {
+            if conversion == Some(Conversion::PointDetect) {
+                let [x, y] = object.box_center.expect("validated box input");
+                let _ = writeln!(labels, "{x} {y}");
+                continue;
+            }
             let _ = write!(labels, "{}", object.class_id);
             if !copied && let Some(points) = &object.polygon {
                 for point in points {
@@ -794,7 +834,10 @@ fn validate_override(index: &Index) -> Result<(), DatasetError> {
             "--override requires all source images and annotations inside the dataset root; use --out-dir for datasets referencing external files",
         ));
     }
-    if index.dataset.format == DatasetFormat::Yolo {
+    if matches!(
+        index.dataset.format,
+        DatasetFormat::Yolo | DatasetFormat::PointDetect
+    ) {
         for record in &index.records {
             let label = super::manifest::yolo_label_path(&record.image);
             if label.exists()

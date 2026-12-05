@@ -29,6 +29,7 @@ fn recommended_worker_count(logical_cpus: usize) -> usize {
 #[serde(rename_all = "kebab-case")]
 pub enum TaskKind {
     Detect,
+    PointDetect,
     Segment,
     Semantic,
     Depth,
@@ -47,6 +48,7 @@ impl TaskKind {
             Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls | Yolov8NCls
             | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls | Yolo26SCls
             | Yolo26MCls | Yolo26LCls | Yolo26XCls => Self::Classify,
+            Yolo26NPoint => Self::PointDetect,
             _ => Self::Detect,
         }
     }
@@ -84,6 +86,9 @@ impl ModelSpec {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.task != TaskKind::for_model(self.architecture) {
             return Err(ConfigError::new("model suffix and task disagree"));
+        }
+        if self.task == TaskKind::PointDetect && self.num_classes != 1 {
+            return Err(ConfigError::new("point-detect requires one class"));
         }
         if self.num_classes == 0 {
             return Err(ConfigError::new("num_classes must be greater than zero"));
@@ -193,6 +198,7 @@ impl TrainingConfig {
     pub fn yolox(model: ModelSpec, data: PathBuf, run_root: PathBuf) -> Self {
         let imgsz = model.input_size[0];
         let batch_size = 8;
+        let task = model.task;
         Self {
             model,
             data,
@@ -215,10 +221,17 @@ impl TrainingConfig {
             validation_interval: 1,
             checkpoint_interval: 10,
             patience: 50,
-            validation: ValidationConfig::default(),
+            validation: if task == TaskKind::PointDetect {
+                ValidationConfig {
+                    confidence: 0.25,
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            },
             augmentation: AugmentationConfig {
                 imgsz,
-                ..AugmentationConfig::default()
+                ..AugmentationConfig::for_task(task)
             },
         }
     }

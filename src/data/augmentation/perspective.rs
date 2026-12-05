@@ -84,7 +84,7 @@ pub fn matrix(input: [usize; 2], p: PerspectiveParams) -> [[f32; 3]; 3] {
     mat_mul(t, mat_mul(s, mat_mul(r, mat_mul(pe, c))))
 }
 
-fn point(m: [[f32; 3]; 3], p: [f32; 2], divide: bool) -> Option<[f32; 2]> {
+pub(crate) fn point(m: [[f32; 3]; 3], p: [f32; 2], divide: bool) -> Option<[f32; 2]> {
     let x = m[0][0] * p[0] + m[0][1] * p[1] + m[0][2];
     let y = m[1][0] * p[0] + m[1][1] * p[1] + m[1][2];
     let z = m[2][0] * p[0] + m[2][1] * p[1] + m[2][2];

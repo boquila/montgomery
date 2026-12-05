@@ -72,6 +72,7 @@ fn main() -> montgomery::Result<()> {
             if pass == 0 {
                 let count = match &prediction {
                     Prediction::Classifications(items) => items.len(),
+                    Prediction::Points(points) => points.len(),
                     Prediction::Detections(items) => items.len(),
                     Prediction::Segmentations(items) => {
                         for item in items {

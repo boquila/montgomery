@@ -70,7 +70,10 @@ impl RunDirectory {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let task = format!("{:?}", config.model.task).to_ascii_lowercase();
+        let task = match config.model.task {
+            crate::training::TaskKind::PointDetect => "point-detect".to_owned(),
+            task => format!("{task:?}").to_ascii_lowercase(),
+        };
         let task_root = config.run_root.join(task);
         fs::create_dir_all(&task_root)?;
         let root = task_root.join(format!(

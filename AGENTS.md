@@ -127,6 +127,14 @@ YOLO12 attention checkpoints include the positional-convolution bias. Scale-spec
 choices are explicit for YOLOv10, YOLO12, and YOLO26 and must not be reduced to blind width/depth
 rescaling. Golden tensor tests are the authority for these quirks.
 
+## Point detection
+
+- Experimental `yolo26n-point` uses YOLO26n layers 0 through 16 and a stride-8 P3 heatmap
+  with two cell offsets. Labels contain normalized XY pairs. Scores are internal, and
+  `predict_points()` returns continuous source-pixel XY pairs. Validation matches within 8 px.
+- A `point-detect` manifest with `train --model yolo26n.bpk` initializes the shared P3 body
+  from detector weights. Full-precision resume and trained Burnpack export use the shared trainer.
+
 ## Segmentation and classification
 
 - Segmentation mask coefficients are 32 raw values per anchor. Carry them through the family's

@@ -16,6 +16,8 @@ pub mod classification;
 pub mod depth;
 pub mod head;
 pub mod model;
+pub mod point;
+pub use point::{Yolo26NPoint, Yolo26NPointConfig};
 pub mod segmentation;
 pub mod semantic;
 pub mod weights;

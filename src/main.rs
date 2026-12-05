@@ -149,7 +149,7 @@ struct TrainArgs {
     /// Initialize a new model architecture from scratch.
     #[arg(long)]
     architecture: Option<ModelId>,
-    /// Initialize from a pretrained Montgomery .bpk model; its architecture is read from metadata.
+    /// Initialize from a pretrained Montgomery .bpk. With a point-detect manifest, yolo26n.bpk initializes the point model body.
     #[arg(long, value_name = "MODEL.bpk")]
     model: Option<PathBuf>,
     /// Resume a full native training checkpoint; its model and dataset configuration are retained.
@@ -185,7 +185,7 @@ struct TrainArgs {
     /// Run data -> forward -> loss -> backward without mutating model or optimizer state.
     #[arg(long)]
     dry_run: bool,
-    /// Confidence floor used for AP validation (low by default to preserve the PR curve).
+    /// Validation confidence floor (0.25 for point detection, 0.001 for box or mask AP).
     #[arg(long)]
     val_confidence: Option<f32>,
     /// Class-aware NMS IoU used by classic detector/segment validation.
@@ -737,6 +737,19 @@ fn main() -> montgomery::Result<ExitCode> {
             };
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else if let Some(metrics) = &summary.point_metrics {
+                let median = metrics
+                    .median_distance_px
+                    .map_or_else(|| "n/a".into(), |d| format!("{d:.2} px"));
+                println!(
+                    "{} images, radius {} px, confidence {}, precision {:.2}%, recall {:.2}%, median distance {}",
+                    summary.images,
+                    metrics.radius_px,
+                    metrics.confidence,
+                    metrics.precision * 100.,
+                    metrics.recall * 100.,
+                    median
+                );
             } else if let (Some(box_metrics), Some(mask_metrics)) =
                 (&summary.box_metrics, &summary.mask_metrics)
             {
@@ -1145,6 +1158,7 @@ impl Report<'_> {
         result: &Prediction,
     ) -> montgomery::Result<()> {
         match result {
+            Prediction::Points(points) => report_points(self, image, output, points),
             Prediction::Detections(items) => report_detections(self, image, output, items),
             Prediction::Segmentations(items) => report_segmentations(self, image, output, items),
             Prediction::Semantics(mask) => report_semantic(self, image, output, classes, mask),
@@ -1152,6 +1166,39 @@ impl Report<'_> {
             Prediction::Classifications(items) => report_classifications(self, size, items),
         }
     }
+}
+
+fn report_points(
+    report: &Report<'_>,
+    image: &image::DynamicImage,
+    output: &Path,
+    points: &[[f32; 2]],
+) -> montgomery::Result<()> {
+    if report.json {
+        report.print_json(&points)?;
+    } else if points.is_empty() {
+        println!("No points detected.");
+    } else {
+        for [x, y] in points {
+            println!("{x:.2} {y:.2}");
+        }
+    }
+    let mut annotated = image.to_rgb8();
+    let w = i64::from(annotated.width());
+    let h = i64::from(annotated.height());
+    for &[x, y] in points {
+        let x = (x.round() as i64).min(w - 1);
+        let y = (y.round() as i64).min(h - 1);
+        for delta in -3..=3 {
+            for (px, py) in [(x + delta, y), (x, y + delta)] {
+                if (0..w).contains(&px) && (0..h).contains(&py) {
+                    annotated.put_pixel(px as u32, py as u32, image::Rgb([255, 64, 32]));
+                }
+            }
+        }
+    }
+    annotated.save(output)?;
+    Ok(())
 }
 
 fn report_detections(
