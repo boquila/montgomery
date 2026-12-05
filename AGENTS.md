@@ -63,8 +63,8 @@ Python/PyTorch is conversion- and development-time only; normal inference is Rus
 
 ## Verification
 
-Keep local checks light; CI runs the full set on every pull request. Don't run the whole CI matrix
-locally unless the user asks. Before handing off a change, run:
+CI runs the full set on pull requests that change files under `src/`. Keep local checks light.
+Don't run the whole CI matrix locally unless the user asks. Before handing off a change, run:
 
 ```console
 cargo fmt --check
