@@ -515,6 +515,17 @@ fn cli_help_exposes_the_supported_workflows_and_coordinate_contract() {
 }
 
 #[test]
+fn check_gpu_exits_with_failure_when_unavailable() {
+    let output = Command::new(env!("CARGO_BIN_EXE_montgomery"))
+        .arg("check-gpu")
+        .env("CUBECL_WGPU_MAX_TASKS", "invalid")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("GPU unavailable"));
+}
+
+#[test]
 fn cli_export_requires_a_supported_format_before_loading_the_model() {
     let output = montgomery(&["export", "--model", "missing.bpk"]);
     assert!(!output.status.success());
