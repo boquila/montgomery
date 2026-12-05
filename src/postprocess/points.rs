@@ -1,7 +1,5 @@
 use crate::{
-    PointDetection, PointTiling, Result,
-    data::LetterboxedImage,
-    models::yolo26::point::{POINT_STRIDE, PointOutput},
+    PointDetection, PointTiling, Result, data::LetterboxedImage, models::point::PointOutput,
 };
 use burn::tensor::activation::sigmoid;
 
@@ -15,23 +13,22 @@ pub(crate) fn decode(
     if w == 0 || h == 0 || [batch, channels] != [1, 1] || output.offsets.dims() != [1, 2, h, w] {
         return Err("invalid point head output shape".into());
     }
+    let stride = output.stride.pixels();
     let scores: Vec<f32> = sigmoid(output.heatmap)
         .into_data()
         .convert::<f32>()
         .try_into_vec()?;
     let offsets: Vec<f32> = output.offsets.into_data().convert::<f32>().try_into_vec()?;
-    let [left, top, content_w, content_h] =
-        crate::source_crop(geometry, [w * POINT_STRIDE, h * POINT_STRIDE]);
+    let [left, top, content_w, content_h] = crate::source_crop(geometry, [w * stride, h * stride]);
     let (sw, sh) = geometry.source_dimensions();
     let mut candidates = vec![None; w * h];
     for (i, &score) in scores.iter().enumerate() {
         if !score.is_finite() || score < confidence {
             continue;
         }
-        let x = (((i % w) as f32 + offsets[i]) * POINT_STRIDE as f32 - left as f32)
-            / content_w as f32
+        let x = (((i % w) as f32 + offsets[i]) * stride as f32 - left as f32) / content_w as f32
             * sw as f32;
-        let y = (((i / w) as f32 + offsets[w * h + i]) * POINT_STRIDE as f32 - top as f32)
+        let y = (((i / w) as f32 + offsets[w * h + i]) * stride as f32 - top as f32)
             / content_h as f32
             * sh as f32;
         if (0.0..=sw as f32).contains(&x) && (0.0..=sh as f32).contains(&y) {
@@ -188,6 +185,33 @@ mod tests {
     }
 
     #[test]
+    fn stride_controls_xy_offsets_on_a_rectangular_letterbox() {
+        let device = Device::flex();
+        let image = image::DynamicImage::new_rgb8(128, 32);
+        let geometry = LetterboxedImage::ultralytics(&image, 64, 32);
+        // Pixel (21, 19) on the 64 x 32 canvas maps to (42, 22) in the source.
+        for pixels in [1, 2, 4, 8, 16] {
+            let stride = crate::PointStride::new(pixels).unwrap();
+            let n = stride.pixels();
+            let (h, w) = (32 / n, 64 / n);
+            let i = (19 / n) * w + 21 / n;
+            let mut logits = vec![-20.; h * w];
+            logits[i] = 8.;
+            let mut offsets = vec![0.; 2 * h * w];
+            offsets[i] = (21 % n) as f32 / n as f32;
+            offsets[h * w + i] = (19 % n) as f32 / n as f32;
+            let output = PointOutput {
+                stride,
+                heatmap: Tensor::from_data(TensorData::new(logits, [1, 1, h, w]), &device),
+                offsets: Tensor::from_data(TensorData::new(offsets, [1, 2, h, w]), &device),
+            };
+            let peaks = decode(output, &geometry, 0.5, 300).unwrap();
+            assert_eq!(peaks.len(), 1);
+            assert_eq!([peaks[0].x, peaks[0].y], [42., 22.]);
+        }
+    }
+
+    #[test]
     fn padding_adjacent_peaks_and_cell_offsets() {
         let device = Device::flex();
         // 64 x 16 content centered vertically on a 64 x 32 rectangular canvas.
@@ -199,6 +223,7 @@ mod tests {
         logits[10] = 6.;
         logits[21] = 7.;
         let output = || PointOutput {
+            stride: Default::default(),
             heatmap: Tensor::from_data(TensorData::new(logits.clone(), [1, 1, 4, 8]), &device),
             offsets: Tensor::full([1, 2, 4, 8], 0.5, &device),
         };

@@ -166,7 +166,7 @@ fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<GroundTruth>], Stri
     Ok(&batch.targets)
 }
 
-impl<M: burn::module::Module + crate::models::yolo26::point::PointForward> TrainableTask for M {
+impl<M: burn::module::Module + crate::models::point::PointForward> TrainableTask for M {
     type Batch = crate::training::data::point::PointBatch;
 
     fn forward_loss(

@@ -83,7 +83,7 @@ pub(crate) fn write_snapshot(
         };
     }
     match &predictor.model {
-        RuntimeModel::Yolo26Point(_) => {
+        RuntimeModel::PointDetection(_) => {
             return Err("point-detect supports native Burnpack export only".into());
         }
         RuntimeModel::Yolox(model) => save!(model.as_ref()),
@@ -298,7 +298,7 @@ pub(crate) fn write_references(
             }};
         }
         match &predictor.model {
-            RuntimeModel::Yolo26Point(_) => {
+            RuntimeModel::PointDetection(_) => {
                 return Err("point-detect supports native Burnpack export only".into());
             }
             RuntimeModel::Yolox(model) => {

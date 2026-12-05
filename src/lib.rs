@@ -47,6 +47,8 @@ use std::{
 #[cfg(feature = "pretrained")]
 use crate::data::IMAGENET_CLASSES;
 use crate::data::{LetterboxedImage, classify_transform};
+use crate::models::point::POINT_MAX_DETECTIONS;
+pub use crate::models::point::PointStride;
 #[cfg(feature = "pretrained")]
 use crate::models::yolo11::{
     Yolo11ClsLConfig, Yolo11ClsMConfig, Yolo11ClsNConfig, Yolo11ClsSConfig, Yolo11ClsXConfig,
@@ -58,7 +60,6 @@ use crate::models::yolo12::{
     Yolo12LConfig, Yolo12MConfig, Yolo12NConfig, Yolo12SConfig, Yolo12XConfig,
 };
 use crate::models::yolo26::head::MAX_DETECTIONS as YOLO26_MAX_DETECTIONS;
-use crate::models::yolo26::point::POINT_MAX_DETECTIONS;
 #[cfg(feature = "pretrained")]
 use crate::models::yolo26::{
     Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig, Yolo26ClsXConfig,
@@ -1063,7 +1064,7 @@ enum RuntimeModel {
     Yolo26ClsM(Box<crate::models::yolo26::Yolo26ClsM>),
     Yolo26ClsL(Box<crate::models::yolo26::Yolo26ClsL>),
     Yolo26ClsX(Box<crate::models::yolo26::Yolo26ClsX>),
-    Yolo26Point(Box<dyn crate::models::yolo26::point::PointForward>),
+    PointDetection(Box<dyn crate::models::point::PointForward>),
 }
 
 /// A ready-to-run detection, segmentation, point, depth, or classification model on a Burn device.
@@ -1150,23 +1151,20 @@ impl ModelId {
 
 #[cfg(feature = "pretrained")]
 fn catalog_class_names(model_id: ModelId) -> Vec<String> {
-    if model_id.as_str().ends_with("-cls") {
-        IMAGENET_CLASSES
+    match model_id.task() {
+        ModelTask::Classification => IMAGENET_CLASSES
             .iter()
             .map(|name| (*name).to_owned())
-            .collect()
-    } else if model_id.as_str().ends_with("-sem") {
-        CITYSCAPES_CLASSES
+            .collect(),
+        ModelTask::Semantic => CITYSCAPES_CLASSES
             .iter()
             .map(|name| (*name).to_owned())
-            .collect()
-    } else if model_id.as_str().ends_with("-depth") {
-        vec!["depth".to_owned()]
-    } else if model_id.as_str().ends_with("-point") {
-        // Point detection is class-agnostic; the name only satisfies the artifact class table.
-        vec!["point".to_owned()]
-    } else {
-        COCO_CLASSES.iter().map(|name| (*name).to_owned()).collect()
+            .collect(),
+        ModelTask::Depth => vec!["depth".to_owned()],
+        ModelTask::PointDetection => vec!["point".to_owned()],
+        ModelTask::Detection | ModelTask::Segmentation => {
+            COCO_CLASSES.iter().map(|name| (*name).to_owned()).collect()
+        }
     }
 }
 
@@ -1177,6 +1175,7 @@ fn catalog_input_size(model_id: ModelId) -> usize {
 
 #[cfg(feature = "pretrained")]
 struct ArtifactMetadata {
+    point_stride: Option<PointStride>,
     model_id: Option<ModelId>,
     class_names: Option<Vec<String>>,
     input_size: Option<usize>,
@@ -1266,7 +1265,12 @@ fn parse_artifact_metadata(metadata_bytes: &[u8]) -> Result<ArtifactMetadata> {
         })
         .transpose()?;
 
+    let point_stride = metadata
+        .get("montgomery.point-stride")
+        .map(|s| s.parse::<PointStride>())
+        .transpose()?;
     Ok(ArtifactMetadata {
+        point_stride,
         model_id,
         class_names,
         input_size,
@@ -1362,6 +1366,7 @@ fn apply_burnpack<M: burn::module::Module>(
 #[cfg(feature = "pretrained")]
 fn run_model_loader(
     model_id: ModelId,
+    point_stride: PointStride,
     num_classes: usize,
     factory: StoreFactory,
     device: Device,
@@ -1371,10 +1376,16 @@ fn run_model_loader(
 
     macro_rules! prepared {
         ($config:ty, $variant:path) => {
-            move |device: &Device| -> Result<RuntimeModel> {
-                let model = <$config>::default().init_with_classes(num_classes, device);
+            prepared!(@init $variant, |device| <$config>::default().init_with_classes(num_classes, device))
+        };
+        (point $config:ident) => {
+            prepared!(@init RuntimeModel::PointDetection, |device| $config.init_with_stride(point_stride, device))
+        };
+        (@init $variant:path, |$device:ident| $init:expr) => {
+            move |$device: &Device| -> Result<RuntimeModel> {
+                let model = $init;
                 let model = if mode == LoadMode::Inference {
-                    inference_burnpack::load(model, factory(), device, |model| {
+                    inference_burnpack::load(model, factory(), $device, |model| {
                         model.prepare_for_inference(model_id.into())
                     })?
                 } else {
@@ -1480,11 +1491,11 @@ fn run_model_loader(
         ModelId::Yolo26MCls => Box::new(prepared!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
         ModelId::Yolo26LCls => Box::new(prepared!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
         ModelId::Yolo26XCls => Box::new(prepared!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
-        ModelId::Yolo26NPoint => Box::new(prepared!(Yolo26NPointConfig, RuntimeModel::Yolo26Point)),
-        ModelId::Yolo26SPoint => Box::new(prepared!(Yolo26SPointConfig, RuntimeModel::Yolo26Point)),
-        ModelId::Yolo26MPoint => Box::new(prepared!(Yolo26MPointConfig, RuntimeModel::Yolo26Point)),
-        ModelId::Yolo26LPoint => Box::new(prepared!(Yolo26LPointConfig, RuntimeModel::Yolo26Point)),
-        ModelId::Yolo26XPoint => Box::new(prepared!(Yolo26XPointConfig, RuntimeModel::Yolo26Point)),
+        ModelId::Yolo26NPoint => Box::new(prepared!(point Yolo26NPointConfig)),
+        ModelId::Yolo26SPoint => Box::new(prepared!(point Yolo26SPointConfig)),
+        ModelId::Yolo26MPoint => Box::new(prepared!(point Yolo26MPointConfig)),
+        ModelId::Yolo26LPoint => Box::new(prepared!(point Yolo26LPointConfig)),
+        ModelId::Yolo26XPoint => Box::new(prepared!(point Yolo26XPointConfig)),
     };
     // Native targets build and load on a dedicated large-stack worker; wasm32 is single-threaded
     // and runs on the calling stack.
@@ -2425,7 +2436,17 @@ impl Predictor {
         if model_id.task() == ModelTask::PointDetection && class_names.len() != 1 {
             return Err("point-detect Burnpack must declare one class".into());
         }
-        let model = run_model_loader(model_id, class_names.len(), store, device.clone(), mode)?;
+        if metadata.point_stride.is_some() && model_id.task() != ModelTask::PointDetection {
+            return Err("point-stride metadata requires a point-detection model".into());
+        }
+        let model = run_model_loader(
+            model_id,
+            metadata.point_stride.unwrap_or_default(),
+            class_names.len(),
+            store,
+            device.clone(),
+            mode,
+        )?;
         Ok(Self {
             #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
             dense_graphs: None,
@@ -2528,6 +2549,14 @@ impl Predictor {
         }
         metadata.model_id = Some(model_id);
         Self::load_from_metadata(checkpoint, device, options, metadata)
+    }
+
+    /// Number of input pixels between heatmap cells for a loaded point detector.
+    pub fn point_stride(&self) -> Option<PointStride> {
+        match &self.model {
+            RuntimeModel::PointDetection(model) => Some(model.point_stride()),
+            _ => None,
+        }
     }
 
     /// The stable catalog identifier for the loaded model.
@@ -2651,7 +2680,7 @@ impl Predictor {
     }
 
     fn scored_points(&self, image: &DynamicImage) -> Result<Vec<PointDetection>> {
-        let RuntimeModel::Yolo26Point(model) = &self.model else {
+        let RuntimeModel::PointDetection(model) = &self.model else {
             return Err(format!("{} requires a point-detect model", self.model_id).into());
         };
         if image.width() == 0 || image.height() == 0 {
@@ -3844,6 +3873,44 @@ pub const COCO_CLASSES: [&str; 80] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "pretrained")]
+    #[test]
+    fn point_burnpack_restores_the_trained_grid() {
+        use burn_store::{BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot};
+
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let device = Device::flex();
+                for (metadata, pixels) in [(None, 8), (Some("2"), 2)] {
+                    let stride = PointStride::new(pixels).unwrap();
+                    let model = Yolo26NPointConfig.init_with_stride(stride, &device);
+                    let mut store = BurnpackStore::from_bytes(None)
+                        .metadata("montgomery.model", "yolo26n-point")
+                        .with_to_adapter(HalfPrecisionAdapter::new());
+                    if let Some(value) = metadata {
+                        store = store.metadata("montgomery.point-stride", value);
+                    }
+                    model.save_into(&mut store).unwrap();
+                    let predictor =
+                        Predictor::new_from_bytes(&store.get_bytes().unwrap()[..]).unwrap();
+                    assert_eq!(predictor.task(), ModelTask::PointDetection);
+                    assert_eq!(predictor.point_stride(), Some(stride));
+                    let RuntimeModel::PointDetection(model) = predictor.model else {
+                        unreachable!()
+                    };
+                    let out = model.forward_points(Tensor::zeros([1, 3, 32, 64], &device));
+                    assert_eq!(
+                        out.heatmap.dims(),
+                        [1, 1, 32 / stride.pixels(), 64 / stride.pixels()]
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn image_tensor_uses_only_visible_rgb_pixels() {

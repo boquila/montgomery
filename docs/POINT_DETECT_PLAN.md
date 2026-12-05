@@ -1,4 +1,4 @@
-# YOLO26 point-detect implementation plan
+# Point detection implementation plan
 
 Add `point-detect` as a native training and prediction task. Start with `yolo26n-point`.
 Each object contributes one XY training target. The public prediction is a list of floating-point
@@ -64,18 +64,43 @@ montgomery export-checkpoint --checkpoint <run>/checkpoints/best --output yolo26
 montgomery predict --model yolo26n-point.bpk --source held-out.jpg --json
 ```
 
-Use a native `task: point-detect` dataset directly with `train`. The conversion command above is
-only for an existing box dataset. Each of `yolo26n-point`, `yolo26s-point`, `yolo26m-point`,
+A native `task: point-detect` dataset selects the point head for the requested YOLO26 scale.
+Use `--architecture yolo26m` to train from scratch or `--model yolo26m.bpk` to transfer the detector body.
+The conversion command above is only for an existing box dataset. Each of `yolo26n-point`, `yolo26s-point`, `yolo26m-point`,
 `yolo26l-point`, and `yolo26x-point` supports scratch training, initialization from a matching
 YOLO26 detector Burnpack, fine-tuning a point Burnpack, resume, and export. The detector loads
 all shared layers through P3. The point tower starts fresh. A completed run writes
 `exports/best.bpk` and `exports/last.bpk`.
 
-All five heads have output stride 8. Their P3 widths are 64, 128, 256, 256, and 384 channels
-respectively. M, L, and X use their detector's larger C3k backbone blocks. Choosing L or X
-changes capacity, while training crop size and input resolution control how many grid cells
-separate nearby targets. For large images, assign source images to splits before cropping.
-Train on patches that preserve the desired target scale and retain background patches.
+All five scales accept `train --point-stride 1|2|4|8|16`. The stride is measured in
+model-input pixels. For a square 512 px input, the native heatmap and both offset channels
+have the following spatial dimensions.
+
+| Point stride | Output grid |
+| ---: | ---: |
+| 1 | 512 x 512 |
+| 2 | 256 x 256 |
+| 4 | 128 x 128 |
+| 8 (default) | 64 x 64 |
+| 16 | 32 x 32 |
+
+```console
+montgomery train --model yolo26m.bpk --data points/data.yaml --imgsz 512 --point-stride 2 --batch -1
+```
+
+Strides 4, 2, and 1 add learned decoder stages. Each stage upsamples P3-derived context
+and fuses it with features at that resolution. The stride-4 and stride-2 stages use encoder
+features, and the final full-resolution stage uses RGB. Stride 8 predicts directly from P3.
+Stride 16 downsamples P3 with a learned convolution. Smaller strides use more activation memory.
+
+The model specification and Burnpack store the stride. Validation, resume, tiled inference,
+and export use the saved value. Older artifacts and checkpoints use stride 8. Fine-tuning a
+point Burnpack keeps its head unless you explicitly change stride, which transfers the body and
+initializes a new head. The Rust API exposes `PointStride::new`, each scale's `init_with_stride`,
+and `Predictor::point_stride`.
+
+For large images, assign source images to splits before cropping. Train on patches that
+preserve the desired target scale and retain background patches.
 
 For overlapping inference use `predict --tile-size 640 --tile-overlap 128` on files or folders,
 or `Predictor::predict_points_tiled` in Rust. Both settings are in source pixels. The default
@@ -85,7 +110,7 @@ Choose the tile side to match the field of view of your training patches. Standa
 both tile flags and matches the merged predictions to the full-image labels.
 
 Training applies a centered letterbox, a sampled affine transform and flips jointly to the image
-and labels. The stride-8 head uses a radius-one Gaussian around each center, focal heatmap loss,
+and labels. The point head uses a radius-one Gaussian around each center, focal heatmap loss,
 and L1 cell offsets. If several labels occupy one cell, its first label supplies the offsets.
 Each batch's `events.jsonl` record includes `targets` and `components.point_collisions`.
 

@@ -38,7 +38,8 @@ math explicit where the architecture or checkpoint requires it.
 
 Keep graph code independent of CLI, filesystems, rendering, and image decoding. Keep `ModelId`, CLI
 names, loaders, and documentation synchronized. Preserve the stable/experimental distinction in
-user-facing text.
+user-facing text. Add new tasks to the existing model family and use its task dispatch. In the
+README, append only the task name to that family's existing Tasks cell.
 
 ## Common workflows
 
@@ -109,6 +110,9 @@ boundary, compare CPU and GPU JSON detections on the reference image.
 
 - Public detections are continuous, unnormalized source-image `XYXY` edges in pixels. They are not
   `XYWH`; `xmax == width` and `ymax == height` are valid.
+- YOLO26 point detection takes normalized XY labels and returns source-image XY pixels.
+  A `point-detect` manifest selects the head for the requested YOLO26 scale. Its saved output
+  stride is 1, 2, 4, 8 (default), or 16. The default matching radius is 8 source pixels.
 - YOLOX uses top-left letterboxing and raw RGB pixels. Ultralytics detection/segmentation models use
   stride-aligned rectangular letterboxing and RGB values in `[0, 1]`. Semantic models reuse that
   letterbox at a 1024 px default input.
@@ -126,14 +130,6 @@ SPPF input projections retain SiLU; YOLO26 SPPF has no projection activation and
 YOLO12 attention checkpoints include the positional-convolution bias. Scale-specific YAML module
 choices are explicit for YOLOv10, YOLO12, and YOLO26 and must not be reduced to blind width/depth
 rescaling. Golden tensor tests are the authority for these quirks.
-
-## Point detection
-
-- Experimental `yolo26{n,s,m,l,x}-point` models use their matching YOLO26 layers 0 through 16 and a stride-8 P3 heatmap
-  with two cell offsets. Labels contain normalized XY pairs. Scores are internal, and
-  `predict_points()` returns continuous source-pixel XY pairs. Validation defaults to an 8 px matching radius. Tiled inference returns full-image XY.
-- A `point-detect` manifest with a YOLO26 detector Burnpack initializes the same-scale P3 body
-  from detector weights. Full-precision resume and trained Burnpack export use the shared trainer.
 
 ## Segmentation and classification
 

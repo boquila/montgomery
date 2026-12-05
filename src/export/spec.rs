@@ -558,6 +558,12 @@ impl ExportSpec {
                 "l",
                 "yolo26l-cls.yaml",
             ),
+            Yolo26XCls => (
+                ExportFamily::Yolo26,
+                ExportTask::Classify,
+                "x",
+                "yolo26x-cls.yaml",
+            ),
             Yolo26NPoint => (
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
@@ -588,12 +594,6 @@ impl ExportSpec {
                 "x",
                 "yolo26x-point",
             ),
-            Yolo26XCls => (
-                ExportFamily::Yolo26,
-                ExportTask::Classify,
-                "x",
-                "yolo26x-cls.yaml",
-            ),
         };
 
         let default_size = model_id.default_input_size();
@@ -602,7 +602,7 @@ impl ExportSpec {
                 OutputTensorSpec {
                     name: "heatmap",
                     rank: 4,
-                    semantic: "stride-eight center logits",
+                    semantic: "center logits at the trained output stride",
                 },
                 OutputTensorSpec {
                     name: "offsets",
@@ -701,6 +701,10 @@ mod tests {
             assert_eq!(spec.default_input[1], 3);
             assert_eq!(spec.default_input[2] % spec.stride, 0);
             assert!(!spec.outputs.is_empty());
+            if spec.task == ExportTask::PointDetect {
+                assert_eq!(spec.family, ExportFamily::Yolo26);
+                assert_eq!(spec.model_id.task(), crate::ModelTask::PointDetection);
+            }
         }
     }
 

@@ -154,6 +154,7 @@ macro_rules! select_predictions {
 
 mod conv;
 pub(crate) mod decode;
+pub mod point;
 pub use decode::FeatureLevelLayout;
 mod resample;
 #[cfg(feature = "pretrained")]

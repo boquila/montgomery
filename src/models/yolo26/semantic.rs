@@ -150,34 +150,6 @@ pub struct Yolo26SemanticBodySmall {
     model_16: C3k2C3k,
 }
 
-impl Yolo26SemanticBodySmall {
-    pub fn forward(&self, input: Tensor<4>) -> Yolo26SemanticFeatures {
-        let x = self.model_0.forward(input);
-        let x = self.model_1.forward(x);
-        let x = self.model_2.forward(x);
-        let x = self.model_3.forward(x);
-        let route_p3 = self.model_4.forward(x);
-
-        let x = self.model_5.forward(route_p3.clone());
-        let route_p4 = self.model_6.forward(x);
-
-        let x = self.model_7.forward(route_p4.clone());
-        let x = self.model_8.forward(x);
-        let x = self.model_9.forward(x);
-        let route_p5 = self.model_10.forward(x);
-
-        let x = upsample_nearest_2x(route_p5.clone());
-        let x = Tensor::cat(vec![x, route_p4], 1);
-        let p4_aux = self.model_13.forward(x);
-
-        let x = upsample_nearest_2x(p4_aux.clone());
-        let x = Tensor::cat(vec![x, route_p3], 1);
-        let p3 = self.model_16.forward(x);
-
-        Yolo26SemanticFeatures { p3, p4_aux }
-    }
-}
-
 /// YOLO26 semantic body (layers 0-16), m/l/x scales: `parse_model` forces `c3k=True` on every
 /// C3k2 stage, so the early backbone stages build C3k chains at the YAML's 0.25 expansion.
 #[derive(Module, Debug)]
@@ -197,33 +169,52 @@ pub struct Yolo26SemanticBodyLarge {
     model_16: C3k2C3k,
 }
 
-impl Yolo26SemanticBodyLarge {
-    pub fn forward(&self, input: Tensor<4>) -> Yolo26SemanticFeatures {
-        let x = self.model_0.forward(input);
-        let x = self.model_1.forward(x);
-        let x = self.model_2.forward(x);
-        let x = self.model_3.forward(x);
-        let route_p3 = self.model_4.forward(x);
+macro_rules! p3_body_forward {
+    ($body:ty) => {
+        impl $body {
+            pub fn forward(&self, input: Tensor<4>) -> Yolo26SemanticFeatures {
+                self.forward_with_skips(input, |_, _| {})
+            }
 
-        let x = self.model_5.forward(route_p3.clone());
-        let route_p4 = self.model_6.forward(x);
+            /// The point decoder can retain the lateral features it needs without repeating the backbone.
+            pub(super) fn forward_with_skips(
+                &self,
+                input: Tensor<4>,
+                mut capture: impl FnMut(usize, &Tensor<4>),
+            ) -> Yolo26SemanticFeatures {
+                capture(1, &input);
+                let x = self.model_0.forward(input);
+                capture(2, &x);
+                let x = self.model_1.forward(x);
+                let x = self.model_2.forward(x);
+                capture(4, &x);
+                let x = self.model_3.forward(x);
+                let route_p3 = self.model_4.forward(x);
 
-        let x = self.model_7.forward(route_p4.clone());
-        let x = self.model_8.forward(x);
-        let x = self.model_9.forward(x);
-        let route_p5 = self.model_10.forward(x);
+                let x = self.model_5.forward(route_p3.clone());
+                let route_p4 = self.model_6.forward(x);
 
-        let x = upsample_nearest_2x(route_p5.clone());
-        let x = Tensor::cat(vec![x, route_p4], 1);
-        let p4_aux = self.model_13.forward(x);
+                let x = self.model_7.forward(route_p4.clone());
+                let x = self.model_8.forward(x);
+                let x = self.model_9.forward(x);
+                let route_p5 = self.model_10.forward(x);
 
-        let x = upsample_nearest_2x(p4_aux.clone());
-        let x = Tensor::cat(vec![x, route_p3], 1);
-        let p3 = self.model_16.forward(x);
+                let x = upsample_nearest_2x(route_p5.clone());
+                let x = Tensor::cat(vec![x, route_p4], 1);
+                let p4_aux = self.model_13.forward(x);
 
-        Yolo26SemanticFeatures { p3, p4_aux }
-    }
+                let x = upsample_nearest_2x(p4_aux.clone());
+                let x = Tensor::cat(vec![x, route_p3], 1);
+                let p3 = self.model_16.forward(x);
+
+                Yolo26SemanticFeatures { p3, p4_aux }
+            }
+        }
+    };
 }
+
+p3_body_forward!(Yolo26SemanticBodySmall);
+p3_body_forward!(Yolo26SemanticBodyLarge);
 
 /// Build the PyTorch-state store shared by every YOLO26-sem scale variant.
 ///

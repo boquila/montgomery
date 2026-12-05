@@ -1268,6 +1268,7 @@ pub struct TrainingRequest {
     pub workers: usize,
     pub prefetch: usize,
     pub image_size: Option<usize>,
+    pub point_stride: Option<crate::PointStride>,
     pub seed: u64,
     pub run_root: PathBuf,
     pub name: String,
@@ -1364,8 +1365,8 @@ fn train_inner(
         return Err("resumed training uses the checkpoint's saved learning rate".into());
     }
     let resume_manifest = resume.map(crate::training::checkpoint::load).transpose()?;
-    let (model_id, pretrained) = match &request.initialization {
-        TrainingInitialization::Scratch(model) => (*model, None),
+    let (model_id, pretrained, source_stride) = match &request.initialization {
+        TrainingInitialization::Scratch(model) => (*model, None, None),
         TrainingInitialization::Pretrained(path) => {
             crate::require_burnpack_path(path)?;
             let metadata = crate::artifact_metadata(path)?;
@@ -1378,6 +1379,7 @@ fn train_inner(
             (
                 model_id,
                 Some((burn_store::BurnpackStore::from_file(path), names)),
+                metadata.point_stride,
             )
         }
         TrainingInitialization::Resume(_) => (
@@ -1388,6 +1390,7 @@ fn train_inner(
                 .model
                 .architecture,
             None,
+            None,
         ),
     };
     let dataset_path = resume_manifest
@@ -1396,7 +1399,7 @@ fn train_inner(
         .or_else(|| request.data.clone())
         .ok_or("scratch and pretrained training require --data")?;
     let dataset = DatasetManifest::load(&dataset_path)?;
-    let point_variant = if pretrained.is_some() && dataset.format == DatasetFormat::PointDetect {
+    let point_variant = if resume.is_none() && dataset.format == DatasetFormat::PointDetect {
         match model_id {
             ModelId::Yolo26N => Some(ModelId::Yolo26NPoint),
             ModelId::Yolo26S => Some(ModelId::Yolo26SPoint),
@@ -1409,17 +1412,23 @@ fn train_inner(
         None
     };
     let model_id = point_variant.unwrap_or(model_id);
+    if resume.is_some() && request.point_stride.is_some() {
+        return Err("resume uses the checkpoint's saved point stride".into());
+    }
     let spec = if let Some(manifest) = &resume_manifest {
         if manifest.config.model.class_names != dataset.class_names {
             return Err("resume checkpoint class table differs from the resolved dataset".into());
         }
         manifest.config.model.clone()
     } else {
-        ModelSpec::new(
+        let mut spec = ModelSpec::new(
             model_id,
             dataset.class_names.clone(),
             request.image_size.map(|side| [side, side]),
-        )?
+        )?;
+        spec.point_stride = request.point_stride.or(source_stride).or(spec.point_stride);
+        spec.validate()?;
+        spec
     };
     if spec.task == crate::training::TaskKind::Semantic {
         return Err(
@@ -1687,9 +1696,14 @@ fn train_inner(
     }
     macro_rules! run_point {
         ($config:expr) => {{
-            let mut model = $config.init(&device);
+            let stride = config.model.point_stride.unwrap_or_default();
+            let mut model = $config.init_with_stride(stride, &device);
             if let Some((store, _)) = pretrained {
-                if point_variant.is_some() {
+                if point_variant.is_some() || source_stride.unwrap_or_default() != stride {
+                    eprintln!(
+                        "Transferring the YOLO26 body and initializing a new stride-{} point head.",
+                        stride.pixels()
+                    );
                     load_point_body(&mut model, store)?;
                 } else {
                     model = crate::load_burnpack(model, store)?;
@@ -2608,7 +2622,9 @@ fn burnpack_validation_config(
     let input_size = metadata
         .input_size
         .unwrap_or_else(|| model_id.default_input_size());
-    let spec = ModelSpec::new(model_id, class_names, Some([input_size, input_size]))?;
+    let mut spec = ModelSpec::new(model_id, class_names, Some([input_size, input_size]))?;
+    spec.point_stride = metadata.point_stride.or(spec.point_stride);
+    spec.validate()?;
     Ok(TrainingConfig::yolox(spec, data, PathBuf::from("runs")))
 }
 
@@ -2650,7 +2666,12 @@ fn validate_resolved(
     if config.model.task == crate::training::TaskKind::PointDetect {
         macro_rules! validate_point {
             ($config:expr) => {{
-                let model = load_validation_model($config.init(&device), weights, &device)?;
+                let model = load_validation_model(
+                    $config
+                        .init_with_stride(config.model.point_stride.unwrap_or_default(), &device),
+                    weights,
+                    &device,
+                )?;
                 validate_point_loaded(model, &dataset, &config, &device, tiling)
             }};
         }
@@ -2853,7 +2874,7 @@ fn validate_resolved(
 }
 
 fn validate_point_loaded(
-    model: impl Module + crate::models::yolo26::point::PointForward,
+    model: impl Module + crate::models::point::PointForward,
     dataset: &crate::training::data::ResolvedDataset,
     config: &TrainingConfig,
     device: &Device,
@@ -3326,14 +3347,17 @@ fn export_inner(
         .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
     let classes = manifest.config.model.num_classes;
     macro_rules! save {
-        ($config:expr) => {{
-            let model = $config.init_with_classes(classes, &device);
-            let model = model.load_record(decode_record(bytes, &device)?);
-            save_training_artifact(&model, &manifest.config.model, &output)?;
-            Ok(output)
-        }};
+        ($config:expr) => {
+            save_model!($config.init_with_classes(classes, &device))
+        };
+        (point $config:ident) => {
+            save_model!($config.init_with_stride(
+                manifest.config.model.point_stride.unwrap_or_default(),
+                &device
+            ))
+        };
     }
-    macro_rules! save_yolox {
+    macro_rules! save_model {
         ($model:expr) => {{
             let model = $model.load_record(decode_record(bytes, &device)?);
             save_training_artifact(&model, &manifest.config.model, &output)?;
@@ -3342,12 +3366,12 @@ fn export_inner(
     }
     let exported: Result<PathBuf, Box<dyn Error + Send + Sync>> =
         match manifest.config.model.architecture {
-            ModelId::YoloxNano => save_yolox!(Yolox::yolox_nano(classes, &device)),
-            ModelId::YoloxTiny => save_yolox!(Yolox::yolox_tiny(classes, &device)),
-            ModelId::YoloxS => save_yolox!(Yolox::yolox_s(classes, &device)),
-            ModelId::YoloxM => save_yolox!(Yolox::yolox_m(classes, &device)),
-            ModelId::YoloxL => save_yolox!(Yolox::yolox_l(classes, &device)),
-            ModelId::YoloxX => save_yolox!(Yolox::yolox_x(classes, &device)),
+            ModelId::YoloxNano => save_model!(Yolox::yolox_nano(classes, &device)),
+            ModelId::YoloxTiny => save_model!(Yolox::yolox_tiny(classes, &device)),
+            ModelId::YoloxS => save_model!(Yolox::yolox_s(classes, &device)),
+            ModelId::YoloxM => save_model!(Yolox::yolox_m(classes, &device)),
+            ModelId::YoloxL => save_model!(Yolox::yolox_l(classes, &device)),
+            ModelId::YoloxX => save_model!(Yolox::yolox_x(classes, &device)),
             ModelId::Yolov3TinyU => save!(Yolov3TinyConfig),
             ModelId::Yolov10N => save!(Yolov10NConfig),
             ModelId::Yolov10S => save!(Yolov10SConfig),
@@ -3395,11 +3419,11 @@ fn export_inner(
             ModelId::Yolo12M => save!(Yolo12MConfig),
             ModelId::Yolo12L => save!(Yolo12LConfig),
             ModelId::Yolo12X => save!(Yolo12XConfig),
-            ModelId::Yolo26NPoint => save!(Yolo26NPointConfig),
-            ModelId::Yolo26SPoint => save!(Yolo26SPointConfig),
-            ModelId::Yolo26MPoint => save!(Yolo26MPointConfig),
-            ModelId::Yolo26LPoint => save!(Yolo26LPointConfig),
-            ModelId::Yolo26XPoint => save!(Yolo26XPointConfig),
+            ModelId::Yolo26NPoint => save!(point Yolo26NPointConfig),
+            ModelId::Yolo26SPoint => save!(point Yolo26SPointConfig),
+            ModelId::Yolo26MPoint => save!(point Yolo26MPointConfig),
+            ModelId::Yolo26LPoint => save!(point Yolo26LPointConfig),
+            ModelId::Yolo26XPoint => save!(point Yolo26XPointConfig),
             ModelId::Yolo26N => save!(Yolo26NConfig),
             ModelId::Yolo26S => save!(Yolo26SConfig),
             ModelId::Yolo26M => save!(Yolo26MConfig),
@@ -3478,6 +3502,12 @@ where
         .metadata("montgomery.precision", "f16")
         .with_filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
         .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
+    if spec.task == crate::training::TaskKind::PointDetect {
+        store = store.metadata(
+            "montgomery.point-stride",
+            spec.point_stride.unwrap_or_default().pixels().to_string(),
+        );
+    }
     model.save_into(&mut store)?;
     Ok(())
 }

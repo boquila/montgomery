@@ -38,20 +38,14 @@ pub enum TaskKind {
 
 impl TaskKind {
     pub const fn for_model(model: ModelId) -> Self {
-        use ModelId::*;
-        match model {
-            Yolo11NSeg | Yolo11SSeg | Yolo11MSeg | Yolo11LSeg | Yolo11XSeg | Yolov8NSeg
-            | Yolov8SSeg | Yolov8MSeg | Yolov8LSeg | Yolov8XSeg | Yolo26NSeg | Yolo26SSeg
-            | Yolo26MSeg | Yolo26LSeg | Yolo26XSeg => Self::Segment,
-            Yolo26NSem | Yolo26SSem | Yolo26MSem | Yolo26LSem | Yolo26XSem => Self::Semantic,
-            Yolo26NDepth | Yolo26SDepth | Yolo26MDepth | Yolo26LDepth | Yolo26XDepth => Self::Depth,
-            Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls | Yolov8NCls
-            | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls | Yolo26SCls
-            | Yolo26MCls | Yolo26LCls | Yolo26XCls => Self::Classify,
-            Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint | Yolo26XPoint => {
-                Self::PointDetect
-            }
-            _ => Self::Detect,
+        use crate::ModelTask;
+        match model.task() {
+            ModelTask::Detection => Self::Detect,
+            ModelTask::PointDetection => Self::PointDetect,
+            ModelTask::Segmentation => Self::Segment,
+            ModelTask::Semantic => Self::Semantic,
+            ModelTask::Depth => Self::Depth,
+            ModelTask::Classification => Self::Classify,
         }
     }
 }
@@ -64,6 +58,8 @@ pub struct ModelSpec {
     pub num_classes: usize,
     pub class_names: Vec<String>,
     pub input_size: [usize; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_stride: Option<crate::PointStride>,
 }
 
 impl ModelSpec {
@@ -80,6 +76,7 @@ impl ModelSpec {
             num_classes: class_names.len(),
             class_names,
             input_size: input_size.unwrap_or([default, default]),
+            point_stride: (task == TaskKind::PointDetect).then(crate::PointStride::default),
         };
         spec.validate()?;
         Ok(spec)
@@ -88,6 +85,11 @@ impl ModelSpec {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.task != TaskKind::for_model(self.architecture) {
             return Err(ConfigError::new("model suffix and task disagree"));
+        }
+        if self.point_stride.is_some() && self.task != TaskKind::PointDetect {
+            return Err(ConfigError::new(
+                "point stride requires a point-detection model",
+            ));
         }
         if self.task == TaskKind::PointDetect && self.num_classes != 1 {
             return Err(ConfigError::new("point-detect requires one class"));

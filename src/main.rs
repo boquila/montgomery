@@ -148,7 +148,7 @@ struct TrainArgs {
     /// Initialize a new model architecture from scratch.
     #[arg(long)]
     architecture: Option<ModelId>,
-    /// Initialize from a pretrained Montgomery .bpk. With a point-detect manifest, a YOLO26 detector initializes the matching scale's point backbone.
+    /// Initialize from a pretrained Montgomery .bpk model; its architecture is read from metadata.
     #[arg(long, value_name = "MODEL.bpk")]
     model: Option<PathBuf>,
     /// Resume a full native training checkpoint; its model and dataset configuration are retained.
@@ -159,6 +159,9 @@ struct TrainArgs {
     data: Option<PathBuf>,
     #[arg(long, default_value_t = 100)]
     epochs: usize,
+    /// Input pixels per point heatmap cell (1, 2, 4, 8, or 16). New models default to 8.
+    #[arg(long, conflicts_with = "resume")]
+    point_stride: Option<montgomery::PointStride>,
     /// Initial optimizer learning rate for a new run. Resume restores its saved schedule.
     #[arg(long, conflicts_with = "resume")]
     learning_rate: Option<f64>,
@@ -726,6 +729,7 @@ fn main() -> montgomery::Result<ExitCode> {
                 workers: args.workers,
                 prefetch: args.prefetch,
                 image_size: args.imgsz,
+                point_stride: args.point_stride,
                 seed: args.seed,
                 run_root: args.project,
                 name: args.name,

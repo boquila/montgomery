@@ -186,7 +186,7 @@ impl DatasetManifest {
             })
         {
             return Err(DatasetError::new(
-                "dataset tools support detection, instance segmentation, and classification; pose, OBB, semantic, and depth labels are unsupported",
+                "dataset tools support detection, point detection, instance segmentation, and classification; pose, OBB, semantic, and depth labels are unsupported",
             ));
         }
         let manifest_dir = manifest.parent().expect("canonical file has a parent");

@@ -1,5 +1,5 @@
 use super::common::{DeferredScalar, LossOutput};
-use crate::models::yolo26::point::{POINT_STRIDE, PointOutput};
+use crate::models::point::PointOutput;
 use burn::tensor::{
     Tensor, TensorData,
     activation::{log_sigmoid, sigmoid},
@@ -17,6 +17,7 @@ pub fn point_loss(output: PointOutput, points: &[Vec<[f32; 2]>]) -> Result<LossO
     {
         return Err("point head and target shapes differ".into());
     }
+    let stride = output.stride.pixels() as f32;
     let area = height * width;
     let mut peaks = vec![0f32; batch * area];
     let mut gaussian = peaks.clone();
@@ -25,8 +26,8 @@ pub fn point_loss(output: PointOutput, points: &[Vec<[f32; 2]>]) -> Result<LossO
     let mut foreground = 0;
     for (image, labels) in points.iter().enumerate() {
         for &[x, y] in labels {
-            let gx = x / POINT_STRIDE as f32;
-            let gy = y / POINT_STRIDE as f32;
+            let gx = x / stride;
+            let gy = y / stride;
             if !(0.0..=width as f32).contains(&gx) || !(0.0..=height as f32).contains(&gy) {
                 return Err("point target outside training canvas".into());
             }
@@ -88,12 +89,30 @@ mod tests {
     use super::*;
     use burn::tensor::Device;
     #[test]
+    fn separate_centers_can_share_a_coarse_cell() {
+        let device = Device::flex();
+        for (pixels, expected) in [(2, 2), (8, 1)] {
+            let stride = crate::PointStride::new(pixels).unwrap();
+            let cells = 16 / stride.pixels();
+            let output = PointOutput {
+                stride,
+                heatmap: Tensor::zeros([1, 1, cells, cells], &device),
+                offsets: Tensor::zeros([1, 2, cells, cells], &device),
+            };
+            let loss = point_loss(output, &[vec![[1., 1.], [6., 1.]]]).unwrap();
+            assert_eq!(loss.foreground, expected);
+            assert_eq!(loss.components["point_collisions"], (2 - expected) as f32);
+        }
+    }
+
+    #[test]
     fn background_and_edge_collisions_keep_gradients_finite() {
         for labels in [vec![], vec![[16., 8.], [15.5, 7.5]]] {
             let device = Device::flex().autodiff();
             let heatmap = Tensor::zeros([1, 1, 1, 2], &device).require_grad();
             let offsets = Tensor::zeros([1, 2, 1, 2], &device).require_grad();
             let output = PointOutput {
+                stride: Default::default(),
                 heatmap: heatmap.clone(),
                 offsets: offsets.clone(),
             };
