@@ -72,29 +72,3 @@ impl DinoScale {
         }
     }
 }
-
-macro_rules! task_serde {
-    ($module:ident,$point:literal) => {
-        pub(crate) mod $module {
-            use super::DinoScale;
-            use serde::{Deserialize, Deserializer, Serializer};
-            pub fn serialize<S: Serializer>(
-                scale: &DinoScale,
-                serializer: S,
-            ) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(scale.model_name($point))
-            }
-            pub fn deserialize<'de, D: Deserializer<'de>>(
-                deserializer: D,
-            ) -> Result<DinoScale, D::Error> {
-                let value = String::deserialize(deserializer)?;
-                DinoScale::ALL
-                    .into_iter()
-                    .find(|s| s.model_name($point) == value)
-                    .ok_or_else(|| serde::de::Error::custom("unknown DINOv3 model identifier"))
-            }
-        }
-    };
-}
-task_serde!(embedding_id, false);
-task_serde!(point_id, true);

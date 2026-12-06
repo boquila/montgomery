@@ -112,290 +112,177 @@ pub const DEPTH_INPUT_SIZE: usize = 768;
 /// `probs.top5` convention).
 pub const CLASSIFICATION_TOP_K: usize = 5;
 
-/// Stable identifier for a model architecture/scale in the Montgomery catalog.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelId {
-    #[default]
-    YoloxNano,
-    YoloxTiny,
-    YoloxS,
-    YoloxM,
-    YoloxL,
-    YoloxX,
-    Yolov3TinyU,
-    Yolov10N,
-    Yolov10S,
-    Yolov10M,
-    Yolov10B,
-    Yolov10L,
-    Yolov10X,
-    Yolo11N,
-    Yolo11S,
-    Yolo11M,
-    Yolo11L,
-    Yolo11X,
-    Yolo11NSeg,
-    Yolo11SSeg,
-    Yolo11MSeg,
-    Yolo11LSeg,
-    Yolo11XSeg,
-    Yolo11NCls,
-    Yolo11SCls,
-    Yolo11MCls,
-    Yolo11LCls,
-    Yolo11XCls,
-    Yolov8N,
-    Yolov8S,
-    Yolov8M,
-    Yolov8L,
-    Yolov8X,
-    Yolov8NSeg,
-    Yolov8SSeg,
-    Yolov8MSeg,
-    Yolov8LSeg,
-    Yolov8XSeg,
-    Yolov8NCls,
-    Yolov8SCls,
-    Yolov8MCls,
-    Yolov8LCls,
-    Yolov8XCls,
-    Yolo12N,
-    Yolo12S,
-    Yolo12M,
-    Yolo12L,
-    Yolo12X,
-    Yolo26N,
-    Yolo26S,
-    Yolo26M,
-    Yolo26L,
-    Yolo26X,
-    Yolo26NSeg,
-    Yolo26SSeg,
-    Yolo26MSeg,
-    Yolo26LSeg,
-    Yolo26XSeg,
-    Yolo26NSem,
-    Yolo26SSem,
-    Yolo26MSem,
-    Yolo26LSem,
-    Yolo26XSem,
-    Yolo26NDepth,
-    Yolo26SDepth,
-    Yolo26MDepth,
-    Yolo26LDepth,
-    Yolo26XDepth,
-    Yolo26NCls,
-    Yolo26SCls,
-    Yolo26MCls,
-    Yolo26LCls,
-    Yolo26XCls,
-    #[serde(rename = "yolo26n-point", alias = "yolo26-n-point")]
-    Yolo26NPoint,
-    #[serde(rename = "yolo26s-point")]
-    Yolo26SPoint,
-    #[serde(rename = "yolo26m-point")]
-    Yolo26MPoint,
-    #[serde(rename = "yolo26l-point")]
-    Yolo26LPoint,
-    #[serde(rename = "yolo26x-point")]
-    Yolo26XPoint,
-    #[serde(untagged)]
-    DinoEmbeddings(
-        #[serde(with = "models::dinov3::scale::embedding_id")] models::dinov3::DinoScale,
-    ),
-    #[serde(untagged)]
-    DinoPoints(#[serde(with = "models::dinov3::scale::point_id")] models::dinov3::DinoScale),
+// Preserve the original externally tagged unit variants on the wire. Binary serializers
+// use their declaration order as a discriminant, while JSON uses their Serde names.
+macro_rules! model_catalog {
+    (
+        $default:ident => $default_name:literal,
+        $( $(#[$wire_attr:meta])* $variant:ident => $name:literal, )+
+        ;
+        $( $scale:ident => ($embedding:ident, $point:ident), )+
+    ) => {
+        /// Stable identifier for a model architecture/scale in the Montgomery catalog.
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(from = "WireModelId", into = "WireModelId")]
+        pub enum ModelId {
+            #[default]
+            $default,
+            $( $variant, )+
+            DinoEmbeddings(models::dinov3::DinoScale),
+            DinoPoints(models::dinov3::DinoScale),
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename = "ModelId", rename_all = "kebab-case")]
+        enum WireModelId {
+            $default,
+            $( $(#[$wire_attr])* $variant, )+
+            $( $embedding, $point, )+
+        }
+
+        impl From<ModelId> for WireModelId {
+            fn from(id: ModelId) -> Self {
+                use models::dinov3::DinoScale;
+                match id {
+                    ModelId::$default => Self::$default,
+                    $( ModelId::$variant => Self::$variant, )+
+                    $( ModelId::DinoEmbeddings(DinoScale::$scale) => Self::$embedding,
+                       ModelId::DinoPoints(DinoScale::$scale) => Self::$point, )+
+                }
+            }
+        }
+
+        impl From<WireModelId> for ModelId {
+            fn from(id: WireModelId) -> Self {
+                use models::dinov3::DinoScale;
+                match id {
+                    WireModelId::$default => Self::$default,
+                    $( WireModelId::$variant => Self::$variant, )+
+                    $( WireModelId::$embedding => Self::DinoEmbeddings(DinoScale::$scale),
+                       WireModelId::$point => Self::DinoPoints(DinoScale::$scale), )+
+                }
+            }
+        }
+
+        impl ModelId {
+            /// Exhaustive catalog used by registries whose coverage must track every public model.
+            pub const ALL: [Self; 98] = [
+                $( Self::DinoEmbeddings(models::dinov3::DinoScale::$scale),
+                   Self::DinoPoints(models::dinov3::DinoScale::$scale), )+
+                Self::$default,
+                $( Self::$variant, )+
+            ];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    Self::$default => $default_name,
+                    $( Self::$variant => $name, )+
+                    Self::DinoEmbeddings(scale) => scale.model_name(false),
+                    Self::DinoPoints(scale) => scale.model_name(true),
+                }
+            }
+        }
+    };
 }
 
+model_catalog!(
+    YoloxNano => "yolox-nano",
+    YoloxTiny => "yolox-tiny",
+    YoloxS => "yolox-s",
+    YoloxM => "yolox-m",
+    YoloxL => "yolox-l",
+    YoloxX => "yolox-x",
+    Yolov3TinyU => "yolov3-tinyu",
+    Yolov10N => "yolov10n",
+    Yolov10S => "yolov10s",
+    Yolov10M => "yolov10m",
+    Yolov10B => "yolov10b",
+    Yolov10L => "yolov10l",
+    Yolov10X => "yolov10x",
+    Yolo11N => "yolo11n",
+    Yolo11S => "yolo11s",
+    Yolo11M => "yolo11m",
+    Yolo11L => "yolo11l",
+    Yolo11X => "yolo11x",
+    Yolo11NSeg => "yolo11n-seg",
+    Yolo11SSeg => "yolo11s-seg",
+    Yolo11MSeg => "yolo11m-seg",
+    Yolo11LSeg => "yolo11l-seg",
+    Yolo11XSeg => "yolo11x-seg",
+    Yolo11NCls => "yolo11n-cls",
+    Yolo11SCls => "yolo11s-cls",
+    Yolo11MCls => "yolo11m-cls",
+    Yolo11LCls => "yolo11l-cls",
+    Yolo11XCls => "yolo11x-cls",
+    Yolov8N => "yolov8n",
+    Yolov8S => "yolov8s",
+    Yolov8M => "yolov8m",
+    Yolov8L => "yolov8l",
+    Yolov8X => "yolov8x",
+    Yolov8NSeg => "yolov8n-seg",
+    Yolov8SSeg => "yolov8s-seg",
+    Yolov8MSeg => "yolov8m-seg",
+    Yolov8LSeg => "yolov8l-seg",
+    Yolov8XSeg => "yolov8x-seg",
+    Yolov8NCls => "yolov8n-cls",
+    Yolov8SCls => "yolov8s-cls",
+    Yolov8MCls => "yolov8m-cls",
+    Yolov8LCls => "yolov8l-cls",
+    Yolov8XCls => "yolov8x-cls",
+    Yolo12N => "yolo12n",
+    Yolo12S => "yolo12s",
+    Yolo12M => "yolo12m",
+    Yolo12L => "yolo12l",
+    Yolo12X => "yolo12x",
+    Yolo26N => "yolo26n",
+    Yolo26S => "yolo26s",
+    Yolo26M => "yolo26m",
+    Yolo26L => "yolo26l",
+    Yolo26X => "yolo26x",
+    Yolo26NSeg => "yolo26n-seg",
+    Yolo26SSeg => "yolo26s-seg",
+    Yolo26MSeg => "yolo26m-seg",
+    Yolo26LSeg => "yolo26l-seg",
+    Yolo26XSeg => "yolo26x-seg",
+    Yolo26NSem => "yolo26n-sem",
+    Yolo26SSem => "yolo26s-sem",
+    Yolo26MSem => "yolo26m-sem",
+    Yolo26LSem => "yolo26l-sem",
+    Yolo26XSem => "yolo26x-sem",
+    Yolo26NDepth => "yolo26n-depth",
+    Yolo26SDepth => "yolo26s-depth",
+    Yolo26MDepth => "yolo26m-depth",
+    Yolo26LDepth => "yolo26l-depth",
+    Yolo26XDepth => "yolo26x-depth",
+    Yolo26NCls => "yolo26n-cls",
+    Yolo26SCls => "yolo26s-cls",
+    Yolo26MCls => "yolo26m-cls",
+    Yolo26LCls => "yolo26l-cls",
+    Yolo26XCls => "yolo26x-cls",
+    #[serde(rename = "yolo26n-point", alias = "yolo26-n-point")]
+    Yolo26NPoint => "yolo26n-point",
+    #[serde(rename = "yolo26s-point")]
+    Yolo26SPoint => "yolo26s-point",
+    #[serde(rename = "yolo26m-point")]
+    Yolo26MPoint => "yolo26m-point",
+    #[serde(rename = "yolo26l-point")]
+    Yolo26LPoint => "yolo26l-point",
+    #[serde(rename = "yolo26x-point")]
+    Yolo26XPoint => "yolo26x-point",
+    ;
+    Small => (Dinov3Vits16, Dinov3Vits16Point),
+    SmallPlus => (Dinov3Vits16plus, Dinov3Vits16plusPoint),
+    Base => (Dinov3Vitb16, Dinov3Vitb16Point),
+    Large => (Dinov3Vitl16, Dinov3Vitl16Point),
+    HugePlus => (Dinov3Vith16plus, Dinov3Vith16plusPoint),
+    SevenB => (Dinov3Vit7b16, Dinov3Vit7b16Point),
+    ConvNextTiny => (Dinov3ConvnextTiny, Dinov3ConvnextTinyPoint),
+    ConvNextSmall => (Dinov3ConvnextSmall, Dinov3ConvnextSmallPoint),
+    ConvNextBase => (Dinov3ConvnextBase, Dinov3ConvnextBasePoint),
+    ConvNextLarge => (Dinov3ConvnextLarge, Dinov3ConvnextLargePoint),
+);
+
 impl ModelId {
-    /// Exhaustive catalog used by registries whose coverage must track every public model.
-    pub const ALL: [Self; 98] = [
-        Self::DinoEmbeddings(models::dinov3::DinoScale::Small),
-        Self::DinoPoints(models::dinov3::DinoScale::Small),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::SmallPlus),
-        Self::DinoPoints(models::dinov3::DinoScale::SmallPlus),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::Base),
-        Self::DinoPoints(models::dinov3::DinoScale::Base),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::Large),
-        Self::DinoPoints(models::dinov3::DinoScale::Large),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::HugePlus),
-        Self::DinoPoints(models::dinov3::DinoScale::HugePlus),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::SevenB),
-        Self::DinoPoints(models::dinov3::DinoScale::SevenB),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextTiny),
-        Self::DinoPoints(models::dinov3::DinoScale::ConvNextTiny),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextSmall),
-        Self::DinoPoints(models::dinov3::DinoScale::ConvNextSmall),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextBase),
-        Self::DinoPoints(models::dinov3::DinoScale::ConvNextBase),
-        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextLarge),
-        Self::DinoPoints(models::dinov3::DinoScale::ConvNextLarge),
-        Self::YoloxNano,
-        Self::YoloxTiny,
-        Self::YoloxS,
-        Self::YoloxM,
-        Self::YoloxL,
-        Self::YoloxX,
-        Self::Yolov3TinyU,
-        Self::Yolov10N,
-        Self::Yolov10S,
-        Self::Yolov10M,
-        Self::Yolov10B,
-        Self::Yolov10L,
-        Self::Yolov10X,
-        Self::Yolo11N,
-        Self::Yolo11S,
-        Self::Yolo11M,
-        Self::Yolo11L,
-        Self::Yolo11X,
-        Self::Yolo11NSeg,
-        Self::Yolo11SSeg,
-        Self::Yolo11MSeg,
-        Self::Yolo11LSeg,
-        Self::Yolo11XSeg,
-        Self::Yolo11NCls,
-        Self::Yolo11SCls,
-        Self::Yolo11MCls,
-        Self::Yolo11LCls,
-        Self::Yolo11XCls,
-        Self::Yolov8N,
-        Self::Yolov8S,
-        Self::Yolov8M,
-        Self::Yolov8L,
-        Self::Yolov8X,
-        Self::Yolov8NSeg,
-        Self::Yolov8SSeg,
-        Self::Yolov8MSeg,
-        Self::Yolov8LSeg,
-        Self::Yolov8XSeg,
-        Self::Yolov8NCls,
-        Self::Yolov8SCls,
-        Self::Yolov8MCls,
-        Self::Yolov8LCls,
-        Self::Yolov8XCls,
-        Self::Yolo12N,
-        Self::Yolo12S,
-        Self::Yolo12M,
-        Self::Yolo12L,
-        Self::Yolo12X,
-        Self::Yolo26N,
-        Self::Yolo26S,
-        Self::Yolo26M,
-        Self::Yolo26L,
-        Self::Yolo26X,
-        Self::Yolo26NSeg,
-        Self::Yolo26SSeg,
-        Self::Yolo26MSeg,
-        Self::Yolo26LSeg,
-        Self::Yolo26XSeg,
-        Self::Yolo26NSem,
-        Self::Yolo26SSem,
-        Self::Yolo26MSem,
-        Self::Yolo26LSem,
-        Self::Yolo26XSem,
-        Self::Yolo26NDepth,
-        Self::Yolo26SDepth,
-        Self::Yolo26MDepth,
-        Self::Yolo26LDepth,
-        Self::Yolo26XDepth,
-        Self::Yolo26NCls,
-        Self::Yolo26SCls,
-        Self::Yolo26MCls,
-        Self::Yolo26LCls,
-        Self::Yolo26XCls,
-        Self::Yolo26NPoint,
-        Self::Yolo26SPoint,
-        Self::Yolo26MPoint,
-        Self::Yolo26LPoint,
-        Self::Yolo26XPoint,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DinoEmbeddings(s) => s.model_name(false),
-            Self::DinoPoints(s) => s.model_name(true),
-            Self::YoloxNano => "yolox-nano",
-            Self::YoloxTiny => "yolox-tiny",
-            Self::YoloxS => "yolox-s",
-            Self::YoloxM => "yolox-m",
-            Self::YoloxL => "yolox-l",
-            Self::YoloxX => "yolox-x",
-            Self::Yolov3TinyU => "yolov3-tinyu",
-            Self::Yolov10N => "yolov10n",
-            Self::Yolov10S => "yolov10s",
-            Self::Yolov10M => "yolov10m",
-            Self::Yolov10B => "yolov10b",
-            Self::Yolov10L => "yolov10l",
-            Self::Yolov10X => "yolov10x",
-            Self::Yolo11N => "yolo11n",
-            Self::Yolo11S => "yolo11s",
-            Self::Yolo11M => "yolo11m",
-            Self::Yolo11L => "yolo11l",
-            Self::Yolo11X => "yolo11x",
-            Self::Yolo11NSeg => "yolo11n-seg",
-            Self::Yolo11SSeg => "yolo11s-seg",
-            Self::Yolo11MSeg => "yolo11m-seg",
-            Self::Yolo11LSeg => "yolo11l-seg",
-            Self::Yolo11XSeg => "yolo11x-seg",
-            Self::Yolo11NCls => "yolo11n-cls",
-            Self::Yolo11SCls => "yolo11s-cls",
-            Self::Yolo11MCls => "yolo11m-cls",
-            Self::Yolo11LCls => "yolo11l-cls",
-            Self::Yolo11XCls => "yolo11x-cls",
-            Self::Yolov8N => "yolov8n",
-            Self::Yolov8S => "yolov8s",
-            Self::Yolov8M => "yolov8m",
-            Self::Yolov8L => "yolov8l",
-            Self::Yolov8X => "yolov8x",
-            Self::Yolov8NSeg => "yolov8n-seg",
-            Self::Yolov8SSeg => "yolov8s-seg",
-            Self::Yolov8MSeg => "yolov8m-seg",
-            Self::Yolov8LSeg => "yolov8l-seg",
-            Self::Yolov8XSeg => "yolov8x-seg",
-            Self::Yolov8NCls => "yolov8n-cls",
-            Self::Yolov8SCls => "yolov8s-cls",
-            Self::Yolov8MCls => "yolov8m-cls",
-            Self::Yolov8LCls => "yolov8l-cls",
-            Self::Yolov8XCls => "yolov8x-cls",
-            Self::Yolo12N => "yolo12n",
-            Self::Yolo12S => "yolo12s",
-            Self::Yolo12M => "yolo12m",
-            Self::Yolo12L => "yolo12l",
-            Self::Yolo12X => "yolo12x",
-            Self::Yolo26N => "yolo26n",
-            Self::Yolo26S => "yolo26s",
-            Self::Yolo26M => "yolo26m",
-            Self::Yolo26L => "yolo26l",
-            Self::Yolo26X => "yolo26x",
-            Self::Yolo26NSeg => "yolo26n-seg",
-            Self::Yolo26SSeg => "yolo26s-seg",
-            Self::Yolo26MSeg => "yolo26m-seg",
-            Self::Yolo26LSeg => "yolo26l-seg",
-            Self::Yolo26XSeg => "yolo26x-seg",
-            Self::Yolo26NSem => "yolo26n-sem",
-            Self::Yolo26SSem => "yolo26s-sem",
-            Self::Yolo26MSem => "yolo26m-sem",
-            Self::Yolo26LSem => "yolo26l-sem",
-            Self::Yolo26XSem => "yolo26x-sem",
-            Self::Yolo26NDepth => "yolo26n-depth",
-            Self::Yolo26SDepth => "yolo26s-depth",
-            Self::Yolo26MDepth => "yolo26m-depth",
-            Self::Yolo26LDepth => "yolo26l-depth",
-            Self::Yolo26XDepth => "yolo26x-depth",
-            Self::Yolo26NCls => "yolo26n-cls",
-            Self::Yolo26SCls => "yolo26s-cls",
-            Self::Yolo26MCls => "yolo26m-cls",
-            Self::Yolo26LCls => "yolo26l-cls",
-            Self::Yolo26XCls => "yolo26x-cls",
-            Self::Yolo26NPoint => "yolo26n-point",
-            Self::Yolo26SPoint => "yolo26s-point",
-            Self::Yolo26MPoint => "yolo26m-point",
-            Self::Yolo26LPoint => "yolo26l-point",
-            Self::Yolo26XPoint => "yolo26x-point",
-        }
-    }
-
     /// Conventional filename for this model's self-describing native artifact.
     pub fn artifact_filename(self) -> String {
         format!("{}.bpk", self.as_str())
@@ -510,7 +397,6 @@ impl ModelId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelTask {
-    Embeddings,
     Detection,
     Segmentation,
     Semantic,
@@ -518,6 +404,7 @@ pub enum ModelTask {
     Classification,
     #[serde(rename = "point-detect")]
     PointDetection,
+    Embeddings,
 }
 
 impl fmt::Display for ModelId {
@@ -822,13 +709,13 @@ pub struct PatchEmbeddings {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Prediction {
-    Embeddings(Embeddings),
     Detections(Vec<Detection>),
     Segmentations(Vec<SegmentationDetection>),
     Semantics(SemanticMask),
     Depth(DepthMap),
     Classifications(Vec<Classification>),
     Points(Vec<[f32; 2]>),
+    Embeddings(Embeddings),
 }
 
 impl Prediction {

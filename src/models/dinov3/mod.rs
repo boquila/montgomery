@@ -18,7 +18,7 @@ pub use point::{BackboneTuning, DinoPoint, DinoPointConfig};
 #[cfg(feature = "pretrained")]
 pub(crate) mod weights;
 
-pub(crate) mod scale;
+mod scale;
 pub use scale::DinoScale;
 mod convnext;
 use convnext::ConvNext;
@@ -69,22 +69,19 @@ impl Block {
         let [batch, tokens, width] = x.dims();
         let head_dim = rope.cos.dims()[3];
         let input = self.norm1.forward(x.clone());
-        // Meta masks the key bias throughout training. Imported inference tensors already contain zeros.
-        let qkv = match &self.qkv.bias {
-            Some(bias) if bias.val().is_require_grad() => {
-                let b = bias.val();
-                let masked = Tensor::cat(
-                    vec![
-                        b.clone().slice_dim(0, 0..width),
-                        Tensor::zeros([width], &x.device()),
-                        b.slice_dim(0, 2 * width..3 * width),
-                    ],
-                    0,
-                );
-                burn::tensor::module::linear(input, self.qkv.weight.val(), Some(masked))
-            }
-            _ => self.qkv.forward(input),
-        };
+        // Meta masks the key bias in every forward, including frozen and imported point models.
+        let bias = self.qkv.bias.as_ref().map(|bias| {
+            let b = bias.val();
+            Tensor::cat(
+                vec![
+                    b.clone().slice_dim(0, 0..width),
+                    Tensor::zeros([width], &x.device()),
+                    b.slice_dim(0, 2 * width..3 * width),
+                ],
+                0,
+            )
+        });
+        let qkv = burn::tensor::module::linear(input, self.qkv.weight.val(), bias);
         let heads = |i| {
             qkv.clone()
                 .slice_dim(2, i * width..(i + 1) * width)

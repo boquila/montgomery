@@ -2,6 +2,35 @@ use super::*;
 use crate::PointStride;
 
 #[test]
+fn transformer_ignores_stored_key_bias_during_inference() {
+    let device = Device::flex();
+    let scale = DinoScale::Small;
+    let width = scale.width();
+    let mut block = Block::new(scale, &device);
+    block.scale1 = Initializer::Ones.init([width], &device);
+    let input = Tensor::random(
+        [1, PREFIX + 4, width],
+        burn::tensor::Distribution::Default,
+        &device,
+    );
+    let rope = Rotary::new(2, 2, Tensor::ones([scale.head_dim() / 4], &device));
+    let expected = block.forward(input.clone(), &rope).into_data();
+    block.qkv.bias = block.qkv.bias.map(|bias| {
+        bias.map(|b| {
+            Tensor::cat(
+                vec![
+                    b.clone().slice_dim(0, 0..width),
+                    Tensor::full([width], 4.0, &device),
+                    b.slice_dim(0, 2 * width..3 * width),
+                ],
+                0,
+            )
+        })
+    });
+    assert_eq!(block.forward(input, &rope).into_data(), expected);
+}
+
+#[test]
 fn embeddings_keep_prefix_tokens_out_of_the_rectangular_grid() {
     let device = Device::flex();
     let model = DinoEmbeddings::new(DinoScale::Small, &device);

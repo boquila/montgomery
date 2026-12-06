@@ -33,7 +33,12 @@ class Block(nn.Module):
 
     def forward(self, x, sin, cos):
         b, n, width = x.shape
-        q, k, v = self.qkv(self.norm1(x)).reshape(b, n, 3, width // self.head_dim, self.head_dim).permute(2, 0, 3, 1, 4).unbind()
+        bias = self.qkv.bias
+        if bias is not None:
+            query, key, value = bias.chunk(3)
+            bias = torch.cat((query, torch.zeros_like(key), value))
+        projected = F.linear(self.norm1(x), self.qkv.weight, bias)
+        q, k, v = projected.reshape(b, n, 3, width // self.head_dim, self.head_dim).permute(2, 0, 3, 1, 4).unbind()
         q, k = self.rotate(q, sin, cos), self.rotate(k, sin, cos)
         attention = ((q @ k.transpose(-2, -1)) / self.head_dim**0.5).softmax(dim=-1)
         x = x + self.proj((attention @ v).transpose(1, 2).reshape(b, n, width)) * self.scale1

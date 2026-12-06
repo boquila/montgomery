@@ -8,7 +8,6 @@ pub const EXPORT_SPEC_VERSION: &str = "montgomery-export-spec-v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExportFamily {
-    Dinov3,
     Yolox,
     Yolov3Tiny,
     Yolov10,
@@ -16,12 +15,12 @@ pub enum ExportFamily {
     Yolov8,
     Yolo12,
     Yolo26,
+    Dinov3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportTask {
-    Embeddings,
     Detect,
     Segment,
     Semantic,
@@ -29,6 +28,7 @@ pub enum ExportTask {
     Classify,
     #[serde(rename = "point-detect")]
     PointDetect,
+    Embeddings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]

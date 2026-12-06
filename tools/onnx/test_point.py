@@ -13,12 +13,27 @@ import onnxruntime as ort
 import torch
 
 from common import _metadata
+from dinov3_adapter import Block
+from dinov3_specs import EncoderSpec
 from environment import verify_ultralytics
 from point import PointGraph
 from ultralytics_adapter import _import_source
 
 
 class PointExportTest(unittest.TestCase):
+    def test_dinov3_ignores_stored_key_bias(self):
+        torch.manual_seed(7)
+        block = Block(EncoderSpec(64, 1, 64))
+        x = torch.randn(1, 11, 64)
+        angles = torch.randn(6, 64)
+        with torch.no_grad():
+            block.scale1.fill_(1)
+            block.qkv.bias[64:128].zero_()
+            expected = block(x, angles.sin(), angles.cos())
+            block.qkv.bias[64:128].fill_(4)
+            actual = block(x, angles.sin(), angles.cos())
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_graph_source_credits_each_point_graph_provider_once(self):
         manifest = {
             "task": "point-detect", "point_stride": 2, "profile": "portable",

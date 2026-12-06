@@ -31,9 +31,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LossFamily {
-    Embeddings,
     YoloxSimOta,
-    PointHeatmap,
     TalDfl,
     TalDflSegment,
     Yolov10DualDfl,
@@ -42,6 +40,8 @@ pub enum LossFamily {
     Semantic,
     Depth,
     Classification,
+    PointHeatmap,
+    Embeddings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

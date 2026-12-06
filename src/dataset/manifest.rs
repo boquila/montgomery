@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "kebab-case")]
 pub enum DatasetFormat {
     Yolo,
-    PointDetect,
     Coco,
     ClassificationFolders,
+    PointDetect,
 }
 
 impl fmt::Display for DatasetFormat {

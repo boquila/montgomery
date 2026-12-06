@@ -28,13 +28,13 @@ fn recommended_worker_count(logical_cpus: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskKind {
-    Embeddings,
     Detect,
-    PointDetect,
     Segment,
     Semantic,
     Depth,
     Classify,
+    PointDetect,
+    Embeddings,
 }
 
 impl TaskKind {
