@@ -1,5 +1,5 @@
 use super::{ConvNext, DinoScale, Encoder};
-use crate::models::point::{PointForward, PointOutput, PointStride};
+use crate::models::point::{PointForward, PointOutput, PointStride, heatmap_projection};
 use burn::{
     module::Module,
     nn::{
@@ -121,8 +121,7 @@ impl DinoPointConfig {
                 width /= 2;
             }
         }
-        let mut heatmap = conv(width, 1, 1, device);
-        heatmap.bias = heatmap.bias.map(|bias| bias.map(|x| x.zeros_like() - 2.19));
+        let heatmap = heatmap_projection(width, device);
         DinoPoint {
             body: (!self.0.is_convnext()).then(|| Encoder::new(self.0, device).freeze()),
             convnext: self

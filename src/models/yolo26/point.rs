@@ -7,8 +7,8 @@ use super::{
         Yolo26SemanticBodyXConfig,
     },
 };
-use crate::models::point::PointForward;
 pub use crate::models::point::{POINT_MAX_DETECTIONS, POINT_STRIDE, PointOutput, PointStride};
+use crate::models::point::{PointForward, heatmap_projection};
 use burn::{
     module::Module,
     nn::conv::{Conv2d, Conv2dConfig},
@@ -72,9 +72,7 @@ macro_rules! point_model {
                         width = next_width;
                     }
                 }
-                let mut heatmap = Conv2dConfig::new([width, 1], [1, 1]).init(device);
-                // Initial center prior of 0.1 keeps background cells from dominating the first updates.
-                heatmap.bias = heatmap.bias.map(|b| b.map(|t| t.zeros_like() - 2.19));
+                let heatmap = heatmap_projection(width, device);
                 $model {
                     body: $body_config.init(device),
                     tower: ConvConfig::new(
