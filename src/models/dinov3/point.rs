@@ -159,7 +159,11 @@ impl DinoPoint {
                 if let Some(body) = &mut self.body {
                     body.periods = body.periods.clone().freeze();
                 }
-                self.convnext = self.convnext.unfreeze();
+                if let Some(body) = &mut self.convnext {
+                    // The decoder consumes the native stage maps before the embedding LayerNorm.
+                    body.downsample = body.downsample.clone().unfreeze();
+                    body.stages = body.stages.clone().unfreeze();
+                }
             }
             BackboneTuning::Last(n) => {
                 if let Some(body) = &mut self.body {
@@ -179,7 +183,6 @@ impl DinoPoint {
                         *down = down.clone().unfreeze();
                         *stage = stage.clone().unfreeze();
                     }
-                    body.norm = body.norm.clone().unfreeze();
                 }
             }
         }

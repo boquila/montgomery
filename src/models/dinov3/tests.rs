@@ -98,3 +98,26 @@ fn tuning_policy_controls_encoder_gradients_and_preserves_rotary_periods() {
         );
     }
 }
+
+#[cfg(feature = "training")]
+#[test]
+fn convnext_tuning_keeps_the_embedding_only_norm_frozen() {
+    use crate::models::point::PointForward;
+
+    let device = Device::flex().autodiff();
+    let model =
+        DinoPointConfig(DinoScale::ConvNextTiny).init_with_stride(PointStride::default(), &device);
+    // The final stage owns 27 block and four downsampling parameters. The embedding norm
+    // is outside the point decoder's computation for every policy.
+    for (policy, frozen) in [
+        (BackboneTuning::Frozen, 180),
+        (BackboneTuning::Last(1), 149),
+        (BackboneTuning::Last(4), 2),
+        (BackboneTuning::All, 2),
+    ] {
+        assert_eq!(
+            model.clone().tune(policy).frozen_encoder_ids().len(),
+            frozen
+        );
+    }
+}

@@ -966,6 +966,13 @@ pub(crate) fn smoke_from_bytes(bytes: &[u8], model_name: &str) -> Result<String,
     let prediction = model.inference(&image).map_err(|error| error.to_string())?;
     let source_size = (image.width(), image.height());
     let valid = match &prediction {
+        Prediction::Embeddings(features) => {
+            !features.image_embedding.is_empty()
+                && features
+                    .image_embedding
+                    .iter()
+                    .all(|value| value.is_finite())
+        }
         Prediction::Detections(items) => ["dog", "bicycle", "person"].iter().all(|name| {
             items
                 .iter()

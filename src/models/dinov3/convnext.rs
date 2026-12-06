@@ -80,7 +80,7 @@ impl ConvBlock {
 pub(super) struct ConvNext {
     pub(super) downsample: Vec<Downsample>,
     pub(super) stages: Vec<Vec<ConvBlock>>,
-    pub(super) norm: LayerNorm,
+    norm: LayerNorm,
 }
 
 impl ConvNext {

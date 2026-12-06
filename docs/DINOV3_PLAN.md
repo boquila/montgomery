@@ -48,8 +48,8 @@ montgomery train --resume <run>/checkpoints/last
 | `--train-backbone` | Parameters updated |
 | --- | --- |
 | `frozen` (default) | Point decoder only. This follows the frozen feature-extraction approach used in DINOv3 downstream evaluation. |
-| A positive integer, e.g. `4` | Decoder, final encoder normalization and the last N transformer blocks or ConvNeXt stages. |
-| `all` | Decoder and all trainable encoder parameters, including the input projection. The rotary periods stay fixed. |
+| A positive integer, e.g. `4` | Decoder and the last N encoder blocks or stages. ViTs also train the final LayerNorm used by their four taps. |
+| `all` | Decoder and the full encoder path that produces its taps, including the input projection. ViT rotary periods and the ConvNeXt embedding-only LayerNorm stay fixed. |
 
 The optimizer learning rate can be set with `--learning-rate`. Resume restores the saved policy, optimizer, EMA and schedule. Starting from a point Burnpack at the same stride transfers the trained head as well. Selecting a different stride initializes a new head.
 
