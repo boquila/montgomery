@@ -42,7 +42,7 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify, point detection |
 | DINOv3 | `S, S+, B, L, H+, 7B` / `T, S, B, L` | Embeddings, point detection |
-| [EfficientNetV2](docs/EFFICIENTNETV2_PLAN.md#import-torchvision-efficientnetv2) | `s, m, l` | Classify |
+| EfficientNetV2 | `s, m, l` | Classify |
 
 ## Rust API
 
@@ -75,7 +75,7 @@ montgomery bench --device gpu --model best.bpk
 
 ## Datasets
 
-Inspect and prepare datasets entirely in Rust, without loading a model:
+Inspect and prepare dataset
 
 ```console
 montgomery data --path dataset/data.yaml
@@ -85,63 +85,35 @@ montgomery data convert --path boxes/data.yaml --to classify --out-dir crops --i
 montgomery data resize --path crops/data.yaml --imgsz 224 --mode letterbox --out-dir small
 ```
 
-Inspection reports image/label counts, label types, class balance, image sizes, missing labels,
-and split leakage. Segmentation-to-detection retains images and replaces masks with boxes;
-classification conversion crops one image per object. Resizing preserves labels and splits.
-`--imgsz 224` fits within 224×224 without stretching or upscaling; `--mode letterbox` produces
-an exact 224×224 padded image, and `--mode stretch` produces an exact size by changing aspect ratio.
-
-Every transformation requires `--out-dir DIRECTORY` for a new dataset or `--override` to replace
-the source dataset after processing. Override retains a recovery backup; existing output
-directories are refused with `--out-dir`.
-Use `--dry-run` to preview a transformation and `--json` for scripting. YOLO, COCO, and class-folder
-datasets are supported in the standard build, without the training feature.
-See [the dataset guide](docs/DATASETS.md) for manifests, options, and complete workflows.
+Preview changes with `--dry-run`. Use `--out-dir` to create a new dataset or `--override` to replace
+the source and keep a backup. See the [dataset guide](docs/DATASETS.md) for formats and resize options.
 
 ## Train
 
 ```console
-# Fresh initialization
+# Train from scratch
 montgomery train --architecture yolo26n --data dataset.yaml --epochs 100
 
-# Pretrained initialization
-montgomery train --model yolo26n.bpk --data dataset.yaml --epochs 100
-
-# Automatically choose a hardware-specific batch size
+# Fine-tune a Burnpack with automatic batch sizing
 montgomery train --model yolo26n.bpk --data dataset.yaml --batch -1 --epochs 100
 
-# Exact continuation (model and dataset come from the training checkpoint)
-montgomery train --resume runs/detect/train-<timestamp>-<pid>/checkpoints/last
+# Resume an interrupted run
+montgomery train --resume path/to/run/checkpoints/last
 ```
 
-Choose one way to start training. Use `--architecture` to train from scratch or `--model` to start
-a fresh run from a Burnpack, including one exported by an earlier run. Montgomery initializes any
-omitted training-only heads. Fine-tuning transfers compatible output weights and biases by class name,
-even when labels change order. New classes keep their initial weights. Matching ignores capitalization
-and surrounding whitespace when the name identifies a single class in each dataset.
-Use `--learning-rate` to set the initial optimizer learning rate for a new run.
-Use `--resume` with a full native checkpoint to restore the model, optimizer, EMA, and training progress.
+Fine-tuning matches output weights by class name and initializes weights for new classes.
+Use `--learning-rate` to set the starting rate and `--save-period` to set the checkpoint interval.
 
-Every run contains:
-
-- `results.csv`, `results.svg`, and `validation.jsonl`
-- `exports/best.bpk` and `exports/last.bpk`
-- `checkpoints/best` and `checkpoints/last`
-
-Only the best and latest resumable models are retained.
-Use `--save-period` to control recovery checkpoints and `--workers` to override automatic CPU
-worker selection.
-`--batch -1` runs isolated WGPU optimizer-step probes, finds the largest fitting microbatch up to
-the training-set size (capped at 1024), and uses 80% of that verified maximum for runtime headroom.
+Each run saves metrics in `results.csv`, a plot in `results.svg`, and validation metrics in `validation.jsonl`.
+Find the best and latest Burnpacks in `exports/` and their resumable checkpoints in `checkpoints/`.
 
 ## Validation
 
 ```console
-montgomery val --model best.bpk --data dataset.yaml
+montgomery val --model best.bpk --data dataset.yaml --json
 ```
 
-Reports task-appropriate metrics for the dataset's validation split. Use `--json` for structured
-output, or `--checkpoint checkpoints/best` to validate a resumable training checkpoint.
+To validate a training checkpoint on its saved dataset, run `montgomery val --checkpoint path/to/run/checkpoints/best`.
 
 ## Export ONNX
 
@@ -149,39 +121,23 @@ output, or `--checkpoint checkpoints/best` to validate a resumable training chec
 montgomery export --model yolo26n.bpk --format onnx
 ```
 
-This reads the explicit Burnpack and writes `yolo26n.onnx`; use `--output` to select another path.
-
-The offline exporter validates the graph with ONNX Runtime. Setup details are in
-[tools/onnx/README.md](tools/onnx/README.md).
+The exporter writes `yolo26n.onnx` and checks it with ONNX Runtime. Use `--output` to change the path.
+See the [ONNX setup guide](tools/onnx/README.md).
 
 ## Develop
 
-Stable Rust is the only requirement to start development
+Use stable Rust for development.
 
 ```console
-git clone https://github.com/boquila/montgomery.git && cd montgomery
-cargo test
-```
-
-Before you open a pull request, run the quick checks:
-
-```console
+git clone https://github.com/boquila/montgomery.git
+cd montgomery
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Changes to training or augmentation also need these:
-
-```console
-cargo clippy --features training --all-targets -- -D warnings
-cargo test --features training --lib
-```
-
-CI runs the full set, including the minimal-library Clippy pass and the slow every-scale model
-tests.
-
-See [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) for new model families.
+See the [verification guide](AGENTS.md#verification) for training and augmentation checks,
+and the [model bring-up guide](docs/MODEL_BRINGUP.md) for new model families.
 
 ![Source image plus classification, detection, instance segmentation, semantic segmentation, and depth estimation of the same image with YOLO26n](docs/tasks-grid.png)
 
