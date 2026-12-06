@@ -56,9 +56,13 @@ pub(super) fn supported(weight: &Tensor<4>) -> bool {
         return false;
     };
     let client = device.client();
-    let matrix = &client.properties().features.matmul;
+    let properties = client.properties();
+    let matrix = &properties.features.matmul;
     weight.dtype() == DType::F32
         && client.name() == "wgpu<spirv>"
+        // SwiftShader miscompiles the fixed convolution kernels. Burn's native convolution
+        // produces finite activations and gradients on the same adapter.
+        && !properties.identity.name.starts_with("SwiftShader")
         && !matrix.cmma.iter().chain(&matrix.mma).any(|tile| {
             matches!(
                 tile.a_type,
