@@ -188,9 +188,7 @@ fn exported_yolo26n_starts_a_new_training_run() {
 }
 
 #[cfg(feature = "training")]
-#[test]
-#[ignore = "runs native WGPU training; use --release"]
-fn native_xy_selects_point_training_and_exports_a_usable_artifact() {
+fn native_xy_fixture() -> Fixture {
     let f = Fixture::new();
     f.file(
         "points.yaml",
@@ -201,6 +199,14 @@ fn native_xy_selects_point_training_and_exports_a_usable_artifact() {
         f.file(&format!("labels/{split}/center.txt"), "0.5 0.5\n");
     }
     f.image("images/train/background.png", [48, 64]);
+    f
+}
+
+#[cfg(feature = "training")]
+#[test]
+#[ignore = "runs native WGPU training; use --release"]
+fn native_xy_selects_point_training_and_exports_a_usable_artifact() {
+    let f = native_xy_fixture();
     let train = f.run(&[
         "train",
         "--architecture",
@@ -257,6 +263,117 @@ fn native_xy_selects_point_training_and_exports_a_usable_artifact() {
             .iter()
             .all(|p| p.as_array().is_some_and(|xy| xy.len() == 2))
     );
+}
+
+#[cfg(feature = "training")]
+#[test]
+#[ignore = "runs native WGPU training; use --release"]
+fn dinov3_embeddings_finetune_on_native_xy_and_reload() {
+    use burn::tensor::Device;
+    use burn_store::{BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot};
+    use montgomery::models::dinov3::{BackboneTuning, DinoEmbeddings, DinoScale};
+    use montgomery::training::checkpoint::CheckpointManifest;
+
+    let f = native_xy_fixture();
+    let source = f.root.join("encoder.bpk");
+    let device = Device::flex();
+    device.seed(42);
+    let encoder_id = montgomery::ModelId::DinoEmbeddings(DinoScale::Small);
+    DinoEmbeddings::new(DinoScale::Small, &device)
+        .save_into(
+            &mut BurnpackStore::from_file(&source)
+                .metadata("montgomery.model", encoder_id.as_str())
+                .metadata("montgomery.task", "embeddings")
+                .with_to_adapter(HalfPrecisionAdapter::new()),
+        )
+        .unwrap();
+
+    let train = f.run(&[
+        "train",
+        "--model",
+        "encoder.bpk",
+        "--data",
+        "points.yaml",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--workers",
+        "1",
+        "--imgsz",
+        "32",
+        "--point-stride",
+        "2",
+        "--train-backbone",
+        "1",
+        "--project",
+        "runs",
+    ]);
+    assert!(
+        train.status.success(),
+        "{}",
+        String::from_utf8_lossy(&train.stderr)
+    );
+    let run = fs::read_dir(f.root.join("runs/point-detect"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest: CheckpointManifest =
+        serde_json::from_slice(&fs::read(run.join("checkpoints/last/manifest.json")).unwrap())
+            .unwrap();
+    let spec = &manifest.config.model;
+    assert_eq!(
+        spec.architecture,
+        montgomery::ModelId::DinoPoints(DinoScale::Small)
+    );
+    assert_eq!(spec.train_backbone, Some(BackboneTuning::Last(1)));
+    assert_eq!(spec.point_stride.unwrap().pixels(), 2);
+    assert_eq!(manifest.state.optimizer_step, 1);
+
+    let exported = run.join("exports/last.bpk");
+    let before = burn_pack::Reader::from_file(&source).unwrap();
+    let after = burn_pack::Reader::from_file(&exported).unwrap();
+    assert_eq!(
+        after.metadata()["montgomery.model"],
+        spec.architecture.as_str()
+    );
+    assert_eq!(after.metadata()["montgomery.point-stride"], "2");
+    assert!(
+        before.tensor_data("body.patch_embed.weight").unwrap()
+            == after.tensor_data("body.patch_embed.weight").unwrap(),
+        "the frozen patch projection changed"
+    );
+    assert!(
+        before.tensor_data("body.norm.beta").unwrap()
+            != after.tensor_data("body.norm.beta").unwrap(),
+        "the unfrozen final normalization did not update"
+    );
+
+    let pack = exported.to_str().unwrap();
+    let val = f.json(&["val", "--model", pack, "--data", "points.yaml", "--json"]);
+    assert_eq!(val["point_metrics"]["labels"], 1);
+    let result = f.json(&[
+        "predict",
+        "--model",
+        pack,
+        "--source",
+        "images/val/center.png",
+        "--confidence",
+        "0",
+        "--output",
+        "prediction.png",
+        "--json",
+    ]);
+    let points = result.as_array().unwrap();
+    assert!(!points.is_empty());
+    for point in points {
+        let xy = point.as_array().unwrap();
+        assert_eq!(xy.len(), 2);
+        assert!((0.0..=64.0).contains(&xy[0].as_f64().unwrap()));
+        assert!((0.0..=48.0).contains(&xy[1].as_f64().unwrap()));
+    }
 }
 
 #[test]
