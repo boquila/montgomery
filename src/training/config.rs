@@ -138,6 +138,13 @@ impl ModelSpec {
         if height == 0 || width == 0 {
             return Err(ConfigError::new("input dimensions must be positive"));
         }
+        if matches!(self.architecture, ModelId::EfficientNet(config) if config.species())
+            && height < 32
+        {
+            return Err(ConfigError::new(
+                "SpeciesNet needs a square input of at least 32 pixels",
+            ));
+        }
         if self.task == TaskKind::Classify {
             if height != width {
                 return Err(ConfigError::new("classification input must be square"));

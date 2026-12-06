@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [dependency-groups]
+speciesnet = ["onnx2torch==1.5.15", "onnx==1.17.0"]
 benchmark-tests = ["filelock", "matplotlib", "pillow", "psutil", "pywin32; sys_platform == 'win32'"]
 
 [tool.uv]

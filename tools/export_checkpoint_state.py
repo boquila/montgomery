@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert a trusted upstream model checkpoint into tensor-only state for Burn import.
 
-The bridge handles Ultralytics modules, YOLOX checkpoints and Meta DINOv3 encoder state dicts. Python and
+The bridge handles Ultralytics, YOLOX, Meta DINOv3, TorchVision EfficientNetV2 and SpeciesNet. Python and
 PyTorch are development-time dependencies only; Montgomery runtime commands consume ``.bpk``.
 """
 
@@ -95,7 +95,7 @@ def state_sha256(state: Mapping[str, torch.Tensor]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("input", type=Path, help="trusted upstream .pt or .pth checkpoint")
+    parser.add_argument("input", type=Path, help="trusted upstream .pt/.pth checkpoint or unpacked SpeciesNet release directory")
     parser.add_argument("output", type=Path, help="tensor-only .pt state for pack-weights")
     parser.add_argument("--state-sha256", type=Path, help="write a digest of sorted FP32 tensor names, shapes and values")
     parser.add_argument("--dinov3-weights", choices=["lvd1689m", "sat493m"],
@@ -103,20 +103,41 @@ def main() -> None:
     args = parser.parse_args()
 
     # Official checkpoints contain pickled model classes. Only run this converter on trusted files.
-    checkpoint = torch.load(args.input, map_location="cpu", weights_only=False)
-    if not isinstance(checkpoint, Mapping):
-        raise TypeError("checkpoint root is not a mapping")
-    payload = checkpoint.get("ema") or checkpoint.get("model")
-    tensors = tensor_state(checkpoint if payload is None else payload)
-    if "rope_embed.periods" in tensors or "downsample_layers.0.0.weight" in tensors:
-        satellite = (args.dinov3_weights == "sat493m" if args.dinov3_weights else "sat493m" in args.input.name.lower())
-        tensors = dinov3_state(tensors, satellite=satellite)
-    elif args.dinov3_weights:
-        raise ValueError("--dinov3-weights requires a Meta DINOv3 encoder state")
+    classifier = None
+    if args.input.is_dir():
+        from efficientnet_state import import_species
+        if args.dinov3_weights:
+            parser.error("--dinov3-weights requires a Meta DINOv3 encoder state")
+        tensors, classifier = import_species(args.input)
+    else:
+        checkpoint = torch.load(args.input, map_location="cpu", weights_only=False)
+        if not isinstance(checkpoint, Mapping):
+            raise TypeError("checkpoint root is not a mapping")
+        payload = checkpoint.get("ema") or checkpoint.get("model")
+        tensors = tensor_state(checkpoint if payload is None else payload)
+        if ("features.1.0.block.0.0.weight" in tensors
+                and tensors["features.1.0.block.0.0.weight"].shape in ((24, 24, 3, 3), (32, 32, 3, 3))):
+            if args.dinov3_weights:
+                parser.error("--dinov3-weights requires a Meta DINOv3 encoder state")
+            from efficientnet_state import torchvision_state, metadata
+            tensors, weights, architecture = torchvision_state(tensors)
+            classifier = metadata(args.input, architecture, weights.meta["categories"], args.input.name)
+            # Credit official TorchVision weights even if the downloaded file has been renamed.
+            hash_prefix = Path(weights.url).stem.rsplit("-", 1)[-1]
+            if classifier["sha256"].startswith(hash_prefix):
+                classifier["source"] = f"torchvision {weights} ({weights.url})"
+        elif "rope_embed.periods" in tensors or "downsample_layers.0.0.weight" in tensors:
+            satellite = (args.dinov3_weights == "sat493m" if args.dinov3_weights else "sat493m" in args.input.name.lower())
+            tensors = dinov3_state(tensors, satellite=satellite)
+        elif args.dinov3_weights:
+            raise ValueError("--dinov3-weights requires a Meta DINOv3 encoder state")
     state = {name: tensor.detach().float().cpu() for name, tensor in tensors.items()}
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": state}, args.output)
+    payload = {"model": state}
+    if classifier is not None:
+        payload["classifier"] = classifier
+    torch.save(payload, args.output)
     if args.state_sha256:
         args.state_sha256.write_text(state_sha256(state) + "\n", encoding="ascii")
     parameters = sum(tensor.numel() for tensor in state.values())

@@ -6,7 +6,7 @@
 //! YOLO26-seg (n/s/m/l/x), and YOLOv8-seg (n/s/m/l/x) instance segmentation, the
 //! YOLO26-sem (n/s/m/l/x) semantic segmentation, the YOLO26-depth (n/s/m/l/x) monocular
 //! depth estimation, DINOv3 embeddings, class-agnostic point detection with YOLO26 and DINOv3, and the
-//! YOLO26-cls/YOLO11-cls/YOLOv8-cls (n/s/m/l/x) ImageNet-1k classification. Model inference and
+//! YOLO26-cls/YOLO11-cls/YOLOv8-cls and EfficientNetV2 classifiers, including SpeciesNet. Model inference and
 //! post-processing run from Rust, on the Flex CPU backend by default, or on the Wgpu GPU backend
 //! (Vulkan/DX12/Metal) when built with the `gpu` feature. No Python runtime or ONNX runtime is
 //! involved.
@@ -47,6 +47,7 @@ use std::{
 #[cfg(feature = "pretrained")]
 use crate::data::IMAGENET_CLASSES;
 use crate::data::{LetterboxedImage, classify_transform};
+use crate::models::efficientnetv2::EfficientConfig;
 use crate::models::point::POINT_MAX_DETECTIONS;
 pub use crate::models::point::PointStride;
 #[cfg(feature = "pretrained")]
@@ -120,6 +121,8 @@ macro_rules! model_catalog {
         $( $(#[$wire_attr:meta])* $variant:ident => $name:literal, )+
         ;
         $( $scale:ident => ($embedding:ident, $point:ident), )+
+        ;
+        $( $config:ident => $wire:ident => $efficient_name:literal, )+
     ) => {
         /// Stable identifier for a model architecture/scale in the Montgomery catalog.
         #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +133,7 @@ macro_rules! model_catalog {
             $( $variant, )+
             DinoEmbeddings(models::dinov3::DinoScale),
             DinoPoints(models::dinov3::DinoScale),
+            EfficientNet(EfficientConfig),
         }
 
         #[derive(Serialize, Deserialize)]
@@ -138,12 +142,14 @@ macro_rules! model_catalog {
             $default,
             $( $(#[$wire_attr])* $variant, )+
             $( $embedding, $point, )+
+            $( #[serde(rename = $efficient_name)] $wire, )+
         }
 
         impl From<ModelId> for WireModelId {
             fn from(id: ModelId) -> Self {
                 use models::dinov3::DinoScale;
                 match id {
+                    $( ModelId::EfficientNet(EfficientConfig::$config) => Self::$wire, )+
                     ModelId::$default => Self::$default,
                     $( ModelId::$variant => Self::$variant, )+
                     $( ModelId::DinoEmbeddings(DinoScale::$scale) => Self::$embedding,
@@ -156,6 +162,7 @@ macro_rules! model_catalog {
             fn from(id: WireModelId) -> Self {
                 use models::dinov3::DinoScale;
                 match id {
+                    $( WireModelId::$wire => Self::EfficientNet(EfficientConfig::$config), )+
                     WireModelId::$default => Self::$default,
                     $( WireModelId::$variant => Self::$variant, )+
                     $( WireModelId::$embedding => Self::DinoEmbeddings(DinoScale::$scale),
@@ -166,15 +173,17 @@ macro_rules! model_catalog {
 
         impl ModelId {
             /// Exhaustive catalog used by registries whose coverage must track every public model.
-            pub const ALL: [Self; 98] = [
+            pub const ALL: [Self; 103] = [
                 $( Self::DinoEmbeddings(models::dinov3::DinoScale::$scale),
                    Self::DinoPoints(models::dinov3::DinoScale::$scale), )+
                 Self::$default,
                 $( Self::$variant, )+
+                $( Self::EfficientNet(EfficientConfig::$config), )+
             ];
 
             pub const fn as_str(self) -> &'static str {
                 match self {
+                    $(Self::EfficientNet(EfficientConfig::$config) => $efficient_name,)+
                     Self::$default => $default_name,
                     $( Self::$variant => $name, )+
                     Self::DinoEmbeddings(scale) => scale.model_name(false),
@@ -280,6 +289,12 @@ model_catalog!(
     ConvNextSmall => (Dinov3ConvnextSmall, Dinov3ConvnextSmallPoint),
     ConvNextBase => (Dinov3ConvnextBase, Dinov3ConvnextBasePoint),
     ConvNextLarge => (Dinov3ConvnextLarge, Dinov3ConvnextLargePoint),
+    ;
+    Small => Efficientnetv2S => "efficientnetv2-s",
+    Medium => Efficientnetv2M => "efficientnetv2-m",
+    Large => Efficientnetv2L => "efficientnetv2-l",
+    SpeciesCrop => SpeciesnetCrop => "speciesnet-crop",
+    SpeciesFull => SpeciesnetFull => "speciesnet-full",
 );
 
 impl ModelId {
@@ -301,6 +316,7 @@ impl ModelId {
     /// Default square input side for this catalog model.
     pub const fn default_input_size(self) -> usize {
         match self {
+            Self::EfficientNet(config) => config.input_size(),
             Self::DinoEmbeddings(_) => 224,
             Self::DinoPoints(_) => 512,
             Self::YoloxNano | Self::YoloxTiny => 416,
@@ -376,6 +392,7 @@ impl ModelId {
             | Self::Yolo26MCls
             | Self::Yolo26LCls
             | Self::Yolo26XCls => ModelTask::Classification,
+            Self::EfficientNet(_) => ModelTask::Classification,
             Self::DinoEmbeddings(_) => ModelTask::Embeddings,
             Self::DinoPoints(_)
             | Self::Yolo26NPoint
@@ -417,21 +434,6 @@ impl FromStr for ModelId {
     type Err = String;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        if let Some(name) = value.strip_prefix("dinov3-") {
-            let (name, point) = name
-                .strip_suffix("-point")
-                .map_or((name, false), |n| (n, true));
-            if let Some(scale) = models::dinov3::DinoScale::ALL
-                .into_iter()
-                .find(|s| s.name() == name)
-            {
-                return Ok(if point {
-                    Self::DinoPoints(scale)
-                } else {
-                    Self::DinoEmbeddings(scale)
-                });
-            }
-        }
         match value {
             "yolox-nano" | "yolox_nano" | "nano" => Ok(Self::YoloxNano),
             "yolox-tiny" | "yolox_tiny" | "tiny" => Ok(Self::YoloxTiny),
@@ -511,13 +513,13 @@ impl FromStr for ModelId {
             "yolo26m-point" | "yolo26m_point" => Ok(Self::Yolo26MPoint),
             "yolo26l-point" | "yolo26l_point" => Ok(Self::Yolo26LPoint),
             "yolo26x-point" | "yolo26x_point" => Ok(Self::Yolo26XPoint),
-            _ => Err(format!(
+            _ => Self::ALL.into_iter().find(|id| id.as_str() == value).ok_or_else(|| format!(
                 "unknown model '{value}'; available models: yolox-nano/tiny/s/m/l/x, \
                  yolov3-tinyu, yolov10n/s/m/b/l/x, yolo11n/s/m/l/x, yolo11n/s/m/l/x-seg, \
                  yolo11n/s/m/l/x-cls, yolov8n/s/m/l/x, yolov8n/s/m/l/x-seg, yolov8n/s/m/l/x-cls, \
                  yolo12n/s/m/l/x, yolo26n/s/m/l/x, yolo26n/s/m/l/x-seg, yolo26n/s/m/l/x-sem, \
                  yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n/s/m/l/x-point, \
-                 dinov3-<backbone> and its -point variant"
+                 dinov3-<backbone> and its -point variant, efficientnetv2-s/m/l, speciesnet-crop/full"
             )),
         }
     }
@@ -971,6 +973,7 @@ impl<M: burn::module::Module + crate::models::point::PointForward> PointRuntime 
 #[cfg_attr(not(feature = "pretrained"), allow(dead_code))]
 enum RuntimeModel {
     Embeddings(Box<models::dinov3::DinoEmbeddings>),
+    EfficientNet(Box<models::efficientnetv2::EfficientNet>),
     Yolox(Box<Yolox>),
     Yolov3Tiny(Box<Yolov3Tiny>),
     Yolov10N(Box<crate::models::yolov10::Yolov10N>),
@@ -1241,6 +1244,17 @@ fn parse_artifact_metadata(metadata_bytes: &[u8]) -> Result<ArtifactMetadata> {
         })
         .transpose()?;
 
+    if let Some(ModelId::EfficientNet(config)) = model_id {
+        if class_names.is_none() {
+            return Err("EfficientNetV2 artifact must include its ordered class names".into());
+        }
+        if config.species() && input_size.is_some_and(|size| size < 32) {
+            return Err(
+                "SpeciesNet needs at least 32 pixels for its five stride-two convolutions".into(),
+            );
+        }
+    }
+
     let point_stride = metadata
         .get("montgomery.point-stride")
         .map(|s| s.parse::<PointStride>())
@@ -1467,6 +1481,9 @@ fn run_model_loader(
         ModelId::Yolo26MCls => Box::new(prepared!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
         ModelId::Yolo26LCls => Box::new(prepared!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
         ModelId::Yolo26XCls => Box::new(prepared!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
+        ModelId::EfficientNet(config) => Box::new(
+            prepared!(@init RuntimeModel::EfficientNet, |device| config.init_with_classes(num_classes, device)),
+        ),
         ModelId::DinoEmbeddings(scale) => Box::new(move |device| {
             Ok(RuntimeModel::Embeddings(Box::new(load_burnpack(
                 models::dinov3::DinoEmbeddings::new(scale, device),
@@ -3062,36 +3079,38 @@ impl Predictor {
 
     /// Run image classification on an already-decoded image.
     ///
-    /// Returns the top-5 classes by probability (Ultralytics' `probs.top5` convention), in
-    /// descending order. Requires a YOLOv8, YOLO11, or YOLO26 `-cls` model; detect models should
-    /// use [`Predictor::predict`]. The input mirrors Ultralytics' classify inference transform:
-    /// bilinear resize of the shortest edge to 224 px (anti-aliased), a centered 224x224 crop, and
-    /// RGB values scaled to `[0, 1]`.
+    /// Returns up to five classes by descending probability using the artifact's vocabulary and image profile.
+    /// A SpeciesNet crop artifact accepts an already cropped region.
     pub fn predict_classification(&self, image: &DynamicImage) -> Result<Vec<Classification>> {
         if self.task() != ModelTask::Classification {
-            return Err(format!("{} is not a classification model; class probabilities are available for the yolo26n/s/m/l/x-cls, yolo11n/s/m/l/x-cls, and yolov8n/s/m/l/x-cls variants", self.model_id).into());
+            return Err(format!("{} is not a classification model", self.model_id).into());
         }
         if image.width() == 0 || image.height() == 0 {
             return Err("classification requires a nonempty image".into());
         }
-        let input = image_to_tensor(classify_transform(image, self.input_size), &self.device)
-            .unsqueeze::<4>();
+        let input = image_to_tensor(
+            classify_transform(image, self.input_size, self.model_id),
+            &self.device,
+        )
+        .unsqueeze::<4>()
+            / 255.0;
         let output = match &self.model {
-            RuntimeModel::Yolo26ClsN(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo26ClsS(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo26ClsM(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo26ClsL(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo26ClsX(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo11ClsN(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo11ClsS(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo11ClsM(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo11ClsL(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolo11ClsX(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolov8ClsN(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolov8ClsS(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolov8ClsM(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolov8ClsL(model) => model.classify(input / 255.0),
-            RuntimeModel::Yolov8ClsX(model) => model.classify(input / 255.0),
+            RuntimeModel::EfficientNet(model) => model.forward(input),
+            RuntimeModel::Yolo26ClsN(model) => model.classify(input),
+            RuntimeModel::Yolo26ClsS(model) => model.classify(input),
+            RuntimeModel::Yolo26ClsM(model) => model.classify(input),
+            RuntimeModel::Yolo26ClsL(model) => model.classify(input),
+            RuntimeModel::Yolo26ClsX(model) => model.classify(input),
+            RuntimeModel::Yolo11ClsN(model) => model.classify(input),
+            RuntimeModel::Yolo11ClsS(model) => model.classify(input),
+            RuntimeModel::Yolo11ClsM(model) => model.classify(input),
+            RuntimeModel::Yolo11ClsL(model) => model.classify(input),
+            RuntimeModel::Yolo11ClsX(model) => model.classify(input),
+            RuntimeModel::Yolov8ClsN(model) => model.classify(input),
+            RuntimeModel::Yolov8ClsS(model) => model.classify(input),
+            RuntimeModel::Yolov8ClsM(model) => model.classify(input),
+            RuntimeModel::Yolov8ClsL(model) => model.classify(input),
+            RuntimeModel::Yolov8ClsX(model) => model.classify(input),
             _ => unreachable!("prepare_classification rejects non-classification models"),
         };
         let probs: Vec<f32> = output
@@ -3319,6 +3338,9 @@ pub fn pack_weights_to_with_options(
                 ModelId::Yolo26MCls => pack_variant!(Yolo26ClsMConfig),
                 ModelId::Yolo26LCls => pack_variant!(Yolo26ClsLConfig),
                 ModelId::Yolo26XCls => pack_variant!(Yolo26ClsXConfig),
+                ModelId::EfficientNet(config) => models::efficientnetv2::weights::pack(
+                    config, model_id, &input, &output, &device,
+                )?,
                 ModelId::DinoEmbeddings(scale) => models::dinov3::weights::pack(
                     &mut models::dinov3::DinoEmbeddings::new(scale, &device),
                     model_id,

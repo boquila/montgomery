@@ -130,6 +130,14 @@ def preflight(family: str, ultralytics_repo: Path, yolox_repo: Path) -> dict[str
     versions = _require_modules()
     if family == "yolox":
         verify_yolox(yolox_repo)
+    elif family == "efficientnetv2":
+        try:
+            import torchvision
+        except ImportError as exc:
+            raise PreflightError("EfficientNetV2 export requires torchvision==0.28.0") from exc
+        versions["torchvision"] = torchvision.__version__
+        if torchvision.__version__.split("+", 1)[0] != "0.28.0":
+            raise PreflightError(f"expected torchvision==0.28.0, found {torchvision.__version__}")
     elif family != "dinov3":
         verify_ultralytics(ultralytics_repo)
     return versions

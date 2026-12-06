@@ -72,7 +72,9 @@ def main() -> int:
     yolox = source if manifest["family"] == "yolox" else Path(".")
     versions = preflight(manifest["family"], ultralytics, yolox)
 
-    if manifest["family"] == "dinov3":
+    if manifest["family"] == "efficientnetv2":
+        from efficientnet_adapter import build
+    elif manifest["family"] == "dinov3":
         from dinov3_adapter import build
     elif manifest["family"] == "yolox":
         from yolox_adapter import build

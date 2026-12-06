@@ -65,7 +65,8 @@ impl OnnxExportOptions {
             .model_id
             .expect("model_metadata requires a model ID");
         let mut options = Self::for_model(model, output);
-        if model.task() != crate::ModelTask::Classification
+        if (model.task() != crate::ModelTask::Classification
+            || matches!(model, ModelId::EfficientNet(_)))
             && let Some(side) = metadata.input_size
         {
             options.input_shape = [1, 3, side, side];
@@ -262,6 +263,20 @@ fn export_staged(
     let staged_data = external_data_path(&staged_onnx);
     let (git_commit, git_dirty) = git_identity(repository);
     let preprocessing = match spec.family {
+        ExportFamily::Efficientnetv2 => match model_id {
+            ModelId::EfficientNet(crate::EfficientConfig::SpeciesCrop) => {
+                "caller-supplied crop resized bilinearly to the square input without antialiasing; RGB in [0,1]"
+            }
+            ModelId::EfficientNet(crate::EfficientConfig::SpeciesFull) => {
+                "trim 30 percent of height (up to 400 pixels), centered; resize bilinearly without antialiasing; RGB in [0,1]"
+            }
+            ModelId::EfficientNet(crate::EfficientConfig::Large) => {
+                "bicubic shortest-edge resize and center crop to input size; unit RGB; normalization inside graph"
+            }
+            _ => {
+                "bilinear shortest-edge resize and center crop to input size; unit RGB; normalization inside graph"
+            }
+        },
         ExportFamily::Dinov3 if spec.task == ExportTask::Embeddings => {
             "unit RGB with normalization inside the graph; default image transform is bicubic shortest edge 256 and centered 224 crop"
         }
@@ -276,7 +291,10 @@ fn export_staged(
         }
         _ => "stride-aligned centered letterbox; fill 114; RGB divided by 255",
     };
-    let graph_source = if spec.family == ExportFamily::Dinov3 {
+    let graph_source = if matches!(
+        spec.family,
+        ExportFamily::Dinov3 | ExportFamily::Efficientnetv2
+    ) {
         GraphSourceManifest {
             kind: "montgomery".into(),
             expected_revision: git_commit.clone(),
@@ -466,8 +484,21 @@ fn validate_options(
             "argument validation: input shape must be [N,3,H,W] with positive dimensions".into(),
         );
     }
-    if spec.task == ExportTask::Classify && (height != 224 || width != 224) {
-        return Err("argument validation: classification export is fixed to 224x224".into());
+    if spec.family == ExportFamily::Efficientnetv2 && height != width {
+        return Err("argument validation: EfficientNetV2 export requires square inputs".into());
+    }
+    if matches!(spec.model_id, ModelId::EfficientNet(config) if config.species()) && height < 32 {
+        return Err("argument validation: SpeciesNet needs at least 32 pixels".into());
+    }
+    if spec.task == ExportTask::Classify
+        && spec.family != ExportFamily::Efficientnetv2
+        && (height != spec.default_input[2] || width != spec.default_input[3])
+    {
+        return Err(format!(
+            "argument validation: classification export is fixed to {}x{}",
+            spec.default_input[2], spec.default_input[3]
+        )
+        .into());
     }
     if spec.task != ExportTask::Classify && (height % spec.stride != 0 || width % spec.stride != 0)
     {
@@ -662,6 +693,7 @@ fn git_identity(root: &Path) -> (String, bool) {
 
 fn family_name(family: ExportFamily) -> &'static str {
     match family {
+        ExportFamily::Efficientnetv2 => "efficientnetv2",
         ExportFamily::Dinov3 => "dinov3",
         ExportFamily::Yolox => "yolox",
         ExportFamily::Yolov3Tiny => "yolov3-tiny",

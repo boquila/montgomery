@@ -153,9 +153,9 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
                 end_to_end: false,
             }
         }
-        Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls | Yolov8NCls
-        | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls | Yolo26SCls
-        | Yolo26MCls | Yolo26LCls | Yolo26XCls => TrainingRecipe {
+        EfficientNet(_) | Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls
+        | Yolov8NCls | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls
+        | Yolo26SCls | Yolo26MCls | Yolo26LCls | Yolo26XCls => TrainingRecipe {
             loss: LossFamily::Classification,
             levels: 0,
             reg_max: 0,
@@ -228,8 +228,22 @@ macro_rules! classification_task {
 }
 
 classification_task!(
-    Yolo11ClsN, Yolo11ClsS, Yolo11ClsM, Yolo11ClsL, Yolo11ClsX, Yolo26ClsN, Yolo26ClsS, Yolo26ClsM,
-    Yolo26ClsL, Yolo26ClsX, Yolov8ClsN, Yolov8ClsS, Yolov8ClsM, Yolov8ClsL, Yolov8ClsX,
+    crate::models::efficientnetv2::EfficientNet,
+    Yolo11ClsN,
+    Yolo11ClsS,
+    Yolo11ClsM,
+    Yolo11ClsL,
+    Yolo11ClsX,
+    Yolo26ClsN,
+    Yolo26ClsS,
+    Yolo26ClsM,
+    Yolo26ClsL,
+    Yolo26ClsX,
+    Yolov8ClsN,
+    Yolov8ClsS,
+    Yolov8ClsM,
+    Yolov8ClsL,
+    Yolov8ClsX,
 );
 
 impl TrainableTask for Yolov3Tiny {

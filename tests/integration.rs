@@ -204,7 +204,7 @@ fn model_ids_preserve_serde_variant_indices_and_names() {
 
 #[test]
 fn model_catalog_is_a_consistent_public_registry() {
-    assert_eq!(ModelId::ALL.len(), 98);
+    assert_eq!(ModelId::ALL.len(), 103);
     assert_eq!(ModelId::default(), ModelId::YoloxNano);
 
     let mut canonical_names = HashSet::new();
@@ -225,6 +225,10 @@ fn model_catalog_is_a_consistent_public_registry() {
             224
         } else if matches!(model, ModelId::DinoPoints(_)) {
             512
+        } else if name == "efficientnetv2-s" {
+            384
+        } else if matches!(model, ModelId::EfficientNet(_)) {
+            480
         } else if name.ends_with("-cls") {
             CLASSIFY_INPUT_SIZE
         } else if name.ends_with("-sem") {
@@ -245,7 +249,7 @@ fn model_catalog_is_a_consistent_public_registry() {
             ModelTask::Embeddings
         } else if name.ends_with("-point") {
             ModelTask::PointDetection
-        } else if name.ends_with("-cls") {
+        } else if name.ends_with("-cls") || matches!(model, ModelId::EfficientNet(_)) {
             ModelTask::Classification
         } else if name.ends_with("-sem") {
             ModelTask::Semantic

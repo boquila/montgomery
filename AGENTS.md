@@ -26,6 +26,7 @@ math explicit where the architecture or checkpoint requires it.
   `-cls` variants. YOLO26 additionally provides inference-only `-sem` semantic-segmentation
   variants (dense class maps, no boxes; see `src/models/yolo26/semantic.rs`) and `-depth`
   monocular depth-estimation variants (dense meters, no boxes; see `src/models/yolo26/depth.rs`).
+- `src/models/efficientnetv2/`: experimental TorchVision S/M/L classifiers and SpeciesNet crop/whole-image M graphs. The converter embeds ordered labels and checkpoint provenance.
 - `src/data/letterbox.rs`: inference preprocessing and reversible source-image geometry.
 - `src/data/augmentation/`: feature-gated, traceable detect/segment/classify augmentation pinned
   to Ultralytics `v8.4.117-2-g461196cf0`. Parity lives in the `augmentation` module of
@@ -140,7 +141,7 @@ rescaling. Golden tensor tests are the authority for these quirks.
 - `InstanceMask` is boolean source-image coverage. Map pixels through the same retained letterbox
   geometry used for boxes. `predict()` returns the box branch; `predict_segmentation()` returns
   masks.
-- Classification uses the Ultralytics 224 px anti-aliased shortest-edge resize, centered crop, RGB
+- YOLO classification uses the Ultralytics 224 px anti-aliased shortest-edge resize, centered crop, RGB
   `[0, 1]`, and a 1000-way softmax. End-to-end parity compares the top-5 set and probabilities,
   since near-tied class order is resize-rounding sensitive.
 - Semantic segmentation (`yolo26n/s/m/l/x-sem`, inference-only) reuses the stride-32

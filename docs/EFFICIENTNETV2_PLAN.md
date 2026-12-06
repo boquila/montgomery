@@ -4,6 +4,21 @@ Bring up `efficientnetv2-s` as an experimental Montgomery classifier using Torch
 pretrained ImageNet-1K weights. The first milestone is a native `efficientnetv2-s.bpk` that
 works with `Predictor::predict_classification` and `montgomery predict --json`.
 
+## Implementation and verification
+
+TorchVision S/M/L and the Google SpeciesNet 4.0.3a/b classifiers use the same Rust blocks, with separate input profiles. The SpeciesNet releases supply an NHWC FX model with folded convolution biases, asymmetric downsampling padding and a 2,498-way classifier. The converter reads the release manifest, preserves its label order and embeds the source SHA-256. See the [conversion commands](../README.md#import-a-speciesnet-classifier).
+
+To reproduce the parity checks, use the conversion commands to create `target/<architecture>-state.pt` and the root-level Burnpack. Then generate the fixture for each model, for example:
+
+```console
+uv run --project tools --group speciesnet tools/export_efficientnet_fixtures.py speciesnet-full target/speciesnet wildlife.jpg target
+cargo test --release --lib speciesnet_full_parity -- --ignored --test-threads 1
+```
+
+The fixture contains the preprocessed image, sampled stem, third stage, top and pooled activations, every FP32 logit and the upstream top five. Each sampled value and logit must agree within `2e-4 * (1 + abs(reference))`. The reloaded FP16 Burnpack must return the same five IDs and names on the source image, with an absolute probability tolerance of 0.02 to cover FP16 weights and resize rounding. The reference images used for verification were `docs/dog_bike_man.jpg` for TorchVision and Google's `test_data/african_elephants.jpg` for SpeciesNet.
+
+On that elephant image the whole-image release predicted African elephant with probability 0.993815 in PyTorch and 0.993808 in the FP16 Burnpack on Flex CPU. Both SpeciesNet models retained the upstream top five on CPU and WGPU. A two-class EfficientNetV2-S fine-tune also completed on WGPU, resumed from the first epoch, and exported a 64-pixel Burnpack and portable ONNX with the custom labels.
+
 ## Pretrained inference
 
 1. **Capture a reference.** Use the locked TorchVision in `tools/` and

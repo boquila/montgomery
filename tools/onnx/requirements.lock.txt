@@ -1,6 +1,8 @@
 # Dedicated development-time ONNX export environment. Never installed by the Rust CLI.
 # Python >=3.11,<3.15
 torch==2.13.0
+# EfficientNetV2 graph and checkpoint layout.
+torchvision==0.28.0
 numpy==2.4.6
 safetensors==0.6.2
 onnx==1.20.1

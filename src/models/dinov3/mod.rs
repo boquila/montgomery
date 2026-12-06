@@ -23,11 +23,7 @@ pub use scale::DinoScale;
 mod convnext;
 use convnext::ConvNext;
 
-fn normalize(rgb: Tensor<4>) -> Tensor<4> {
-    let device = rgb.device();
-    let channel = |values: [f32; 3]| Tensor::<1>::from_data(values, &device).reshape([1, 3, 1, 1]);
-    (rgb - channel([0.485, 0.456, 0.406])) / channel([0.229, 0.224, 0.225])
-}
+use super::imagenet_normalize as normalize;
 
 const PREFIX: usize = 5;
 

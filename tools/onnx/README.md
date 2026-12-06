@@ -20,7 +20,7 @@ uv pip install --python target/.venv/Scripts/python.exe -r tools/onnx/requiremen
 ```
 
 Linux/macOS use `target/.venv/bin/python`. The command installs the export dependencies and the
-requirements of the pinned Ultralytics checkout. For DINOv3 or YOLOX alone, omit `../ultralytics`.
+requirements of the pinned Ultralytics checkout. For EfficientNetV2, DINOv3 or YOLOX alone, omit `../ultralytics`.
 DINOv3 uses the adapter included with Montgomery. YOLOX requires the official `0.1.1rc0`
 source checkout at `target/yolox-ref/YOLOX-0.1.1rc0` or an explicit `--yolox-repo`; the bridge
 checks the SHA-256 of every graph source file it copies, so an ancestor Git repository cannot be

@@ -274,6 +274,7 @@ struct ClassificationBatchSource<'a> {
     images: &'a [PathBuf],
     device: &'a Device,
     pipeline: ClassificationPipeline,
+    use_inference_crop: bool,
     order: Vec<usize>,
     epoch: u64,
     next_sample: usize,
@@ -294,6 +295,8 @@ impl<'a> ClassificationBatchSource<'a> {
             labels: dataset.classification_labels(),
             images,
             device,
+            use_inference_crop: !training
+                && matches!(config.model.architecture, ModelId::EfficientNet(_)),
             pipeline: ClassificationPipeline::new(
                 config
                     .augmentation
@@ -341,8 +344,16 @@ impl<'a> ClassificationBatchSource<'a> {
             self.config.batch_size,
             [channels, height, width],
             |_, position, index, slot| {
-                let (image, class_id, metadata) =
-                    load_classification_image(self.config, &self.labels, &self.images[index])?;
+                let (image, class_id, metadata) = load_classification_image(
+                    self.config,
+                    &self.labels,
+                    &self.images[index],
+                    self.use_inference_crop,
+                )?;
+                if self.use_inference_crop {
+                    format(&self.pipeline, image, slot)?;
+                    return Ok((class_id, metadata));
+                }
                 let key = SeedKey {
                     run_seed: self.config.seed,
                     epoch: self.epoch,
@@ -1750,6 +1761,7 @@ fn train_inner(
         ModelId::Yolo26MPoint => run_point!(Yolo26MPointConfig),
         ModelId::Yolo26LPoint => run_point!(Yolo26LPointConfig),
         ModelId::Yolo26XPoint => run_point!(Yolo26XPointConfig),
+        ModelId::EfficientNet(architecture) => run!(architecture),
         ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
         ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
         ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
@@ -2237,6 +2249,19 @@ where
     let frozen = model.frozen_parameters().into_iter().collect();
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
+        if matches!(trainer.config.model.architecture, ModelId::EfficientNet(_)) {
+            // Restart the dropout/stochastic-depth stream at each resumable epoch boundary.
+            let seed = crate::training::data::loader::derived_seed(
+                trainer.state.global_seed,
+                trainer.state.epoch as u64,
+                "dropout",
+                0,
+                0,
+            );
+            options
+                .device
+                .seed(u64::from_le_bytes(seed[..8].try_into().unwrap()));
+        }
         let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
             trainer.train_batches(
                 model,
@@ -2431,6 +2456,7 @@ fn load_classification_image(
     config: &TrainingConfig,
     labels: &crate::dataset::manifest::ClassificationLabels<'_>,
     path: &std::path::Path,
+    use_inference_crop: bool,
 ) -> Result<(ByteImage, u32, ImageMeta), Box<dyn Error + Send + Sync>> {
     let class_id = labels.class_id(path).ok_or_else(|| {
         format!(
@@ -2438,8 +2464,18 @@ fn load_classification_image(
             path.display()
         )
     })?;
-    let rgb = image::open(path)?.into_rgb8();
-    let source_size = [rgb.width(), rgb.height()];
+    let decoded = image::open(path)?;
+    let source_size = [decoded.width(), decoded.height()];
+    let rgb = if use_inference_crop {
+        crate::data::classify_transform(
+            &decoded,
+            config.model.input_size[0],
+            config.model.architecture,
+        )
+    } else {
+        decoded
+    }
+    .into_rgb8();
     let image = ByteImage::new(
         rgb.width() as usize,
         rgb.height() as usize,
@@ -2879,6 +2915,7 @@ fn validate_resolved(
         }};
     }
     match config.model.architecture {
+        ModelId::EfficientNet(architecture) => run!(architecture),
         ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
         ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
         ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
@@ -3021,6 +3058,7 @@ macro_rules! classification_forward {
 }
 
 classification_forward!(
+    crate::models::efficientnetv2::EfficientNet,
     crate::models::yolo11::Yolo11ClsN,
     crate::models::yolo11::Yolo11ClsS,
     crate::models::yolo11::Yolo11ClsM,
@@ -3414,6 +3452,7 @@ fn export_inner(
             ModelId::Yolo11MSeg => save!(crate::models::yolo11::Yolo11SegMConfig),
             ModelId::Yolo11LSeg => save!(crate::models::yolo11::Yolo11SegLConfig),
             ModelId::Yolo11XSeg => save!(crate::models::yolo11::Yolo11SegXConfig),
+            ModelId::EfficientNet(config) => save!(config),
             ModelId::Yolo11NCls => save!(Yolo11ClsNConfig),
             ModelId::Yolo11SCls => save!(Yolo11ClsSConfig),
             ModelId::Yolo11MCls => save!(Yolo11ClsMConfig),

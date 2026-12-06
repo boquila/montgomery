@@ -16,6 +16,7 @@ pub enum ExportFamily {
     Yolo12,
     Yolo26,
     Dinov3,
+    Efficientnetv2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +567,16 @@ impl ExportSpec {
                 "x",
                 "yolo26x-cls.yaml",
             ),
+            EfficientNet(config) => (
+                ExportFamily::Efficientnetv2,
+                ExportTask::Classify,
+                match config {
+                    crate::EfficientConfig::Small => "s",
+                    crate::EfficientConfig::Large => "l",
+                    _ => "m",
+                },
+                model_id.as_str(),
+            ),
             DinoEmbeddings(scale) => (
                 ExportFamily::Dinov3,
                 ExportTask::Embeddings,
@@ -653,7 +664,9 @@ impl ExportSpec {
             }
             _ => Some(BoxFormat::Xyxy),
         };
-        let graph_source = if task == ExportTask::PointDetect || family == ExportFamily::Dinov3 {
+        let graph_source = if task == ExportTask::PointDetect
+            || matches!(family, ExportFamily::Dinov3 | ExportFamily::Efficientnetv2)
+        {
             "montgomery"
         } else if family == ExportFamily::Yolox {
             "yolox@0.1.1rc0"
@@ -662,6 +675,12 @@ impl ExportSpec {
         };
         let license = if family == ExportFamily::Dinov3 {
             "DINOv3 License (encoder weights)"
+        } else if let EfficientNet(config) = model_id {
+            if config.species() {
+                "Apache-2.0 (SpeciesNet release)"
+            } else {
+                "See source checkpoint and ImageNet terms"
+            }
         } else if family == ExportFamily::Yolox {
             "Apache-2.0"
         } else {
@@ -681,6 +700,8 @@ impl ExportSpec {
             },
             num_classes: if task == ExportTask::Embeddings {
                 0
+            } else if matches!(model_id, EfficientNet(config) if config.species()) {
+                2498
             } else if task == ExportTask::Classify {
                 1000
             } else if task == ExportTask::Semantic {
@@ -711,8 +732,10 @@ impl ExportSpec {
         match profile {
             OnnxProfile::Portable => true,
             OnnxProfile::Ultralytics => {
-                !matches!(self.family, ExportFamily::Dinov3 | ExportFamily::Yolox)
-                    && self.task != ExportTask::PointDetect
+                !matches!(
+                    self.family,
+                    ExportFamily::Efficientnetv2 | ExportFamily::Dinov3 | ExportFamily::Yolox
+                ) && self.task != ExportTask::PointDetect
             }
             OnnxProfile::End2end => false,
         }

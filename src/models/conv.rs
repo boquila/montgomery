@@ -302,12 +302,14 @@ pub enum BnFlavor {
     Ultralytics,
     /// PyTorch `nn.BatchNorm2d` defaults: eps 1e-5, momentum 0.1.
     Pytorch,
+    /// TorchVision EfficientNetV2 uses epsilon 1e-3 and momentum 0.1.
+    EfficientNet,
 }
 
 impl BnFlavor {
     fn eps(self) -> f64 {
         match self {
-            Self::Ultralytics => 1e-3,
+            Self::Ultralytics | Self::EfficientNet => 1e-3,
             Self::Pytorch => 1e-5,
         }
     }
@@ -315,7 +317,7 @@ impl BnFlavor {
     fn momentum(self) -> f64 {
         match self {
             Self::Ultralytics => 0.03,
-            Self::Pytorch => 0.1,
+            Self::Pytorch | Self::EfficientNet => 0.1,
         }
     }
 }
@@ -329,11 +331,13 @@ pub struct ConvConfig {
     groups: usize,
     act: bool,
     bn: BnFlavor,
+    padding: PaddingConfig2d,
     bias: bool,
 }
 
 impl ConvConfig {
     pub fn new(in_channels: usize, out_channels: usize, kernel_size: usize, stride: usize) -> Self {
+        let pad = (kernel_size - 1) / 2;
         Self {
             in_channels,
             out_channels,
@@ -342,8 +346,14 @@ impl ConvConfig {
             groups: 1,
             act: true,
             bn: BnFlavor::default(),
+            padding: PaddingConfig2d::Explicit(pad, pad, pad, pad),
             bias: false,
         }
+    }
+
+    pub(super) fn with_padding(mut self, padding: PaddingConfig2d) -> Self {
+        self.padding = padding;
+        self
     }
 
     pub fn depthwise(self) -> Self {
@@ -373,15 +383,12 @@ impl ConvConfig {
     }
 
     pub fn init(&self, device: &Device) -> Conv {
-        let padding = (self.kernel_size - 1) / 2;
         let conv = Conv2dConfig::new(
             [self.in_channels, self.out_channels],
             [self.kernel_size, self.kernel_size],
         )
         .with_stride([self.stride, self.stride])
-        .with_padding(PaddingConfig2d::Explicit(
-            padding, padding, padding, padding,
-        ))
+        .with_padding(self.padding.clone())
         .with_groups(self.groups)
         .with_bias(self.bias)
         .init(device);

@@ -42,6 +42,8 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify, point detection |
 | DINOv3 | `S, S+, B, L, H+, 7B` / `T, S, B, L` | Embeddings, point detection |
+| EfficientNetV2 (experimental) | `s, m, l` | ImageNet classification |
+| SpeciesNet (experimental) | `crop, full` | Wildlife classification (EfficientNetV2-M) |
 
 ## Rust API
 
@@ -71,6 +73,30 @@ Benchmark cold-start and steady-state inference without loading an image:
 ```console
 montgomery bench --device gpu --model best.bpk
 ```
+
+### Import a SpeciesNet classifier
+
+Download and unpack Google's [v4.0.3b whole-image release](https://www.kaggle.com/api/v1/models/google/speciesnet/pyTorch/v4.0.3b/1/download) into `target/speciesnet`. Point the converter at the directory containing `info.json`. It reads the classifier and the ordered label file named in that manifest.
+
+```console
+uv run --project tools --group speciesnet tools/export_checkpoint_state.py target/speciesnet target/speciesnet-full-state.pt
+montgomery pack-weights --architecture speciesnet-full --state target/speciesnet-full-state.pt
+montgomery predict --model speciesnet-full.bpk --source wildlife.jpg --json
+```
+
+For the [v4.0.3a crop release](https://www.kaggle.com/api/v1/models/google/speciesnet/pyTorch/v4.0.3a/1/download), use `speciesnet-crop` and supply an already cropped animal image. Both artifacts embed all 2,498 taxonomic labels in checkpoint order. The full-image variant trims the camera overlay area before resizing to 480 pixels. Montgomery runs the classifier component of [Google's SpeciesNet ensemble](https://github.com/google/cameratrapai). Detector-based crop selection and geographic filtering are separate upstream steps. The Google release archives identify the weights as Apache-2.0.
+
+### Import TorchVision EfficientNetV2
+
+Download the official [S](https://download.pytorch.org/models/efficientnet_v2_s-dd5fe13b.pth), [M](https://download.pytorch.org/models/efficientnet_v2_m-dc08266a.pth), or [L](https://download.pytorch.org/models/efficientnet_v2_l-59c71312.pth) ImageNet-1K checkpoint. For S, run:
+
+```console
+uv run --project tools tools/export_checkpoint_state.py target/efficientnet_v2_s-dd5fe13b.pth target/efficientnetv2-s-state.pt
+montgomery pack-weights --architecture efficientnetv2-s --state target/efficientnetv2-s-state.pt
+montgomery predict --model efficientnetv2-s.bpk --source docs/dog_bike_man.jpg --json
+```
+
+S uses a 384-pixel crop. M and L use a 480-pixel crop. The artifact selects the resize filter and RGB normalization and carries the original checkpoint hash and class order. TorchVision's [pretrained model terms](https://pytorch.org/vision/stable/models.html) apply to the source weights. All five classifiers support the Rust classification API, native WGPU fine-tuning, and portable ONNX export.
 
 ## Datasets
 

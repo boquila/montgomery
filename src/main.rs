@@ -278,7 +278,7 @@ struct ExportArgs {
     /// Final ONNX path (defaults to <model>.onnx). A missing suffix is added explicitly.
     #[arg(long)]
     output: Option<PathBuf>,
-    /// Square size or H,W. Classification is fixed at 224; other tasks need multiples of 32.
+    /// Square size or H,W. Classification uses the model's square input size; other tasks need multiples of 32.
     #[arg(long)]
     imgsz: Option<String>,
     /// Fixed batch size (dynamic batch is gated separately).
