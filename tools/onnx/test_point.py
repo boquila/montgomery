@@ -12,12 +12,33 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
+from common import _metadata
 from environment import verify_ultralytics
 from point import PointGraph
 from ultralytics_adapter import _import_source
 
 
 class PointExportTest(unittest.TestCase):
+    def test_graph_source_credits_each_point_graph_provider_once(self):
+        manifest = {
+            "task": "point-detect", "point_stride": 2, "profile": "portable",
+            "input": {"layout": "NCHW", "color": "RGB", "range": [0, 1],
+                      "shape": [1, 3, 32, 32], "preprocessing": "letterbox"},
+            "stride": 32, "class_names": ["point"], "nms": False,
+            "montgomery_git_commit": "native", "checkpoint_sha256": "", "weights_sha256": "",
+            "license": "", "notice": "", "reproducible": True,
+        }
+        cases = [
+            ("dinov3", "dinov3-vits16-point", "montgomery", "native", "montgomery@native"),
+            ("yolo26", "yolo26n-point", "ultralytics", "upstream", "ultralytics@upstream+montgomery@native"),
+        ]
+        for family, model_id, kind, revision, expected in cases:
+            with self.subTest(model=model_id):
+                source = {"kind": kind, "expected_revision": revision}
+                metadata = _metadata(dict(manifest, family=family, model_id=model_id, graph_source=source))
+                self.assertEqual(metadata["montgomery.graph_source"], expected)
+                self.assertEqual(metadata["montgomery.point-stride"], "2")
+
     def test_imported_weights_predict_the_same_heatmap_and_offsets(self):
         root = Path(__file__).resolve().parents[2]
         exe = root / "target/release" / ("montgomery.exe" if os.name == "nt" else "montgomery")

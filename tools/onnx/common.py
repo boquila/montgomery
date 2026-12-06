@@ -77,7 +77,8 @@ def _metadata(manifest: dict) -> dict[str, str]:
     }
     if manifest["task"] == "point-detect":
         result["montgomery.point-stride"] = str(manifest["point_stride"])
-        result["montgomery.graph_source"] += f'+montgomery@{manifest["montgomery_git_commit"]}'
+        if manifest["graph_source"]["kind"] != "montgomery":
+            result["montgomery.graph_source"] += f'+montgomery@{manifest["montgomery_git_commit"]}'
     if manifest.get("box_format"):
         result["montgomery.box.format"] = manifest["box_format"]
         result["montgomery.box.space"] = "model-input-pixels"

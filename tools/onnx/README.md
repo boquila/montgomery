@@ -1,7 +1,7 @@
 # ONNX export environment
 
 The Rust `export --format onnx` command loads the checkpoint and writes the exact loaded parameters to a
-private SafeTensors snapshot. These scripts reconstruct the graph from the pinned sibling source,
+private SafeTensors snapshot. These scripts reconstruct the graph with the family's PyTorch adapter,
 export it, run ONNX checker and strict shape inference, execute it with ONNX Runtime CPU, compare
 the named outputs, and write the sidecar. They do not download weights, install packages, or use a
 floating `ultralytics` wheel.
@@ -15,7 +15,8 @@ uv pip install --python target/.venv/Scripts/python.exe -r tools/onnx/requiremen
 ```
 
 Linux/macOS use `target/.venv/bin/python`. The command installs the export dependencies and the
-requirements of the pinned Ultralytics checkout. For YOLOX alone, omit `../ultralytics`. YOLOX requires the official `0.1.1rc0`
+requirements of the pinned Ultralytics checkout. For DINOv3 or YOLOX alone, omit `../ultralytics`.
+DINOv3 uses the adapter included with Montgomery. YOLOX requires the official `0.1.1rc0`
 source checkout at `target/yolox-ref/YOLOX-0.1.1rc0` or an explicit `--yolox-repo`; the bridge
 checks the SHA-256 of every graph source file it copies, so an ancestor Git repository cannot be
 mistaken for the pinned checkout.
