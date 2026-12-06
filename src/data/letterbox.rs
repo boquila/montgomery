@@ -378,19 +378,46 @@ impl LetterboxedImage {
 /// values scaled to `[0, 1]`. Classification models carry no geometry: nothing is padded, so
 /// there is no source-image mapping.
 pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicImage {
+    center_crop_transform(source, size, size, fir::FilterType::Bilinear, false)
+}
+
+pub(crate) fn embedding_transform(source: &DynamicImage, size: usize) -> DynamicImage {
+    center_crop_transform(
+        source,
+        size * 256 / 224,
+        size,
+        fir::FilterType::CatmullRom,
+        true,
+    )
+}
+
+fn center_crop_transform(
+    source: &DynamicImage,
+    resize: usize,
+    size: usize,
+    filter: fir::FilterType,
+    round_center: bool,
+) -> DynamicImage {
     let source_width = source.width();
     let source_height = source.height();
     let short = source_width.min(source_height);
     let long = source_width.max(source_height);
-    let new_long = (size as f64 * long as f64 / short as f64) as u32;
+    let new_long = (resize as f64 * long as f64 / short as f64) as u32;
     let (resized_width, resized_height) = if source_width <= source_height {
-        (size as u32, new_long)
+        (resize as u32, new_long)
     } else {
-        (new_long, size as u32)
+        (new_long, resize as u32)
     };
     let crop = size as u32;
-    let left = (resized_width - crop) / 2;
-    let top = (resized_height - crop) / 2;
+    let center = |n: u32| {
+        if round_center {
+            (n as f64 * 0.5).round_ties_even() as u32
+        } else {
+            n / 2
+        }
+    };
+    let left = center(resized_width - crop);
+    let top = center(resized_height - crop);
     // A fractional source window can change FIR's coefficient rounding by one byte.
     // Keep its full resize grid and compact the center rows in the same allocation.
     if (source_width, source_height) == (resized_width, resized_height) {
@@ -402,7 +429,7 @@ pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicI
         source,
         resized_width,
         resized_height,
-        fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
+        fir::ResizeAlg::Convolution(filter),
     );
     if resized_width == crop && resized_height == crop {
         return DynamicImage::ImageRgb8(resized);

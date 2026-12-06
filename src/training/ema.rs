@@ -65,26 +65,44 @@ pub fn update_model<M>(ema: M, current: &M, state: &mut EmaState) -> Result<M, &
 where
     M: Module,
 {
-    struct Collector {
+    update_except(ema, current, state, &Default::default())
+}
+
+pub(crate) fn update_except<M: Module>(
+    ema: M,
+    current: &M,
+    state: &mut EmaState,
+    frozen: &std::collections::HashSet<burn::module::ParamId>,
+) -> Result<M, &'static str> {
+    struct Collector<'a> {
+        frozen: &'a std::collections::HashSet<burn::module::ParamId>,
         values: GradientsParams,
     }
-    impl ModuleVisitor for Collector {
+    impl ModuleVisitor for Collector<'_> {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            if self.frozen.contains(&param.id) {
+                return;
+            }
             self.values.register(param.id, param.val());
         }
     }
     let mut collector = Collector {
+        frozen,
         values: GradientsParams::new(),
     };
     current.visit(&mut collector);
     let decay = state.next_decay() as f32;
-    struct EmaMapper {
+    struct EmaMapper<'a> {
+        frozen: &'a std::collections::HashSet<burn::module::ParamId>,
         current: GradientsParams,
         decay: f32,
         error: Option<&'static str>,
     }
-    impl ModuleMapper for EmaMapper {
+    impl ModuleMapper for EmaMapper<'_> {
         fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            if self.frozen.contains(&param.id) {
+                return param;
+            }
             let (id, tensor, mapper) = param.consume();
             let Some(current) = self.current.remove::<D>(id) else {
                 self.error = Some("EMA model parameter IDs differ from current model");
@@ -102,6 +120,7 @@ where
         }
     }
     let mut mapper = EmaMapper {
+        frozen,
         current: collector.values,
         decay,
         error: None,

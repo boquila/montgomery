@@ -159,6 +159,7 @@ pub use decode::FeatureLevelLayout;
 mod resample;
 #[cfg(feature = "pretrained")]
 pub(crate) use conv::inference::{KernelPolicy, PrepareForInference};
+pub mod dinov3;
 pub mod yolo11;
 pub mod yolo12;
 pub mod yolo26;

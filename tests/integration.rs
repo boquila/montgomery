@@ -168,7 +168,7 @@ fn classification_families_run_complete_public_graphs() {
 
 #[test]
 fn model_catalog_is_a_consistent_public_registry() {
-    assert_eq!(ModelId::ALL.len(), 78);
+    assert_eq!(ModelId::ALL.len(), 98);
     assert_eq!(ModelId::default(), ModelId::YoloxNano);
 
     let mut canonical_names = HashSet::new();
@@ -182,7 +182,11 @@ fn model_catalog_is_a_consistent_public_registry() {
         let encoded = serde_json::to_string(&model).unwrap();
         assert_eq!(serde_json::from_str::<ModelId>(&encoded).unwrap(), model);
 
-        let expected_size = if name.ends_with("-cls") {
+        let expected_size = if matches!(model, ModelId::DinoEmbeddings(_)) {
+            224
+        } else if matches!(model, ModelId::DinoPoints(_)) {
+            512
+        } else if name.ends_with("-cls") {
             CLASSIFY_INPUT_SIZE
         } else if name.ends_with("-sem") {
             SEMANTIC_INPUT_SIZE
@@ -198,7 +202,9 @@ fn model_catalog_is_a_consistent_public_registry() {
             expected_size,
             "input size {name}"
         );
-        let expected_task = if name.ends_with("-point") {
+        let expected_task = if matches!(model, ModelId::DinoEmbeddings(_)) {
+            ModelTask::Embeddings
+        } else if name.ends_with("-point") {
             ModelTask::PointDetection
         } else if name.ends_with("-cls") {
             ModelTask::Classification

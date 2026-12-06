@@ -83,6 +83,8 @@ class YoloxPortable(torch.nn.Module):
 def output_names(task: str, profile: str, family: str) -> list[str]:
     if profile == "ultralytics":
         return ["output0", "output1"] if task == "segment" else ["output0"]
+    if task == "embeddings":
+        return ["image_embedding", "patch_embeddings"]
     if task == "point-detect":
         return ["heatmap", "offsets"]
     if task == "detect":

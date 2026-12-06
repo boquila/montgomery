@@ -69,8 +69,7 @@ enum Command {
     CheckGpu,
     /// Inspect, convert, and resize datasets without loading a model.
     Data(data_cli::DataArgs),
-    /// Run detection, instance segmentation, semantic segmentation, depth estimation, or
-    /// classification on an image.
+    /// Run the loaded model's task on an image or folder.
     Predict(PredictArgs),
     /// Measure cold-start and steady-state inference speed without loading an image.
     Bench(BenchArgs),
@@ -162,6 +161,9 @@ struct TrainArgs {
     /// Input pixels per point heatmap cell (1, 2, 4, 8, or 16). New models default to 8.
     #[arg(long, conflicts_with = "resume")]
     point_stride: Option<montgomery::PointStride>,
+    /// DINOv3 point encoder tuning: frozen (default), a count of trailing blocks/stages, or all.
+    #[arg(long, conflicts_with = "resume")]
+    train_backbone: Option<montgomery::models::dinov3::BackboneTuning>,
     /// Initial optimizer learning rate for a new run. Resume restores its saved schedule.
     #[arg(long, conflicts_with = "resume")]
     learning_rate: Option<f64>,
@@ -367,6 +369,9 @@ impl PointTileArgs {
     after_long_help = "BOUNDING BOXES:\n  Output coordinates are unnormalized, continuous XYXY pixel edges in the source image.\n  (xmin, ymin) is the top-left edge; (xmax, ymax) is the bottom-right edge.\n  Values are clipped to [0, width] x [0, height]."
 )]
 struct PredictArgs {
+    /// Include spatial patch embeddings alongside the image embedding.
+    #[arg(long)]
+    patch_embeddings: bool,
     /// Input JPEG, PNG, or WebP image, or a directory of these images.
     #[arg(long)]
     source: PathBuf,
@@ -749,6 +754,7 @@ fn main() -> montgomery::Result<ExitCode> {
                 prefetch: args.prefetch,
                 image_size: args.imgsz,
                 point_stride: args.point_stride,
+                train_backbone: args.train_backbone,
                 seed: args.seed,
                 run_root: args.project,
                 name: args.name,
@@ -1057,6 +1063,11 @@ fn infer_image(
     predictor: &Predictor,
     image: &image::DynamicImage,
 ) -> montgomery::Result<Prediction> {
+    if args.patch_embeddings {
+        return Ok(Prediction::Embeddings(
+            predictor.predict_embeddings(image, true)?,
+        ));
+    }
     if let Some(tiles) = args.tiles.settings() {
         return Ok(Prediction::Points(predictor.predict_points_tiled(
             image,
@@ -1068,6 +1079,9 @@ fn infer_image(
 }
 
 fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<()> {
+    if args.patch_embeddings && predictor.task() != ModelTask::Embeddings {
+        return Err("--patch-embeddings requires an embedding model".into());
+    }
     if args.tiles.tile_size.is_some() && predictor.task() != ModelTask::PointDetection {
         return Err("--tile-size requires a point-detection model".into());
     }
@@ -1134,7 +1148,10 @@ fn predict_folder(args: &PredictArgs, predictor: &Predictor) -> montgomery::Resu
         .output
         .clone()
         .unwrap_or_else(|| args.source.join("predictions"));
-    if predictor.task() != ModelTask::Classification {
+    if !matches!(
+        predictor.task(),
+        ModelTask::Classification | ModelTask::Embeddings
+    ) {
         std::fs::create_dir_all(&output)?;
         if output.canonicalize()? == args.source.canonicalize()? {
             return Err("select an output directory separate from the input images".into());
@@ -1246,6 +1263,7 @@ impl Report<'_> {
         result: &Prediction,
     ) -> montgomery::Result<()> {
         match result {
+            Prediction::Embeddings(features) => self.print_json(features),
             Prediction::Points(points) => report_points(self, image, output, points),
             Prediction::Detections(items) => report_detections(self, image, output, items),
             Prediction::Segmentations(items) => report_segmentations(self, image, output, items),

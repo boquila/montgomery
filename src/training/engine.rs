@@ -37,6 +37,10 @@ fn diagnostic_chunk_full(events: &[StepEvent]) -> bool {
 pub trait TrainableTask: Module {
     type Batch;
 
+    fn frozen_parameters(&self) -> Vec<burn::module::ParamId> {
+        Vec::new()
+    }
+
     fn forward_loss(&self, batch: &Self::Batch, context: LossContext)
     -> Result<LossOutput, String>;
 }

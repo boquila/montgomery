@@ -1269,6 +1269,7 @@ pub struct TrainingRequest {
     pub prefetch: usize,
     pub image_size: Option<usize>,
     pub point_stride: Option<crate::PointStride>,
+    pub train_backbone: Option<crate::models::dinov3::BackboneTuning>,
     pub seed: u64,
     pub run_root: PathBuf,
     pub name: String,
@@ -1332,10 +1333,9 @@ pub(crate) fn load_point_body<M: Module>(
     model: &mut M,
     store: burn_store::BurnpackStore,
 ) -> crate::Result<()> {
-    // The detector and point graph share every P3 body path. Apply only that
-    // subtree, leaving the new heatmap and offset projections at initialization.
+    // Transfer only encoder parameters. The new point decoder keeps its initialization.
     let mut store = store
-        .with_regex(r"^body\.")
+        .with_regex(r"^(body|convnext)\.")
         .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
         .allow_partial(true);
     let result = model.load_from(&mut store)?;
@@ -1344,7 +1344,7 @@ pub(crate) fn load_point_body<M: Module>(
         || result
             .missing
             .iter()
-            .any(|(path, _)| path.starts_with("body."))
+            .any(|(path, _)| path.starts_with("body.") || path.starts_with("convnext."))
     {
         return Err(format!("incomplete detector body transfer: {result}").into());
     }
@@ -1401,6 +1401,7 @@ fn train_inner(
     let dataset = DatasetManifest::load(&dataset_path)?;
     let point_variant = if resume.is_none() && dataset.format == DatasetFormat::PointDetect {
         match model_id {
+            ModelId::DinoEmbeddings(scale) => Some(ModelId::DinoPoints(scale)),
             ModelId::Yolo26N => Some(ModelId::Yolo26NPoint),
             ModelId::Yolo26S => Some(ModelId::Yolo26SPoint),
             ModelId::Yolo26M => Some(ModelId::Yolo26MPoint),
@@ -1412,6 +1413,9 @@ fn train_inner(
         None
     };
     let model_id = point_variant.unwrap_or(model_id);
+    if resume.is_some() && request.train_backbone.is_some() {
+        return Err("resume restores the checkpoint encoder tuning policy".into());
+    }
     if resume.is_some() && request.point_stride.is_some() {
         return Err("resume uses the checkpoint's saved point stride".into());
     }
@@ -1426,10 +1430,17 @@ fn train_inner(
             dataset.class_names.clone(),
             request.image_size.map(|side| [side, side]),
         )?;
+        spec.train_backbone = request.train_backbone;
         spec.point_stride = request.point_stride.or(source_stride).or(spec.point_stride);
         spec.validate()?;
         spec
     };
+    if spec.task == crate::training::TaskKind::Embeddings {
+        return Err("DINOv3 encoder training requires a point-detect dataset".into());
+    }
+    if matches!(model_id, ModelId::DinoPoints(_)) && resume.is_none() && pretrained.is_none() {
+        return Err("DINOv3 point training requires a pretrained encoder or point Burnpack".into());
+    }
     if spec.task == crate::training::TaskKind::Semantic {
         return Err(
             "semantic segmentation models are inference-only; native training is not supported"
@@ -1695,13 +1706,13 @@ fn train_inner(
         }};
     }
     macro_rules! run_point {
-        ($config:expr) => {{
+        ($config:expr $(, $policy:expr)?) => {{
             let stride = config.model.point_stride.unwrap_or_default();
-            let mut model = $config.init_with_stride(stride, &device);
+            let mut model = $config.init_with_stride(stride, &device)$(.tune($policy))?;
             if let Some((store, _)) = pretrained {
                 if point_variant.is_some() || source_stride.unwrap_or_default() != stride {
                     eprintln!(
-                        "Transferring the YOLO26 body and initializing a new stride-{} point head.",
+                        "Transferring the pretrained body and initializing a new stride-{} point head.",
                         stride.pixels()
                     );
                     load_point_body(&mut model, store)?;
@@ -1727,6 +1738,13 @@ fn train_inner(
         }};
     }
     let run = match model_id {
+        ModelId::DinoEmbeddings(_) => {
+            return Err("DINOv3 embeddings are inference-only".into());
+        }
+        ModelId::DinoPoints(scale) => run_point!(
+            crate::models::dinov3::DinoPointConfig(scale),
+            config.model.train_backbone.unwrap_or_default()
+        ),
         ModelId::Yolo26NPoint => run_point!(Yolo26NPointConfig),
         ModelId::Yolo26SPoint => run_point!(Yolo26SPointConfig),
         ModelId::Yolo26MPoint => run_point!(Yolo26MPointConfig),
@@ -2153,6 +2171,7 @@ where
         )?);
     }
 
+    let frozen = model.frozen_parameters().into_iter().collect();
     let mut probe_step = |model, optimizer, trainer: &mut Trainer, batches: &mut S| {
         with_prefetch(
             batches,
@@ -2165,10 +2184,11 @@ where
                     source,
                     external_weight_decay,
                     |current, _| {
-                        ema_model = crate::training::ema::update_model(
+                        ema_model = crate::training::ema::update_except(
                             ema_model.clone(),
                             current,
                             &mut ema_state,
+                            &frozen,
                         )?;
                         Ok(())
                     },
@@ -2214,6 +2234,7 @@ where
         let ema_bytes = std::fs::read(path.join("ema.bin"))?;
         ema_model = ema_model.load_record(decode_record(ema_bytes, options.device)?);
     }
+    let frozen = model.frozen_parameters().into_iter().collect();
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
         let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
@@ -2223,10 +2244,11 @@ where
                 prefetched,
                 external_weight_decay,
                 |current, _step| {
-                    ema_model = crate::training::ema::update_model(
+                    ema_model = crate::training::ema::update_except(
                         ema_model.clone(),
                         current,
                         &mut ema_state,
+                        &frozen,
                     )?;
                     Ok(())
                 },
@@ -2676,6 +2698,9 @@ fn validate_resolved(
             }};
         }
         return match config.model.architecture {
+            ModelId::DinoPoints(scale) => {
+                validate_point!(crate::models::dinov3::DinoPointConfig(scale))
+            }
             ModelId::Yolo26NPoint => validate_point!(Yolo26NPointConfig),
             ModelId::Yolo26SPoint => validate_point!(Yolo26SPointConfig),
             ModelId::Yolo26MPoint => validate_point!(Yolo26MPointConfig),
@@ -3350,7 +3375,7 @@ fn export_inner(
         ($config:expr) => {
             save_model!($config.init_with_classes(classes, &device))
         };
-        (point $config:ident) => {
+        (point $config:expr) => {
             save_model!($config.init_with_stride(
                 manifest.config.model.point_stride.unwrap_or_default(),
                 &device
@@ -3419,6 +3444,10 @@ fn export_inner(
             ModelId::Yolo12M => save!(Yolo12MConfig),
             ModelId::Yolo12L => save!(Yolo12LConfig),
             ModelId::Yolo12X => save!(Yolo12XConfig),
+            ModelId::DinoEmbeddings(_) => Err("DINOv3 embeddings are inference-only".into()),
+            ModelId::DinoPoints(scale) => {
+                save!(point crate::models::dinov3::DinoPointConfig(scale))
+            }
             ModelId::Yolo26NPoint => save!(point Yolo26NPointConfig),
             ModelId::Yolo26SPoint => save!(point Yolo26SPointConfig),
             ModelId::Yolo26MPoint => save!(point Yolo26MPointConfig),
@@ -3458,9 +3487,12 @@ fn export_inner(
     let predictor = crate::Predictor::from_trained_artifact_on_device(
         manifest.config.model.architecture,
         &exported,
-        device,
+        device.clone(),
         crate::PredictOptions::default(),
     )?;
+    // The caller can rename the temporary Burnpack immediately after we return.
+    // Wait for deferred device uploads that still read its file-backed tensor data.
+    device.sync().map_err(|error| error.to_string())?;
     if predictor.class_names() != manifest.config.model.class_names {
         return Err("public predictor reloaded a different artifact class table".into());
     }
@@ -3480,6 +3512,7 @@ where
     M: Module,
 {
     let task = match spec.task {
+        crate::training::TaskKind::Embeddings => "embeddings",
         crate::training::TaskKind::PointDetect => "point-detect",
         crate::training::TaskKind::Detect => "detect",
         crate::training::TaskKind::Segment => "segment",
@@ -3502,6 +3535,9 @@ where
         .metadata("montgomery.precision", "f16")
         .with_filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
         .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
+    if matches!(spec.architecture, ModelId::DinoPoints(_)) {
+        store = store.metadata("montgomery.encoder-license", "DINOv3 License");
+    }
     if spec.task == crate::training::TaskKind::PointDetect {
         store = store.metadata(
             "montgomery.point-stride",

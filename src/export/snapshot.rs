@@ -38,6 +38,12 @@ struct SemanticReference {
 }
 
 #[derive(Module, Debug)]
+struct EmbeddingReference {
+    image_embedding: Param<Tensor<2>>,
+    patch_embeddings: Param<Tensor<4>>,
+}
+
+#[derive(Module, Debug)]
 struct PointReference {
     heatmap: Param<Tensor<4>>,
     offsets: Param<Tensor<4>>,
@@ -89,6 +95,7 @@ pub(crate) fn write_snapshot(
         };
     }
     match &predictor.model {
+        RuntimeModel::Embeddings(model) => save!(model.as_ref()),
         RuntimeModel::PointDetection(model) => model.save_snapshot(&mut store)?,
         RuntimeModel::Yolox(model) => save!(model.as_ref()),
         RuntimeModel::Yolov3Tiny(model) => save!(model.as_ref()),
@@ -302,6 +309,16 @@ pub(crate) fn write_references(
             }};
         }
         match &predictor.model {
+            RuntimeModel::Embeddings(model) => {
+                let (image, patches) = model.forward(input);
+                save_reference(
+                    &EmbeddingReference {
+                        image_embedding: Param::from_tensor(image),
+                        patch_embeddings: Param::from_tensor(patches),
+                    },
+                    &path,
+                )?;
+            }
             RuntimeModel::PointDetection(model) => {
                 let output = model.forward_points(input);
                 save_reference(

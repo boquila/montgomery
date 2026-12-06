@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LossFamily {
+    Embeddings,
     YoloxSimOta,
     PointHeatmap,
     TalDfl,
@@ -82,14 +83,19 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
             reg_max: 1,
             end_to_end: false,
         },
-        Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint | Yolo26XPoint => {
-            TrainingRecipe {
-                loss: LossFamily::PointHeatmap,
-                levels: 1,
-                reg_max: 0,
-                end_to_end: false,
-            }
-        }
+        DinoEmbeddings(_) => TrainingRecipe {
+            loss: LossFamily::Embeddings,
+            levels: 1,
+            reg_max: 0,
+            end_to_end: false,
+        },
+        DinoPoints(_) | Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint
+        | Yolo26XPoint => TrainingRecipe {
+            loss: LossFamily::PointHeatmap,
+            levels: 1,
+            reg_max: 0,
+            end_to_end: false,
+        },
         Yolov3TinyU => TrainingRecipe {
             loss: LossFamily::TalDfl,
             levels: 2,
@@ -168,6 +174,9 @@ fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<GroundTruth>], Stri
 
 impl<M: burn::module::Module + crate::models::point::PointForward> TrainableTask for M {
     type Batch = crate::training::data::point::PointBatch;
+    fn frozen_parameters(&self) -> Vec<burn::module::ParamId> {
+        self.frozen_encoder_ids()
+    }
 
     fn forward_loss(
         &self,

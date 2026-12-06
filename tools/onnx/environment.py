@@ -130,6 +130,6 @@ def preflight(family: str, ultralytics_repo: Path, yolox_repo: Path) -> dict[str
     versions = _require_modules()
     if family == "yolox":
         verify_yolox(yolox_repo)
-    else:
+    elif family != "dinov3":
         verify_ultralytics(ultralytics_repo)
     return versions

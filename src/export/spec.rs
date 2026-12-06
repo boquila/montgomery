@@ -8,6 +8,7 @@ pub const EXPORT_SPEC_VERSION: &str = "montgomery-export-spec-v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExportFamily {
+    Dinov3,
     Yolox,
     Yolov3Tiny,
     Yolov10,
@@ -20,6 +21,7 @@ pub enum ExportFamily {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportTask {
+    Embeddings,
     Detect,
     Segment,
     Semantic,
@@ -564,6 +566,18 @@ impl ExportSpec {
                 "x",
                 "yolo26x-cls.yaml",
             ),
+            DinoEmbeddings(scale) => (
+                ExportFamily::Dinov3,
+                ExportTask::Embeddings,
+                scale.name(),
+                scale.model_name(false),
+            ),
+            DinoPoints(scale) => (
+                ExportFamily::Dinov3,
+                ExportTask::PointDetect,
+                scale.name(),
+                scale.model_name(false),
+            ),
             Yolo26NPoint => (
                 ExportFamily::Yolo26,
                 ExportTask::PointDetect,
@@ -598,6 +612,18 @@ impl ExportSpec {
 
         let default_size = model_id.default_input_size();
         let outputs = match task {
+            ExportTask::Embeddings => &[
+                OutputTensorSpec {
+                    name: "image_embedding",
+                    rank: 2,
+                    semantic: "Layer-normalized image descriptor",
+                },
+                OutputTensorSpec {
+                    name: "patch_embeddings",
+                    rank: 4,
+                    semantic: "LayerNorm patch grid in NCHW order",
+                },
+            ][..],
             ExportTask::PointDetect => &[
                 OutputTensorSpec {
                     name: "heatmap",
@@ -617,7 +643,8 @@ impl ExportSpec {
             ExportTask::Classify => CLASSIFY_OUTPUTS,
         };
         let box_format = match (family, task) {
-            (_, ExportTask::PointDetect)
+            (_, ExportTask::Embeddings)
+            | (_, ExportTask::PointDetect)
             | (_, ExportTask::Classify)
             | (_, ExportTask::Semantic)
             | (_, ExportTask::Depth) => None,
@@ -626,14 +653,16 @@ impl ExportSpec {
             }
             _ => Some(BoxFormat::Xyxy),
         };
-        let graph_source = if task == ExportTask::PointDetect {
+        let graph_source = if task == ExportTask::PointDetect || family == ExportFamily::Dinov3 {
             "montgomery"
         } else if family == ExportFamily::Yolox {
             "yolox@0.1.1rc0"
         } else {
             "ultralytics@461196cf09175b64c9b9bd8babebf081c0540520"
         };
-        let license = if family == ExportFamily::Yolox {
+        let license = if family == ExportFamily::Dinov3 {
+            "DINOv3 License (encoder weights)"
+        } else if family == ExportFamily::Yolox {
             "Apache-2.0"
         } else {
             "AGPL-3.0"
@@ -645,8 +674,14 @@ impl ExportSpec {
             task,
             scale,
             default_input: [1, 3, default_size, default_size],
-            stride: 32,
-            num_classes: if task == ExportTask::Classify {
+            stride: if let ModelId::DinoEmbeddings(encoder) = model_id {
+                encoder.patch_stride()
+            } else {
+                32
+            },
+            num_classes: if task == ExportTask::Embeddings {
+                0
+            } else if task == ExportTask::Classify {
                 1000
             } else if task == ExportTask::Semantic {
                 19
@@ -676,7 +711,8 @@ impl ExportSpec {
         match profile {
             OnnxProfile::Portable => true,
             OnnxProfile::Ultralytics => {
-                self.family != ExportFamily::Yolox && self.task != ExportTask::PointDetect
+                !matches!(self.family, ExportFamily::Dinov3 | ExportFamily::Yolox)
+                    && self.task != ExportTask::PointDetect
             }
             OnnxProfile::End2end => false,
         }
@@ -701,7 +737,6 @@ mod tests {
             assert_eq!(spec.default_input[2] % spec.stride, 0);
             assert!(!spec.outputs.is_empty());
             if spec.task == ExportTask::PointDetect {
-                assert_eq!(spec.family, ExportFamily::Yolo26);
                 assert_eq!(spec.model_id.task(), crate::ModelTask::PointDetection);
                 assert!(spec.supports_profile(OnnxProfile::Portable));
                 assert!(!spec.supports_profile(OnnxProfile::Ultralytics));

@@ -89,12 +89,11 @@ pub fn apply_selective_weight_decay<M: Module>(model: M, learning_rate: f64, pen
     impl ModuleMapper for Decay {
         fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
             let (id, value, mapper) = param.consume();
-            let value = if D >= 2 {
+            let value = if D >= 2 && value.is_require_grad() {
                 // Scaling a tracked leaf yields a graph node, which receives no parameter
                 // gradient on the next backward pass. Restart the lineage so the decayed weight
                 // stays a trainable leaf.
-                let tracked = value.is_require_grad();
-                (value * self.factor).detach().set_require_grad(tracked)
+                (value * self.factor).detach().require_grad()
             } else {
                 value
             };
@@ -237,7 +236,7 @@ mod tests {
 
     #[test]
     fn selective_decay_changes_weight_but_not_bias() {
-        let device = burn::tensor::Device::flex();
+        let device = burn::tensor::Device::flex().autodiff();
         let model = LinearConfig::new(2, 2).with_bias(true).init(&device);
         let zeros = Tensor::<2>::zeros([1, 2], &device);
         let ones = Tensor::<2>::ones([1, 2], &device);

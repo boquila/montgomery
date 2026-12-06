@@ -65,4 +65,8 @@ pub struct PointOutput {
 pub(crate) trait PointForward: Send + Sync {
     fn forward_points(&self, input: Tensor<4>) -> PointOutput;
     fn point_stride(&self) -> PointStride;
+    #[cfg(feature = "training")]
+    fn frozen_encoder_ids(&self) -> Vec<burn::module::ParamId> {
+        Vec::new()
+    }
 }

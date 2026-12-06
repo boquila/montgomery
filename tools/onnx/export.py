@@ -67,12 +67,14 @@ def main() -> int:
     if not args.manifest:
         parser.error("--manifest is required unless --preflight is used")
     manifest, workdir = load_manifest(args.manifest)
-    source = Path(manifest["graph_source"]["resolved_path"])
+    source = Path(manifest["graph_source"]["resolved_path"] or ".")
     ultralytics = source if manifest["family"] != "yolox" else Path(".")
     yolox = source if manifest["family"] == "yolox" else Path(".")
     versions = preflight(manifest["family"], ultralytics, yolox)
 
-    if manifest["family"] == "yolox":
+    if manifest["family"] == "dinov3":
+        from dinov3_adapter import build
+    elif manifest["family"] == "yolox":
         from yolox_adapter import build
     else:
         from ultralytics_adapter import build

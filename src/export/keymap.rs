@@ -7,13 +7,16 @@
 use super::spec::{ExportFamily, ExportSpec, ExportTask};
 
 pub(crate) fn reverse_rules(spec: ExportSpec) -> Vec<(String, String)> {
+    if spec.family == ExportFamily::Dinov3 {
+        return Vec::new();
+    }
     if spec.family == ExportFamily::Yolox {
         return yolox_rules();
     }
 
     let mut rules = Vec::new();
     match spec.task {
-        ExportTask::PointDetect => {}
+        ExportTask::Embeddings | ExportTask::PointDetect => {}
         ExportTask::Classify => classification_rules(spec, &mut rules),
         ExportTask::Detect => detection_rules(spec, "head", &mut rules),
         ExportTask::Segment => {
@@ -36,7 +39,7 @@ fn head_index(spec: ExportSpec) -> usize {
         ExportFamily::Yolov8 => 22,
         ExportFamily::Yolo12 => 21,
         ExportFamily::Yolov10 | ExportFamily::Yolo11 | ExportFamily::Yolo26 => 23,
-        ExportFamily::Yolox => unreachable!(),
+        ExportFamily::Dinov3 | ExportFamily::Yolox => unreachable!(),
     }
 }
 
@@ -265,7 +268,10 @@ mod tests {
         for id in ModelId::ALL {
             let spec = ExportSpec::for_model(id);
             assert!(!spec.key_map_version.is_empty());
-            assert!(!reverse_rules(spec).is_empty());
+            assert_eq!(
+                reverse_rules(spec).is_empty(),
+                spec.family == ExportFamily::Dinov3
+            );
         }
     }
 }

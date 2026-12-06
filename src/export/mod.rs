@@ -256,6 +256,12 @@ fn export_staged(
     let staged_data = external_data_path(&staged_onnx);
     let (git_commit, git_dirty) = git_identity();
     let preprocessing = match spec.family {
+        ExportFamily::Dinov3 if spec.task == ExportTask::Embeddings => {
+            "unit RGB with normalization inside the graph; default image transform is bicubic shortest edge 256 and centered 224 crop"
+        }
+        ExportFamily::Dinov3 => {
+            "stride-aligned centered letterbox, fill 114, unit RGB, normalization inside the graph"
+        }
         ExportFamily::Yolox => {
             "top-left fit resize; pad bottom/right with 114; RGB float pixels in [0,255]"
         }
@@ -264,7 +270,13 @@ fn export_staged(
         }
         _ => "stride-aligned centered letterbox; fill 114; RGB divided by 255",
     };
-    let graph_source = if spec.family == ExportFamily::Yolox {
+    let graph_source = if spec.family == ExportFamily::Dinov3 {
+        GraphSourceManifest {
+            kind: "montgomery".into(),
+            expected_revision: git_commit.clone(),
+            resolved_path: None,
+        }
+    } else if spec.family == ExportFamily::Yolox {
         GraphSourceManifest {
             kind: "yolox".into(),
             expected_revision: "0.1.1rc0".into(),
@@ -330,7 +342,11 @@ fn export_staged(
         output_file: output_name.into(),
         sidecar_file: sidecar_name.into(),
         license: spec.license.into(),
-        notice: "See repository LICENSE".into(),
+        notice: if spec.family == ExportFamily::Dinov3 {
+            "Encoder weights are subject to the DINOv3 License. See the source checkpoint for additional terms."
+        } else {
+            "See repository LICENSE"
+        }.into(),
         montgomery_version: env!("CARGO_PKG_VERSION").into(),
         montgomery_git_commit: git_commit,
         montgomery_git_dirty: git_dirty,
@@ -601,6 +617,7 @@ fn git_identity() -> (String, bool) {
 
 fn family_name(family: ExportFamily) -> &'static str {
     match family {
+        ExportFamily::Dinov3 => "dinov3",
         ExportFamily::Yolox => "yolox",
         ExportFamily::Yolov3Tiny => "yolov3-tiny",
         ExportFamily::Yolov10 => "yolov10",

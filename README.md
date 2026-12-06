@@ -41,6 +41,7 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO11 | `n, s, m, l, x` | Detect, segment, classify |
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify, point detection |
+| [DINOv3](docs/DINOV3_PLAN.md) | `ViT-S/S+/B/L/H+/7B (patch 16), ConvNeXt-T/S/B/L` | Embeddings, point detection |
 
 ## Rust API
 

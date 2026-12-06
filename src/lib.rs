@@ -5,7 +5,7 @@
 //! YOLOv8 (n/s/m/l/x), and YOLO12 (n/s/m/l/x) inference paths, plus YOLO11-seg (n/s/m/l/x),
 //! YOLO26-seg (n/s/m/l/x), and YOLOv8-seg (n/s/m/l/x) instance segmentation, the
 //! YOLO26-sem (n/s/m/l/x) semantic segmentation, the YOLO26-depth (n/s/m/l/x) monocular
-//! depth estimation, class-agnostic point detection on all YOLO26 scales, and the
+//! depth estimation, DINOv3 embeddings, class-agnostic point detection with YOLO26 and DINOv3, and the
 //! YOLO26-cls/YOLO11-cls/YOLOv8-cls (n/s/m/l/x) ImageNet-1k classification. Model inference and
 //! post-processing run from Rust, on the Flex CPU backend by default, or on the Wgpu GPU backend
 //! (Vulkan/DX12/Metal) when built with the `gpu` feature. No Python runtime or ONNX runtime is
@@ -200,11 +200,37 @@ pub enum ModelId {
     Yolo26LPoint,
     #[serde(rename = "yolo26x-point")]
     Yolo26XPoint,
+    #[serde(untagged)]
+    DinoEmbeddings(
+        #[serde(with = "models::dinov3::scale::embedding_id")] models::dinov3::DinoScale,
+    ),
+    #[serde(untagged)]
+    DinoPoints(#[serde(with = "models::dinov3::scale::point_id")] models::dinov3::DinoScale),
 }
 
 impl ModelId {
     /// Exhaustive catalog used by registries whose coverage must track every public model.
-    pub const ALL: [Self; 78] = [
+    pub const ALL: [Self; 98] = [
+        Self::DinoEmbeddings(models::dinov3::DinoScale::Small),
+        Self::DinoPoints(models::dinov3::DinoScale::Small),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::SmallPlus),
+        Self::DinoPoints(models::dinov3::DinoScale::SmallPlus),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::Base),
+        Self::DinoPoints(models::dinov3::DinoScale::Base),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::Large),
+        Self::DinoPoints(models::dinov3::DinoScale::Large),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::HugePlus),
+        Self::DinoPoints(models::dinov3::DinoScale::HugePlus),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::SevenB),
+        Self::DinoPoints(models::dinov3::DinoScale::SevenB),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextTiny),
+        Self::DinoPoints(models::dinov3::DinoScale::ConvNextTiny),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextSmall),
+        Self::DinoPoints(models::dinov3::DinoScale::ConvNextSmall),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextBase),
+        Self::DinoPoints(models::dinov3::DinoScale::ConvNextBase),
+        Self::DinoEmbeddings(models::dinov3::DinoScale::ConvNextLarge),
+        Self::DinoPoints(models::dinov3::DinoScale::ConvNextLarge),
         Self::YoloxNano,
         Self::YoloxTiny,
         Self::YoloxS,
@@ -287,6 +313,8 @@ impl ModelId {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::DinoEmbeddings(s) => s.model_name(false),
+            Self::DinoPoints(s) => s.model_name(true),
             Self::YoloxNano => "yolox-nano",
             Self::YoloxTiny => "yolox-tiny",
             Self::YoloxS => "yolox-s",
@@ -386,6 +414,8 @@ impl ModelId {
     /// Default square input side for this catalog model.
     pub const fn default_input_size(self) -> usize {
         match self {
+            Self::DinoEmbeddings(_) => 224,
+            Self::DinoPoints(_) => 512,
             Self::YoloxNano | Self::YoloxTiny => 416,
             Self::Yolo11NCls
             | Self::Yolo11SCls
@@ -459,7 +489,9 @@ impl ModelId {
             | Self::Yolo26MCls
             | Self::Yolo26LCls
             | Self::Yolo26XCls => ModelTask::Classification,
-            Self::Yolo26NPoint
+            Self::DinoEmbeddings(_) => ModelTask::Embeddings,
+            Self::DinoPoints(_)
+            | Self::Yolo26NPoint
             | Self::Yolo26SPoint
             | Self::Yolo26MPoint
             | Self::Yolo26LPoint
@@ -478,6 +510,7 @@ impl ModelId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelTask {
+    Embeddings,
     Detection,
     Segmentation,
     Semantic,
@@ -497,6 +530,21 @@ impl FromStr for ModelId {
     type Err = String;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        if let Some(name) = value.strip_prefix("dinov3-") {
+            let (name, point) = name
+                .strip_suffix("-point")
+                .map_or((name, false), |n| (n, true));
+            if let Some(scale) = models::dinov3::DinoScale::ALL
+                .into_iter()
+                .find(|s| s.name() == name)
+            {
+                return Ok(if point {
+                    Self::DinoPoints(scale)
+                } else {
+                    Self::DinoEmbeddings(scale)
+                });
+            }
+        }
         match value {
             "yolox-nano" | "yolox_nano" | "nano" => Ok(Self::YoloxNano),
             "yolox-tiny" | "yolox_tiny" | "tiny" => Ok(Self::YoloxTiny),
@@ -581,7 +629,8 @@ impl FromStr for ModelId {
                  yolov3-tinyu, yolov10n/s/m/b/l/x, yolo11n/s/m/l/x, yolo11n/s/m/l/x-seg, \
                  yolo11n/s/m/l/x-cls, yolov8n/s/m/l/x, yolov8n/s/m/l/x-seg, yolov8n/s/m/l/x-cls, \
                  yolo12n/s/m/l/x, yolo26n/s/m/l/x, yolo26n/s/m/l/x-seg, yolo26n/s/m/l/x-sem, \
-                 yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n/s/m/l/x-point"
+                 yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n/s/m/l/x-point, \
+                 dinov3-<backbone> and its -point variant"
             )),
         }
     }
@@ -754,10 +803,26 @@ pub struct DepthStats {
     pub mean: f32,
 }
 
+/// Layer-normalized DINOv3 features for one image.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Embeddings {
+    pub image_embedding: Vec<f32>,
+    /// Patch features in CHW order, with the dimensions alongside the flattened values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch_embeddings: Option<PatchEmbeddings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PatchEmbeddings {
+    pub shape: [usize; 3],
+    pub values: Vec<f32>,
+}
+
 /// Results from [`Predictor::inference`], selected automatically from the loaded architecture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Prediction {
+    Embeddings(Embeddings),
     Detections(Vec<Detection>),
     Segmentations(Vec<SegmentationDetection>),
     Semantics(SemanticMask),
@@ -767,6 +832,13 @@ pub enum Prediction {
 }
 
 impl Prediction {
+    pub fn embeddings(&self) -> Option<&Embeddings> {
+        match self {
+            Self::Embeddings(features) => Some(features),
+            _ => None,
+        }
+    }
+
     pub fn detections(&self) -> Option<&[Detection]> {
         match self {
             Self::Detections(items) => Some(items),
@@ -820,6 +892,7 @@ impl Prediction {
             Self::Semantics(mask) => mask.data.len(),
             Self::Depth(map) => map.data.len(),
             Self::Classifications(items) => items.len(),
+            Self::Embeddings(_) => 1,
             Self::Points(items) => items.len(),
         }
     }
@@ -1010,6 +1083,7 @@ impl<M: burn::module::Module + crate::models::point::PointForward> PointRuntime 
 
 #[cfg_attr(not(feature = "pretrained"), allow(dead_code))]
 enum RuntimeModel {
+    Embeddings(Box<models::dinov3::DinoEmbeddings>),
     Yolox(Box<Yolox>),
     Yolov3Tiny(Box<Yolov3Tiny>),
     Yolov10N(Box<crate::models::yolov10::Yolov10N>),
@@ -1081,7 +1155,7 @@ enum RuntimeModel {
     PointDetection(Box<dyn PointRuntime>),
 }
 
-/// A ready-to-run detection, segmentation, point, depth, or classification model on a Burn device.
+/// A ready-to-run vision model on a Burn device.
 ///
 /// Constructors without a device argument run on the Flex CPU backend in every build. The
 /// `_on_device` variants accept an explicit device, such as the one from `default_wgpu_device()`
@@ -1174,6 +1248,7 @@ fn catalog_class_names(model_id: ModelId) -> Vec<String> {
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
+        ModelTask::Embeddings => Vec::new(),
         ModelTask::Depth => vec!["depth".to_owned()],
         ModelTask::PointDetection => vec!["point".to_owned()],
         ModelTask::Detection | ModelTask::Segmentation => {
@@ -1505,6 +1580,18 @@ fn run_model_loader(
         ModelId::Yolo26MCls => Box::new(prepared!(Yolo26ClsMConfig, RuntimeModel::Yolo26ClsM)),
         ModelId::Yolo26LCls => Box::new(prepared!(Yolo26ClsLConfig, RuntimeModel::Yolo26ClsL)),
         ModelId::Yolo26XCls => Box::new(prepared!(Yolo26ClsXConfig, RuntimeModel::Yolo26ClsX)),
+        ModelId::DinoEmbeddings(scale) => Box::new(move |device| {
+            Ok(RuntimeModel::Embeddings(Box::new(load_burnpack(
+                models::dinov3::DinoEmbeddings::new(scale, device),
+                factory(),
+            )?)))
+        }),
+        ModelId::DinoPoints(scale) => Box::new(move |device| {
+            Ok(RuntimeModel::PointDetection(Box::new(load_burnpack(
+                models::dinov3::DinoPointConfig(scale).init_with_stride(point_stride, device),
+                factory(),
+            )?)))
+        }),
         ModelId::Yolo26NPoint => Box::new(prepared!(point Yolo26NPointConfig)),
         ModelId::Yolo26SPoint => Box::new(prepared!(point Yolo26SPointConfig)),
         ModelId::Yolo26MPoint => Box::new(prepared!(point Yolo26MPointConfig)),
@@ -1933,7 +2020,7 @@ pub(crate) struct DepthMapCpu {
 /// Mirrors Ultralytics' `DepthPredictor.postprocess`: bilinearly upsample the map to the
 /// letterboxed canvas (`align_corners = false`, the `scale_masks` default), crop the padding,
 /// and bilinearly resize to the source image. Unlike semantic segmentation there is no class
-/// reduction — floats pass through untouched.
+/// reduction â€” floats pass through untouched.
 fn source_depth_map(
     depth: &DepthMapCpu,
     canvas_width: usize,
@@ -2647,6 +2734,9 @@ impl Predictor {
     pub fn inference<'a>(&self, source: impl Into<ImageSource<'a>>) -> Result<Prediction> {
         let image = source.into().decode()?;
         match self.task() {
+            ModelTask::Embeddings => Ok(Prediction::Embeddings(
+                self.predict_embeddings(image.as_ref(), false)?,
+            )),
             ModelTask::Detection => Ok(Prediction::Detections(self.predict(image.as_ref()))),
             ModelTask::Segmentation => Ok(Prediction::Segmentations(
                 self.predict_segmentation(image.as_ref())?,
@@ -2662,6 +2752,36 @@ impl Predictor {
                 self.predict_classification(image.as_ref())?,
             )),
         }
+    }
+
+    /// Embed the centered image crop, optionally reading the full patch grid back to the host.
+    pub fn predict_embeddings(
+        &self,
+        image: &DynamicImage,
+        include_patches: bool,
+    ) -> Result<Embeddings> {
+        let RuntimeModel::Embeddings(model) = &self.model else {
+            return Err("embeddings require a DINOv3 embedding artifact".into());
+        };
+        if image.width() == 0 || image.height() == 0 {
+            return Err("embeddings require a nonempty image".into());
+        }
+        let input = image_to_tensor(
+            data::embedding_transform(image, self.input_size),
+            &self.device,
+        )
+        .unsqueeze::<4>()
+            / 255.;
+        let (image, patches) = model.forward(input);
+        let [_, c, h, w] = patches.dims();
+        let patch_embeddings = include_patches.then(|| PatchEmbeddings {
+            shape: [c, h, w],
+            values: patches.into_data().iter::<f32>().collect(),
+        });
+        Ok(Embeddings {
+            image_embedding: image.into_data().iter::<f32>().collect(),
+            patch_embeddings,
+        })
     }
 
     /// Detect class-agnostic centers in source-image XY pixels, in descending confidence order.
@@ -3312,6 +3432,24 @@ pub fn pack_weights_to_with_options(
                 ModelId::Yolo26MCls => pack_variant!(Yolo26ClsMConfig),
                 ModelId::Yolo26LCls => pack_variant!(Yolo26ClsLConfig),
                 ModelId::Yolo26XCls => pack_variant!(Yolo26ClsXConfig),
+                ModelId::DinoEmbeddings(scale) => models::dinov3::weights::pack(
+                    &mut models::dinov3::DinoEmbeddings::new(scale, &device),
+                    model_id,
+                    &input,
+                    &output,
+                    None,
+                )?,
+                ModelId::DinoPoints(scale) => {
+                    let stride = point.expect("validated point options").stride;
+                    models::dinov3::weights::pack(
+                        &mut models::dinov3::DinoPointConfig(scale)
+                            .init_with_stride(stride, &device),
+                        model_id,
+                        &input,
+                        &output,
+                        point,
+                    )?;
+                }
                 ModelId::Yolo26NPoint => pack_point!(Yolo26NPointConfig),
                 ModelId::Yolo26SPoint => pack_point!(Yolo26SPointConfig),
                 ModelId::Yolo26MPoint => pack_point!(Yolo26MPointConfig),
@@ -3600,7 +3738,7 @@ pub fn annotate_semantic(image: &DynamicImage, mask: &SemanticMask) -> DynamicIm
 ///
 /// Nearer pixels map toward yellow and farther pixels toward dark purple: the map's own
 /// minimum maps to `t = 1` and its maximum to `t = 0` (a flat map renders uniform yellow;
-/// non-finite pixels render black). The source image is not blended in — depth carries no
+/// non-finite pixels render black). The source image is not blended in â€” depth carries no
 /// class identity to overlay.
 pub fn annotate_depth(map: &DepthMap) -> DynamicImage {
     let stats = map.stats();

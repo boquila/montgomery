@@ -1,73 +1,74 @@
-# DINOv3 implementation plan
+# DINOv3
 
-Add DINOv3 as one experimental model family. Start with Meta's pretrained ViT-S/16 for image
-and patch embeddings. Then reuse that encoder for Montgomery's existing point detection task.
-The first release targets one scale so both tasks can be checked against reference tensors
-and exercised through the public API, training CLI and export tools. Follow the
-[model bring-up guide](MODEL_BRINGUP.md) and the [point detection contract](POINT_DETECT_PLAN.md).
+DINOv3 is an experimental Montgomery family with two tasks. An encoder Burnpack produces image and spatial embeddings. Training that Burnpack on a point dataset adds Montgomery's class-agnostic point decoder. The encoder architecture and point heatmap stride are independent choices.
 
-## 1. Import the encoder and verify embeddings
+## Choose a backbone
 
-- Implement the ViT-S/16 encoder in Rust/Burn. Match the checkpoint's patch projection,
-  class and storage tokens, 2D rotary positions, attention, layer scales, MLPs and normalization.
-  Expose intermediate block outputs to the point decoder through the same encoder.
-  Use the [pinned Meta implementation](https://github.com/facebookresearch/dinov3/blob/6876159a11b4df116f30f667f8c9888617df0751/dinov3/models/vision_transformer.py).
-- Extend the conversion tool to accept Meta's tensor state dictionary. Have `pack-weights`
-  validate keys and shapes and write `dinov3-vits16.bpk`. Record the checkpoint identifier,
-  SHA-256, source revision, preprocessing and weight terms alongside the conversion recipe.
-  Keep the weights local and use native Burnpacks for inference.
-- Add an embeddings entry point to `Predictor` and expose it through `predict`. Return the
-  final LayerNorm class token as the image embedding and the spatial patch tokens in NCHW
-  order. The CLI should let callers request the patch grid explicitly. For a 512 × 512 model
-  input the shapes are `[N,384]` and `[N,384,32,32]`. Storage tokens have no grid coordinates.
-- Pin the embedding image transform, including interpolation, crop and RGB normalization.
-  Test raw tensors separately from image preprocessing. Compare class, patch and intermediate
-  tensors against Meta's `forward_features` and `get_intermediate_layers` on square and
-  rectangular grids. Include a non-patch-aligned source image to exercise preprocessing.
-  Check Flex CPU, WGPU and a reloaded Burnpack, with recorded tolerances for each precision.
+Use `dinov3-<backbone>` with `pack-weights`. The point artifact records the same identifier with a `-point` suffix. Each public backbone supports both tasks. [Meta's pretrained model catalog](https://github.com/facebookresearch/dinov3#pretrained-backbones)
 
-## 2. Train a point decoder on native XY labels
+| Backbone | Identifier component | Embedding width | Native spatial stride |
+| --- | --- | ---: | ---: |
+| ViT-S/16 | `vits16` | 384 | 16 |
+| ViT-S+/16 | `vits16plus` | 384 | 16 |
+| ViT-B/16 | `vitb16` | 768 | 16 |
+| ViT-L/16 | `vitl16` | 1024 | 16 |
+| ViT-H+/16 | `vith16plus` | 1280 | 16 |
+| ViT-7B/16 | `vit7b16` | 4096 | 16 |
+| ConvNeXt Tiny | `convnext-tiny` | 768 | 32 |
+| ConvNeXt Small | `convnext-small` | 768 | 32 |
+| ConvNeXt Base | `convnext-base` | 1024 | 32 |
+| ConvNeXt Large | `convnext-large` | 1536 | 32 |
 
-Use the four intermediate ViT-S/16 block outputs at zero-based indices 2, 5, 8 and 11.
-Each map starts at patch stride 16. Project them into decoder channels, reassemble them at
-multiple resolutions, and fuse them from coarse to fine as in OWL-D's DPT decoder. Connect
-the fused features to Montgomery's heatmap and XY offset projections. This choice supports
-the existing point loss and sub-cell localization. Importing a trained OWL-D decoder would
-require separate work on its heatmap target and decoding rule. [OWL-D reference](https://github.com/microsoft/MegaDetector-Overhead/blob/975cc76a9ae618088159efe1f1fe611124e13b3e/animaloc/models/owl_d.py)
+The released OWL-D uses ViT-H+/16. That is the direct encoder-capacity match. ViT-7B/16 is the original large teacher and has about 6.7 billion encoder parameters. A single FP32 copy requires about 25 GiB before activations, optimizer state and EMA. Montgomery uses its own decoder and training recipe. Comparing localization quality requires training and evaluating on a common dataset. [Microsoft's OWL-D implementation](https://github.com/microsoft/MegaDetector-Overhead/blob/main/animaloc/models/owl_d.py)
 
-- Build the decoder at the existing `--point-stride 1|2|4|8|16` and save that choice with
-  the model. At `--imgsz 512 --point-stride 2` it must produce logits `[N,1,256,256]` and
-  offsets `[N,2,256,256]`. Test all five shapes and at least one rectangular input.
-- Let a point dataset select the point task when training from the embedding Burnpack.
-  Reuse the [XY loader](../src/training/data/point.rs), [point loss](../src/training/loss/point.rs),
-  [peak decoder](../src/postprocess/points.rs) and [metrics](../src/training/metrics/point.rs).
-  Preserve the full image under point letterboxing, apply DINOv3 RGB normalization, and invert
-  the saved geometry for source-pixel XY. Cover points near image edges, padding and tile seams.
-- Start with a frozen pretrained encoder and a trainable decoder. Exercise a release-mode WGPU
-  run on a small XY dataset with background images. Verify finite loss, decoder updates,
-  unchanged encoder weights, and recovery of known centers when overfitting the fixture.
-  Compare resumed training to an uninterrupted run and validate both the checkpoint and its
-  exported Burnpack through the CLI.
+## Import and extract embeddings
 
-The planned training command uses the pretrained encoder and builds a stride-2 point decoder.
+Obtain the chosen Meta encoder checkpoint under its DINOv3 License. The conversion tool consumes the original Meta PyTorch tensor dictionary. Runtime inference consumes the resulting Burnpack. The optional state digest identifies the converted FP32 tensors. [DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md)
 
 ```console
-montgomery train --model dinov3-vits16.bpk --data points/data.yaml --imgsz 512 --point-stride 2
+uv run --project tools tools/export_checkpoint_state.py target/dinov3_vits16_pretrain_lvd1689m-08c60483.pth target/dino-state.pt --state-sha256 target/dino-state.sha256
+montgomery pack-weights --architecture dinov3-vits16 --state target/dino-state.pt
+montgomery predict --model dinov3-vits16.bpk --source image.jpg --patch-embeddings --json
 ```
 
-## 3. Export both tasks and evaluate the detector
+All ten backbones have LVD-1689M web weights. ViT-L and ViT-7B also have SAT-493M satellite weights. Keep the official checkpoint filename or pass `--dinov3-weights sat493m` to the converter when using a renamed satellite checkpoint. The converter folds the satellite RGB normalization into the patch projection so every runtime graph accepts RGB floats in [0, 1].
 
-- Extend the existing ONNX exporter to read each Burnpack and produce a portable FP32 graph.
-  Export `image_embedding` and `patch_embeddings` for embeddings, and the existing `heatmap`
-  and `offsets` outputs for point detection. Preserve image preprocessing, output layout and
-  trained stride in the export metadata. Run the ONNX checker and compare ONNX Runtime
-  against PyTorch and Burn on the same tensors, then compare decoded source-image points.
-- Benchmark DINOv3 and YOLO26 on the same held-out source images and native XY labels.
-  Include OWL-D wherever a comparable evaluation is available. Match the input field of view,
-  tiling and source-pixel matching radius. Report precision, recall, F1 and median matched
-  distance with the confidence threshold. For point AP, sweep confidence and report the
-  area under the precision-recall curve at each declared matching radius. Measure latency
-  and peak memory on the same hardware.
-  A 256 × 256 output verifies spatial resolution. Detection quality requires the held-out run.
-- When each task ships, list it in the DINOv3 family row of the README. Use the verified
-  ViT-S/16 results to decide whether to add larger checkpoints or fine-tune the encoder.
+Embedding inference uses Meta's classification evaluation crop, with bicubic shortest-edge resize to 256 and centered 224-pixel crop by default. ViTs return the final normalized CLS vector and the spatial patch tokens. ConvNeXts normalize a globally pooled vector and each spatial feature in the final stage. In Rust, `Predictor::predict_embeddings(&image, true)` returns both. The patch array has shape `[channels, height, width]` and excludes storage tokens. [Meta's evaluation transforms](https://github.com/facebookresearch/dinov3/blob/6876159a11b4df116f30f667f8c9888617df0751/dinov3/data/transforms.py)
+
+## Train on native XY
+
+Set `task: point-detect` in the dataset manifest. Each label line holds one normalized `x y` pair. Empty label files represent background images. Training transfers the encoder from the Burnpack and initializes the point head. Training requires a release build with the `training` feature. [Point dataset contract](POINT_DETECT_PLAN.md)
+
+```console
+montgomery train --model dinov3-vith16plus.bpk --data points/data.yaml --imgsz 512 --point-stride 2 --train-backbone frozen
+montgomery predict --model <run>/exports/best.bpk --source image.jpg --json
+montgomery train --resume <run>/checkpoints/last
+```
+
+| `--train-backbone` | Parameters updated |
+| --- | --- |
+| `frozen` (default) | Point decoder only. This follows the frozen feature-extraction approach used in DINOv3 downstream evaluation. |
+| A positive integer, e.g. `4` | Decoder, final encoder normalization and the last N transformer blocks or ConvNeXt stages. |
+| `all` | Decoder and all trainable encoder parameters, including the input projection. The rotary periods stay fixed. |
+
+The optimizer learning rate can be set with `--learning-rate`. Resume restores the saved policy, optimizer, EMA and schedule. Starting from a point Burnpack at the same stride transfers the trained head as well. Selecting a different stride initializes a new head.
+
+The decoder projects and fuses four intermediate feature maps, then predicts one heatmap logit and two sub-cell offsets per cell. ViTs supply normalized patch tokens from four evenly spaced blocks. ConvNeXts supply their four native stage resolutions. A `--point-stride` of 1, 2, 4, 8 or 16 produces a 512, 256, 128, 64 or 32 pixel square heatmap respectively for a 512-pixel square input. Letterboxing preserves the field of view and decoded XY uses original image pixels.
+
+## Export and verify
+
+```console
+montgomery export --model dinov3-vits16.bpk --format onnx --output features.onnx --keep-intermediate
+montgomery export --model <run>/exports/best.bpk --format onnx --imgsz 512 --output points.onnx
+```
+
+Embedding ONNX outputs are `image_embedding` and `patch_embeddings` in NC and NCHW order. Point outputs are raw `heatmap` and `offsets`. Export checks the graph in ONNX Runtime and compares it against native Burn reference tensors. Large models use an external tensor-data file. Deploy that file beside its ONNX graph.
+
+For independent encoder parity, check out Meta's pinned source revision and use the Python export environment with the manifest from `--keep-intermediate`. The verifier compares the image embedding, patch grid and four decoder taps on three deterministic inputs. Pass `--satellite` for SAT-493M. [Pinned encoder implementation](https://github.com/facebookresearch/dinov3/tree/6876159a11b4df116f30f667f8c9888617df0751)
+
+```console
+python tools/onnx/verify_dinov3.py --source <meta-checkout> --catalog
+python tools/onnx/verify_dinov3.py --source <meta-checkout> --checkpoint <meta-encoder.pth> --manifest <intermediate>/input-manifest.json
+```
+
+The native encoder tensor inventory covers all ten scales. Checkpoint-backed parity and ONNX execution were exercised on ViT-S, ViT-H+ and ConvNeXt Tiny. The remaining scales received graph and parameter-layout checks. In a synthetic native-XY learning test, a frozen ViT-S matched all seven validation points across six images at confidence 0.25 and an 8-pixel radius, with 1.02 px median matched distance. A real benchmark should report precision, recall and point AP at declared radii on held-out source images, with identical tiling and field of view for every model.

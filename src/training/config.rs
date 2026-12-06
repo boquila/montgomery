@@ -28,6 +28,7 @@ fn recommended_worker_count(logical_cpus: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskKind {
+    Embeddings,
     Detect,
     PointDetect,
     Segment,
@@ -40,6 +41,7 @@ impl TaskKind {
     pub const fn for_model(model: ModelId) -> Self {
         use crate::ModelTask;
         match model.task() {
+            ModelTask::Embeddings => Self::Embeddings,
             ModelTask::Detection => Self::Detect,
             ModelTask::PointDetection => Self::PointDetect,
             ModelTask::Segmentation => Self::Segment,
@@ -60,6 +62,8 @@ pub struct ModelSpec {
     pub input_size: [usize; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point_stride: Option<crate::PointStride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_backbone: Option<crate::models::dinov3::BackboneTuning>,
 }
 
 impl ModelSpec {
@@ -76,6 +80,7 @@ impl ModelSpec {
             num_classes: class_names.len(),
             class_names,
             input_size: input_size.unwrap_or([default, default]),
+            train_backbone: None,
             point_stride: (task == TaskKind::PointDetect).then(crate::PointStride::default),
         };
         spec.validate()?;
@@ -83,6 +88,22 @@ impl ModelSpec {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(policy) = self.train_backbone {
+            let ModelId::DinoPoints(scale) = self.architecture else {
+                return Err(ConfigError::new(
+                    "train-backbone requires DINOv3 point detection",
+                ));
+            };
+            if let crate::models::dinov3::BackboneTuning::Last(n) = policy
+                && (n == 0 || n > scale.depth())
+            {
+                return Err(ConfigError::new(format!(
+                    "{} supports 1 to {} trailing blocks or stages",
+                    scale.name(),
+                    scale.depth()
+                )));
+            }
+        }
         if self.task != TaskKind::for_model(self.architecture) {
             return Err(ConfigError::new("model suffix and task disagree"));
         }
