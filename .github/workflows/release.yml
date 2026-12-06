@@ -63,22 +63,24 @@ jobs:
         shell: bash
         run: ./target/${{ matrix.target }}/release/${{ matrix.artifact }} --help
 
+      - name: Stage executable and offline ONNX bridge
+        shell: bash
+        run: |
+          mkdir -p package/tools
+          cp "target/${{ matrix.target }}/release/${{ matrix.artifact }}" package/
+          cp LICENSE README.md package/
+          cp -R tools/onnx package/tools/
+          git rev-parse HEAD > package/tools/onnx/REVISION
+
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path package
-          Copy-Item -LiteralPath "target/${{ matrix.target }}/release/${{ matrix.artifact }}" -Destination package/
-          Copy-Item -LiteralPath LICENSE, README.md -Destination package/
-          Compress-Archive -Path package/* -DestinationPath "${{ matrix.package }}"
+        run: Compress-Archive -Path package/* -DestinationPath "${{ matrix.package }}"
 
       - name: Package Unix
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir package
-          cp "target/${{ matrix.target }}/release/${{ matrix.artifact }}" package/
-          cp LICENSE README.md package/
           chmod +x "package/${{ matrix.artifact }}"
           tar czf "${{ matrix.package }}" -C package .
 

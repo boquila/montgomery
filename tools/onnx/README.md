@@ -6,6 +6,11 @@ export it, run ONNX checker and strict shape inference, execute it with ONNX Run
 the named outputs, and write the sidecar. They do not download weights, install packages, or use a
 floating `ultralytics` wheel.
 
+Release archives include `tools/onnx` beside the executable. Extract the archive and run the
+environment setup below from its root, or supply an existing interpreter via `--python`.
+When moving the binary on its own, set `MONTGOMERY_ONNX_ROOT` to a matching Montgomery
+checkout containing `tools/onnx/export.py`. Source builds use their build checkout by default.
+
 The Ultralytics checkout belongs next to the Montgomery checkout. Its revision must be
 `461196cf09175b64c9b9bd8babebf081c0540520`.
 

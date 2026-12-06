@@ -29,6 +29,7 @@ use manifest::{BridgeManifest, BurnReferenceManifest, GraphSourceManifest, Input
 use spec::{EXPORT_SPEC_VERSION, ExportFamily, ExportSpec, ExportTask};
 
 const ULTRALYTICS_REVISION: &str = "461196cf09175b64c9b9bd8babebf081c0540520";
+const BRIDGE: &str = "tools/onnx/export.py";
 
 #[derive(Debug, Clone)]
 pub struct OnnxExportOptions {
@@ -122,9 +123,14 @@ fn export_onnx_inner(
     let output_data = external_data_path(&output);
     refuse_or_validate_targets(&output, &sidecar, &output_data, options.force)?;
 
-    let python = resolve_python(options.python.as_deref())?;
-    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exporter = repository.join("tools/onnx/export.py");
+    let repository = resolve_repository(
+        env::var_os("MONTGOMERY_ONNX_ROOT")
+            .map(PathBuf::from)
+            .as_deref(),
+        env::current_exe().ok().as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )?;
+    let python = resolve_python(&repository, options.python.as_deref())?;
     let ultralytics_repo = repository
         .parent()
         .ok_or("cannot resolve sibling Ultralytics source")?
@@ -136,7 +142,7 @@ fn export_onnx_inner(
 
     run_python(
         &python,
-        &exporter,
+        &repository,
         &[
             "--preflight".into(),
             "--family".into(),
@@ -156,7 +162,7 @@ fn export_onnx_inner(
         &options,
         spec,
         &python,
-        &exporter,
+        &repository,
         &ultralytics_repo,
         &yolox_repo,
         &intermediate,
@@ -190,7 +196,7 @@ fn export_staged(
     options: &OnnxExportOptions,
     spec: ExportSpec,
     python: &Path,
-    exporter: &Path,
+    repository: &Path,
     ultralytics_repo: &Path,
     yolox_repo: &Path,
     intermediate: &Path,
@@ -254,7 +260,7 @@ fn export_staged(
     let staged_onnx = intermediate.join(output_name);
     let staged_sidecar = intermediate.join(sidecar_name);
     let staged_data = external_data_path(&staged_onnx);
-    let (git_commit, git_dirty) = git_identity();
+    let (git_commit, git_dirty) = git_identity(repository);
     let preprocessing = match spec.family {
         ExportFamily::Dinov3 if spec.task == ExportTask::Embeddings => {
             "unit RGB with normalization inside the graph; default image transform is bicubic shortest edge 256 and centered 224 crop"
@@ -357,7 +363,7 @@ fn export_staged(
 
     run_python(
         python,
-        exporter,
+        repository,
         &["--manifest".into(), manifest_path.as_os_str().to_owned()],
         "Python ONNX export/validation",
     )?;
@@ -481,12 +487,41 @@ fn validate_options(
     Ok(())
 }
 
-fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf> {
+fn resolve_repository(
+    explicit: Option<&Path>,
+    executable: Option<&Path>,
+    build_root: &Path,
+) -> Result<PathBuf> {
+    if let Some(root) = explicit {
+        let root = absolute_path(root)?;
+        if root.join(BRIDGE).is_file() {
+            return Ok(root);
+        }
+        return Err(format!(
+            "MONTGOMERY_ONNX_ROOT is missing {BRIDGE}: {}",
+            root.display()
+        )
+        .into());
+    }
+    // Load code only from the installation or the checkout used to build this binary.
+    for root in executable
+        .and_then(Path::parent)
+        .into_iter()
+        .chain([build_root])
+    {
+        if root.join(BRIDGE).is_file() {
+            return Ok(root.to_owned());
+        }
+    }
+    Err(format!("missing ONNX export bridge ({BRIDGE}). Keep the release's tools directory beside the executable or set MONTGOMERY_ONNX_ROOT to the matching Montgomery checkout.").into())
+}
+
+fn resolve_python(repository: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
     let candidate = explicit
         .map(Path::to_owned)
         .or_else(|| env::var_os("MONTGOMERY_ONNX_PYTHON").map(PathBuf::from))
         .unwrap_or_else(|| {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/.venv");
+            let root = repository.join("target/.venv");
             if cfg!(windows) {
                 root.join("Scripts/python.exe")
             } else {
@@ -506,12 +541,12 @@ fn resolve_python(explicit: Option<&Path>) -> Result<PathBuf> {
 
 fn run_python(
     python: &Path,
-    exporter: &Path,
+    repository: &Path,
     args: &[std::ffi::OsString],
     layer: &str,
 ) -> Result<()> {
     let status = Command::new(python)
-        .arg(exporter)
+        .arg(repository.join(BRIDGE))
         .args(args)
         .env("MONTGOMERY_ONNX_NO_NETWORK", "1")
         .stdin(Stdio::null())
@@ -595,8 +630,18 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn git_identity() -> (String, bool) {
-    let root = env!("CARGO_MANIFEST_DIR");
+fn git_identity(root: &Path) -> (String, bool) {
+    // Release archives carry the revision of the packaged adapter. Never attribute a
+    // release unpacked inside another Git repository to the enclosing repository.
+    if let Ok(stamp) = fs::read_to_string(root.join("tools/onnx/REVISION")) {
+        let revision = stamp.trim();
+        if revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return (revision.to_owned(), false);
+        }
+    }
+    if !root.join(".git").exists() {
+        return ("unknown".into(), false);
+    }
     let commit = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(root)
@@ -631,6 +676,47 @@ fn family_name(family: ExportFamily) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocated_export_uses_packaged_bridge_and_revision() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let temp = create_intermediate(&target).unwrap();
+        let installed = temp.join("release");
+        let executable = installed.join("montgomery");
+        let checkout = temp.join("checkout");
+        let build = temp.join("build");
+        assert!(resolve_repository(None, Some(&executable), &build).is_err());
+        for root in [&build, &checkout] {
+            fs::create_dir_all(root.join("tools/onnx")).unwrap();
+            fs::write(root.join(BRIDGE), "").unwrap();
+        }
+        assert_eq!(
+            resolve_repository(None, Some(&executable), &build).unwrap(),
+            build
+        );
+        fs::create_dir_all(installed.join("tools/onnx")).unwrap();
+        fs::write(installed.join(BRIDGE), "").unwrap();
+        assert_eq!(
+            resolve_repository(None, Some(&executable), &build).unwrap(),
+            installed
+        );
+        assert_eq!(
+            resolve_repository(Some(&checkout), Some(&executable), &build).unwrap(),
+            checkout
+        );
+        assert!(resolve_repository(Some(&temp), Some(&executable), &build).is_err());
+
+        assert_eq!(git_identity(&installed), ("unknown".into(), false));
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        fs::write(
+            installed.join("tools/onnx/REVISION"),
+            format!("{revision}\n"),
+        )
+        .unwrap();
+        assert_eq!(git_identity(&installed), (revision.into(), false));
+        fs::remove_dir_all(temp).unwrap();
+    }
 
     #[test]
     fn defaults_follow_task_contract() {
