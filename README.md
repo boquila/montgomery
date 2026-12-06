@@ -42,7 +42,7 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify, point detection |
 | DINOv3 | `S, S+, B, L, H+, 7B` / `T, S, B, L` | Embeddings, point detection |
-| EfficientNetV2 | `s, m, l` | Classify |
+| [EfficientNetV2](docs/EFFICIENTNETV2_PLAN.md#import-torchvision-efficientnetv2) | `s, m, l` | Classify |
 
 ## Rust API
 
@@ -72,18 +72,6 @@ Benchmark cold-start and steady-state inference without loading an image:
 ```console
 montgomery bench --device gpu --model best.bpk
 ```
-
-### Import TorchVision EfficientNetV2
-
-Download the official [S](https://download.pytorch.org/models/efficientnet_v2_s-dd5fe13b.pth), [M](https://download.pytorch.org/models/efficientnet_v2_m-dc08266a.pth), or [L](https://download.pytorch.org/models/efficientnet_v2_l-59c71312.pth) ImageNet-1K checkpoint. For S, run:
-
-```console
-uv run --project tools tools/export_checkpoint_state.py target/efficientnet_v2_s-dd5fe13b.pth target/efficientnetv2-s-state.pt
-montgomery pack-weights --architecture efficientnetv2-s --state target/efficientnetv2-s-state.pt
-montgomery predict --model efficientnetv2-s.bpk --source docs/dog_bike_man.jpg --json
-```
-
-S uses a 384-pixel crop. M and L use a 480-pixel crop. The artifact selects the resize filter and RGB normalization and carries the original checkpoint hash and class order. TorchVision's [pretrained model terms](https://pytorch.org/vision/stable/models.html) apply to the source weights. All three scales support the Rust classification API, native WGPU fine-tuning, and portable ONNX export.
 
 ## Datasets
 
@@ -194,12 +182,6 @@ CI runs the full set, including the minimal-library Clippy pass and the slow eve
 tests.
 
 See [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) for new model families.
-
-## All five tasks on one image
-
-Same `docs/dog_bike_man.jpg` through the YOLO26n family: classification top-5,
-detection boxes, per-object instance masks, the dense semantic map, and the depth map
-in meters.
 
 ![Source image plus classification, detection, instance segmentation, semantic segmentation, and depth estimation of the same image with YOLO26n](docs/tasks-grid.png)
 

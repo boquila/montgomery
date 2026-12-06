@@ -4,6 +4,20 @@ Bring up `efficientnetv2-s` as an experimental Montgomery classifier using Torch
 pretrained ImageNet-1K weights. The first milestone is a native `efficientnetv2-s.bpk` that
 works with `Predictor::predict_classification` and `montgomery predict --json`.
 
+## Import TorchVision EfficientNetV2
+
+Download a TorchVision ImageNet-1K checkpoint into `target/`. Choose [S](https://download.pytorch.org/models/efficientnet_v2_s-dd5fe13b.pth), [M](https://download.pytorch.org/models/efficientnet_v2_m-dc08266a.pth), or [L](https://download.pytorch.org/models/efficientnet_v2_l-59c71312.pth).
+
+Run these commands from the repository root for the S checkpoint.
+
+```console
+uv run --project tools tools/export_checkpoint_state.py target/efficientnet_v2_s-dd5fe13b.pth target/efficientnetv2-s-state.pt
+montgomery pack-weights --architecture efficientnetv2-s --state target/efficientnetv2-s-state.pt
+montgomery predict --model efficientnetv2-s.bpk --source docs/dog_bike_man.jpg --json
+```
+
+S uses a 384-pixel crop. M and L use a 480-pixel crop. Each Burnpack records the resize filter, RGB normalization, checkpoint hash, and class order. All three scales support the Rust classification API, native WGPU fine-tuning, and portable ONNX export. The source weights are subject to [TorchVision's pretrained model terms](https://pytorch.org/vision/stable/models.html).
+
 ## Implementation and verification
 
 TorchVision S/M/L and the Google SpeciesNet 4.0.3a/b classifiers use the same Rust blocks, with separate input profiles. The SpeciesNet releases supply an NHWC FX model with folded convolution biases, asymmetric downsampling padding and a 2,498-way classifier. The [converter](../tools/export_checkpoint_state.py) reads the release manifest, preserves its label order and embeds the source SHA-256.
@@ -46,7 +60,7 @@ On that elephant image the whole-image release predicted African elephant with p
    API and CLI on `docs/dog_bike_man.jpg`, and compare class IDs, names and probabilities
    with TorchVision. Include a non-square crop fixture and an existing YOLO classifier as a
    regression case. Check CPU and GPU predictions, record fixture tolerances and document
-   the model, weight provenance and conversion command in the README.
+   the model, weight provenance and conversion command in this document.
 
 ## Follow-on milestones
 
