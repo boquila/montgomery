@@ -6,7 +6,7 @@ works with `Predictor::predict_classification` and `montgomery predict --json`.
 
 ## Implementation and verification
 
-TorchVision S/M/L and the Google SpeciesNet 4.0.3a/b classifiers use the same Rust blocks, with separate input profiles. The SpeciesNet releases supply an NHWC FX model with folded convolution biases, asymmetric downsampling padding and a 2,498-way classifier. The converter reads the release manifest, preserves its label order and embeds the source SHA-256. See the [conversion commands](../README.md#import-a-speciesnet-classifier).
+TorchVision S/M/L and the Google SpeciesNet 4.0.3a/b classifiers use the same Rust blocks, with separate input profiles. The SpeciesNet releases supply an NHWC FX model with folded convolution biases, asymmetric downsampling padding and a 2,498-way classifier. The [converter](../tools/export_checkpoint_state.py) reads the release manifest, preserves its label order and embeds the source SHA-256.
 
 To reproduce the parity checks, use the conversion commands to create `target/<architecture>-state.pt` and the root-level Burnpack. Then generate the fixture for each model, for example:
 
