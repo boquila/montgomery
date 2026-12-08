@@ -21,14 +21,13 @@ use montgomery::export::{
 use montgomery::training::automatic_worker_count;
 #[cfg(feature = "training")]
 use montgomery::training::runtime::{
-    TrainingInitialization, TrainingRequest, export as export_training,
-    probe_batch as probe_training_batch, train_with_overrides, validate as validate_native,
-    validate_burnpack,
+    TrainingInitialization, TrainingRequest, ValidationSource, export as export_training,
+    probe_batch as probe_training_batch, train_with_overrides, validate_with_options,
 };
 use montgomery::{
     BenchmarkOptions, InferenceBenchmark, ModelId, ModelTask, PredictOptions, Prediction,
-    Predictor, annotate, annotate_depth, annotate_segmentation, annotate_semantic, pack_weights,
-    pack_weights_to,
+    Predictor, annotate, annotate_depth, annotate_segmentation, annotate_semantic,
+    pack_weights_to_with_options,
 };
 use serde::Serialize;
 
@@ -70,8 +69,7 @@ enum Command {
     CheckGpu,
     /// Inspect, convert, and resize datasets without loading a model.
     Data(data_cli::DataArgs),
-    /// Run detection, instance segmentation, semantic segmentation, depth estimation, or
-    /// classification on an image.
+    /// Run the loaded model's task on an image or folder.
     Predict(PredictArgs),
     /// Measure cold-start and steady-state inference speed without loading an image.
     Bench(BenchArgs),
@@ -160,6 +158,12 @@ struct TrainArgs {
     data: Option<PathBuf>,
     #[arg(long, default_value_t = 100)]
     epochs: usize,
+    /// Input pixels per point heatmap cell (1, 2, 4, 8, or 16). New models default to 8.
+    #[arg(long, conflicts_with = "resume")]
+    point_stride: Option<montgomery::PointStride>,
+    /// DINOv3 point encoder tuning: frozen (default), a count of trailing blocks/stages, or all.
+    #[arg(long, conflicts_with = "resume")]
+    train_backbone: Option<montgomery::models::dinov3::BackboneTuning>,
     /// Initial optimizer learning rate for a new run. Resume restores its saved schedule.
     #[arg(long, conflicts_with = "resume")]
     learning_rate: Option<f64>,
@@ -185,9 +189,12 @@ struct TrainArgs {
     /// Run data -> forward -> loss -> backward without mutating model or optimizer state.
     #[arg(long)]
     dry_run: bool,
-    /// Confidence floor used for AP validation (low by default to preserve the PR curve).
+    /// Validation confidence floor (0.25 for point detection, 0.001 for box or mask AP).
     #[arg(long)]
     val_confidence: Option<f32>,
+    /// Maximum point matching distance in source pixels (defaults to 8 for a new run).
+    #[arg(long, conflicts_with = "resume")]
+    point_radius: Option<f32>,
     /// Class-aware NMS IoU used by classic detector/segment validation.
     #[arg(long)]
     val_iou: Option<f32>,
@@ -229,6 +236,14 @@ struct ValArgs {
         conflicts_with = "checkpoint"
     )]
     data: Option<PathBuf>,
+    /// Override the confidence floor for this evaluation.
+    #[arg(long)]
+    confidence: Option<f32>,
+    /// Override the point matching distance in source pixels for this evaluation.
+    #[arg(long)]
+    point_radius: Option<f32>,
+    #[command(flatten)]
+    tiles: PointTileArgs,
     /// Print the validation summary as JSON.
     #[arg(long)]
     json: bool,
@@ -263,7 +278,7 @@ struct ExportArgs {
     /// Final ONNX path (defaults to <model>.onnx). A missing suffix is added explicitly.
     #[arg(long)]
     output: Option<PathBuf>,
-    /// Square size or H,W. Classification is fixed at 224; other tasks need multiples of 32.
+    /// Square size or H,W. Classification uses the model's square input size; other tasks need multiples of 32.
     #[arg(long)]
     imgsz: Option<String>,
     /// Fixed batch size (dynamic batch is gated separately).
@@ -316,9 +331,37 @@ struct PackWeightsArgs {
     #[arg(long, value_name = "STATE.pt")]
     state: PathBuf,
 
+    /// Trained heatmap stride for a point state (1, 2, 4, 8, or 16).
+    #[arg(long)]
+    point_stride: Option<montgomery::PointStride>,
+
+    /// Square input side for an imported point state (defaults to the catalog size).
+    #[arg(long, requires = "point_stride")]
+    imgsz: Option<usize>,
+
     /// Native output artifact (defaults to <model>.bpk); must not already exist.
     #[arg(long)]
     output: Option<PathBuf>,
+}
+
+#[derive(Debug, ClapArgs)]
+struct PointTileArgs {
+    /// Run point detection on square crops of this side length in source-image pixels.
+    #[arg(long)]
+    tile_size: Option<std::num::NonZeroU32>,
+
+    /// Minimum overlap between point-detection crops in source pixels (defaults to one quarter of tile size).
+    #[arg(long, requires = "tile_size")]
+    tile_overlap: Option<u32>,
+}
+
+impl PointTileArgs {
+    fn settings(&self) -> Option<montgomery::PointTiling> {
+        self.tile_size.map(|size| montgomery::PointTiling {
+            size: size.get(),
+            overlap: self.tile_overlap.unwrap_or(size.get() / 4),
+        })
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -326,6 +369,9 @@ struct PackWeightsArgs {
     after_long_help = "BOUNDING BOXES:\n  Output coordinates are unnormalized, continuous XYXY pixel edges in the source image.\n  (xmin, ymin) is the top-left edge; (xmax, ymax) is the bottom-right edge.\n  Values are clipped to [0, width] x [0, height]."
 )]
 struct PredictArgs {
+    /// Include spatial patch embeddings alongside the image embedding.
+    #[arg(long)]
+    patch_embeddings: bool,
     /// Input JPEG, PNG, or WebP image, or a directory of these images.
     #[arg(long)]
     source: PathBuf,
@@ -352,6 +398,9 @@ struct PredictArgs {
     /// Minimum object confidence.
     #[arg(long, default_value_t = 0.25)]
     confidence: f32,
+
+    #[command(flatten)]
+    tiles: PointTileArgs,
 
     /// Intersection-over-union threshold used by NMS.
     #[arg(long, default_value_t = 0.45)]
@@ -656,10 +705,21 @@ fn main() -> montgomery::Result<ExitCode> {
         Command::Predict(args) => predict(args),
         Command::Bench(args) => bench(args),
         Command::PackWeights(args) => {
-            let packed = match args.output {
-                Some(output) => pack_weights_to(args.architecture, &args.state, output)?,
-                None => pack_weights(args.architecture, &args.state)?,
-            };
+            let output = args
+                .output
+                .unwrap_or_else(|| args.architecture.artifact_filename().into());
+            let packed = pack_weights_to_with_options(
+                args.architecture,
+                &args.state,
+                output,
+                args.point_stride
+                    .map(|stride| montgomery::PointPackOptions {
+                        stride,
+                        input_size: args
+                            .imgsz
+                            .unwrap_or_else(|| args.architecture.default_input_size()),
+                    }),
+            )?;
             eprintln!(
                 "Packed {} weights into {} ({} bytes, SHA-256 {})",
                 args.architecture,
@@ -693,11 +753,14 @@ fn main() -> montgomery::Result<ExitCode> {
                 workers: args.workers,
                 prefetch: args.prefetch,
                 image_size: args.imgsz,
+                point_stride: args.point_stride,
+                train_backbone: args.train_backbone,
                 seed: args.seed,
                 run_root: args.project,
                 name: args.name,
                 dry_run: args.dry_run,
                 val_confidence: args.val_confidence,
+                point_radius: args.point_radius,
                 val_iou: args.val_iou,
                 max_detections: args.max_detections,
                 validation_enabled: !args.no_val,
@@ -730,13 +793,35 @@ fn main() -> montgomery::Result<ExitCode> {
         Command::BatchProbe(args) => run_batch_probe(args),
         #[cfg(feature = "training")]
         Command::Val(args) => {
-            let summary = match (args.checkpoint, args.model, args.data) {
-                (Some(checkpoint), None, None) => validate_native(checkpoint)?,
-                (None, Some(model), Some(data)) => validate_burnpack(model, data)?,
+            let source = match (args.checkpoint, args.model, args.data) {
+                (Some(checkpoint), None, None) => ValidationSource::Checkpoint(checkpoint),
+                (None, Some(model), Some(data)) => ValidationSource::Burnpack { model, data },
                 _ => unreachable!("clap enforces the validation source arguments"),
             };
+            let summary = validate_with_options(
+                source,
+                montgomery::training::runtime::ValidationOptions {
+                    confidence: args.confidence,
+                    point_radius: args.point_radius,
+                    tiling: args.tiles.settings(),
+                },
+            )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else if let Some(metrics) = &summary.point_metrics {
+                let median = metrics
+                    .median_distance_px
+                    .map_or_else(|| "n/a".into(), |d| format!("{d:.2} px"));
+                println!(
+                    "{} images, radius {} px, confidence {}, precision {:.2}%, recall {:.2}%, F1 {:.2}%, median distance {}",
+                    summary.images,
+                    metrics.radius_px,
+                    metrics.confidence,
+                    metrics.precision * 100.,
+                    metrics.recall * 100.,
+                    metrics.f1 * 100.,
+                    median
+                );
             } else if let (Some(box_metrics), Some(mask_metrics)) =
                 (&summary.box_metrics, &summary.mask_metrics)
             {
@@ -795,11 +880,10 @@ fn export_command(args: ExportArgs) -> montgomery::Result<()> {
 #[cfg(feature = "onnx")]
 fn export_onnx_command(args: ExportArgs) -> montgomery::Result<()> {
     let weights = args.model;
-    let model = ModelId::from_burnpack(&weights)?;
     let output = args
         .output
         .unwrap_or_else(|| weights.with_extension("onnx"));
-    let mut options = OnnxExportOptions::for_model(model, output);
+    let (model, mut options) = OnnxExportOptions::from_burnpack(&weights, output)?;
     if let Some(imgsz) = &args.imgsz {
         let (height, width) = parse_imgsz(imgsz)?;
         options.input_shape = [args.batch, 3, height, width];
@@ -974,8 +1058,39 @@ fn print_bench_report(report: &BenchReport, json: bool) -> montgomery::Result<()
     Ok(())
 }
 
+fn infer_image(
+    args: &PredictArgs,
+    predictor: &Predictor,
+    image: &image::DynamicImage,
+) -> montgomery::Result<Prediction> {
+    if args.patch_embeddings {
+        return Ok(Prediction::Embeddings(
+            predictor.predict_embeddings(image, true)?,
+        ));
+    }
+    if let Some(tiles) = args.tiles.settings() {
+        return Ok(Prediction::Points(predictor.predict_points_tiled(
+            image,
+            tiles.size,
+            tiles.overlap,
+        )?));
+    }
+    predictor.inference(image)
+}
+
 fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<()> {
-    if args.masks && predictor.task() == ModelTask::Detection {
+    if args.patch_embeddings && predictor.task() != ModelTask::Embeddings {
+        return Err("--patch-embeddings requires an embedding model".into());
+    }
+    if args.tiles.tile_size.is_some() && predictor.task() != ModelTask::PointDetection {
+        return Err("--tile-size requires a point-detection model".into());
+    }
+    if args.masks
+        && matches!(
+            predictor.task(),
+            ModelTask::Detection | ModelTask::PointDetection
+        )
+    {
         return Err("--masks requires a segmentation model".into());
     }
     eprintln!(
@@ -988,7 +1103,7 @@ fn run_predict(args: &PredictArgs, predictor: Predictor) -> montgomery::Result<(
     }
 
     let image = image::open(&args.source)?;
-    let result = predictor.inference(&image)?;
+    let result = infer_image(args, &predictor, &image)?;
     let output = args
         .output
         .clone()
@@ -1033,7 +1148,10 @@ fn predict_folder(args: &PredictArgs, predictor: &Predictor) -> montgomery::Resu
         .output
         .clone()
         .unwrap_or_else(|| args.source.join("predictions"));
-    if predictor.task() != ModelTask::Classification {
+    if !matches!(
+        predictor.task(),
+        ModelTask::Classification | ModelTask::Embeddings
+    ) {
         std::fs::create_dir_all(&output)?;
         if output.canonicalize()? == args.source.canonicalize()? {
             return Err("select an output directory separate from the input images".into());
@@ -1094,7 +1212,7 @@ fn predict_folder(args: &PredictArgs, predictor: &Predictor) -> montgomery::Resu
                         .collect(),
                     _ => images
                         .iter()
-                        .map(|image| predictor.inference(image))
+                        .map(|image| infer_image(args, predictor, image))
                         .collect::<montgomery::Result<_>>()?,
                 };
                 if predicted.send((images, results)).is_err() {
@@ -1145,6 +1263,8 @@ impl Report<'_> {
         result: &Prediction,
     ) -> montgomery::Result<()> {
         match result {
+            Prediction::Embeddings(features) => self.print_json(features),
+            Prediction::Points(points) => report_points(self, image, output, points),
             Prediction::Detections(items) => report_detections(self, image, output, items),
             Prediction::Segmentations(items) => report_segmentations(self, image, output, items),
             Prediction::Semantics(mask) => report_semantic(self, image, output, classes, mask),
@@ -1152,6 +1272,25 @@ impl Report<'_> {
             Prediction::Classifications(items) => report_classifications(self, size, items),
         }
     }
+}
+
+fn report_points(
+    report: &Report<'_>,
+    image: &image::DynamicImage,
+    output: &Path,
+    points: &[[f32; 2]],
+) -> montgomery::Result<()> {
+    if report.json {
+        report.print_json(&points)?;
+    } else if points.is_empty() {
+        println!("No points detected.");
+    } else {
+        for [x, y] in points {
+            println!("{x:.2} {y:.2}");
+        }
+    }
+    montgomery::annotate_points(image, points).save(output)?;
+    Ok(())
 }
 
 fn report_detections(

@@ -1,5 +1,6 @@
 //! Shared detection post-processing primitives.
 
+pub(crate) mod points;
 pub(crate) mod scores;
 
 use alloc::vec::Vec;

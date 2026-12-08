@@ -1,6 +1,7 @@
 //! Offline dataset tools. Images are decoded only for verification or transformation.
 
 mod annotations;
+pub use annotations::read_point_labels;
 mod inspect;
 pub mod manifest;
 mod rle;
@@ -24,6 +25,8 @@ use std::{
 #[derive(Debug, Clone)]
 struct Object {
     class_id: usize,
+    /// Center as supplied in the box label, before clipping its edges.
+    box_center: Option<[f64; 2]>,
     /// Normalized continuous XYXY edges.
     bbox: [f64; 4],
     /// YOLO polygon, or COCO segmentation (pixel coordinates / RLE).
@@ -39,6 +42,7 @@ struct Record {
     size: [u32; 2],
     bytes: u64,
     objects: Vec<Object>,
+    points: Vec<[f64; 2]>,
     class_id: Option<usize>,
     missing_label: bool,
 }

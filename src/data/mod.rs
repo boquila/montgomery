@@ -9,7 +9,7 @@ pub mod augmentation;
 
 #[cfg(feature = "pretrained")]
 pub use imagenet::CLASSES as IMAGENET_CLASSES;
-pub(crate) use letterbox::{LetterboxedImage, classify_transform};
+pub(crate) use letterbox::{LetterboxedImage, classify_transform, embedding_transform};
 
 /// FP32 conversion of RGB bytes. Dividing by 255 matches the training and Flex reference
 /// exactly, including values whose rounding differs from multiplying by the reciprocal.

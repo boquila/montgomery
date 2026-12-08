@@ -81,6 +81,7 @@ pub(super) fn yolo(image: &Path, classes: usize) -> Result<(Vec<Object>, bool), 
         }
         objects.push(Object {
             class_id: class as usize,
+            box_center: (values.len() == 5).then(|| [values[1], values[2]]),
             bbox,
             polygon,
             segmentation: None,
@@ -88,6 +89,45 @@ pub(super) fn yolo(image: &Path, classes: usize) -> Result<(Vec<Object>, bool), 
         });
     }
     Ok((objects, false))
+}
+
+/// Load normalized XY rows for one image. A missing label file denotes a background.
+pub fn read_point_labels(image: &Path) -> Result<(Vec<[f64; 2]>, bool), DatasetError> {
+    let path = yolo_label_path(image);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), true)),
+        Err(e) => return Err(error(path.display(), e)),
+    };
+    let mut points = Vec::new();
+    for (line, row) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, row)| !row.trim().is_empty())
+    {
+        let mut fields = row.split_whitespace();
+        let mut xy = [0.; 2];
+        for coord in &mut xy {
+            *coord = fields
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .ok_or_else(|| {
+                    error(
+                        path.display(),
+                        format!("line {}: expected normalized finite x y", line + 1),
+                    )
+                })?;
+        }
+        if fields.next().is_some() {
+            return Err(error(
+                path.display(),
+                format!("line {}: expected exactly two fields, x y", line + 1),
+            ));
+        }
+        points.push(xy);
+    }
+    Ok((points, false))
 }
 
 #[derive(Deserialize)]
@@ -246,6 +286,7 @@ pub(super) fn coco(
             }
             objects.push(Object {
                 class_id,
+                box_center: None,
                 bbox,
                 polygon: None,
                 segmentation,

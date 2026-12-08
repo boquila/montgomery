@@ -36,6 +36,8 @@ pub struct BridgeManifest {
     pub num_classes: usize,
     pub class_names: Vec<String>,
     pub stride: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_stride: Option<crate::PointStride>,
     pub box_format: Option<BoxFormat>,
     pub nms: bool,
     pub graph_config: String,

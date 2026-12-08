@@ -26,6 +26,7 @@ math explicit where the architecture or checkpoint requires it.
   `-cls` variants. YOLO26 additionally provides inference-only `-sem` semantic-segmentation
   variants (dense class maps, no boxes; see `src/models/yolo26/semantic.rs`) and `-depth`
   monocular depth-estimation variants (dense meters, no boxes; see `src/models/yolo26/depth.rs`).
+- `src/models/efficientnetv2/`: experimental TorchVision S/M/L classifiers and SpeciesNet crop/whole-image M graphs. The converter embeds ordered labels and checkpoint provenance.
 - `src/data/letterbox.rs`: inference preprocessing and reversible source-image geometry.
 - `src/data/augmentation/`: feature-gated, traceable detect/segment/classify augmentation pinned
   to Ultralytics `v8.4.117-2-g461196cf0`. Parity lives in the `augmentation` module of
@@ -38,7 +39,8 @@ math explicit where the architecture or checkpoint requires it.
 
 Keep graph code independent of CLI, filesystems, rendering, and image decoding. Keep `ModelId`, CLI
 names, loaders, and documentation synchronized. Preserve the stable/experimental distinction in
-user-facing text.
+user-facing text. Add new tasks to the existing model family and use its task dispatch. In the
+README, append only the task name to that family's existing Tasks cell.
 
 ## Common workflows
 
@@ -109,6 +111,9 @@ boundary, compare CPU and GPU JSON detections on the reference image.
 
 - Public detections are continuous, unnormalized source-image `XYXY` edges in pixels. They are not
   `XYWH`; `xmax == width` and `ymax == height` are valid.
+- YOLO26 point detection takes normalized XY labels and returns source-image XY pixels.
+  A `point-detect` manifest selects the head for the requested YOLO26 scale. Its saved output
+  stride is 1, 2, 4, 8 (default), or 16. The default matching radius is 8 source pixels.
 - YOLOX uses top-left letterboxing and raw RGB pixels. Ultralytics detection/segmentation models use
   stride-aligned rectangular letterboxing and RGB values in `[0, 1]`. Semantic models reuse that
   letterbox at a 1024 px default input.
@@ -136,7 +141,7 @@ rescaling. Golden tensor tests are the authority for these quirks.
 - `InstanceMask` is boolean source-image coverage. Map pixels through the same retained letterbox
   geometry used for boxes. `predict()` returns the box branch; `predict_segmentation()` returns
   masks.
-- Classification uses the Ultralytics 224 px anti-aliased shortest-edge resize, centered crop, RGB
+- YOLO classification uses the Ultralytics 224 px anti-aliased shortest-edge resize, centered crop, RGB
   `[0, 1]`, and a 1000-way softmax. End-to-end parity compares the top-5 set and probabilities,
   since near-tied class order is resize-rounding sensitive.
 - Semantic segmentation (`yolo26n/s/m/l/x-sem`, inference-only) reuses the stride-32

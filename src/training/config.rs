@@ -33,21 +33,21 @@ pub enum TaskKind {
     Semantic,
     Depth,
     Classify,
+    PointDetect,
+    Embeddings,
 }
 
 impl TaskKind {
     pub const fn for_model(model: ModelId) -> Self {
-        use ModelId::*;
-        match model {
-            Yolo11NSeg | Yolo11SSeg | Yolo11MSeg | Yolo11LSeg | Yolo11XSeg | Yolov8NSeg
-            | Yolov8SSeg | Yolov8MSeg | Yolov8LSeg | Yolov8XSeg | Yolo26NSeg | Yolo26SSeg
-            | Yolo26MSeg | Yolo26LSeg | Yolo26XSeg => Self::Segment,
-            Yolo26NSem | Yolo26SSem | Yolo26MSem | Yolo26LSem | Yolo26XSem => Self::Semantic,
-            Yolo26NDepth | Yolo26SDepth | Yolo26MDepth | Yolo26LDepth | Yolo26XDepth => Self::Depth,
-            Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls | Yolov8NCls
-            | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls | Yolo26SCls
-            | Yolo26MCls | Yolo26LCls | Yolo26XCls => Self::Classify,
-            _ => Self::Detect,
+        use crate::ModelTask;
+        match model.task() {
+            ModelTask::Embeddings => Self::Embeddings,
+            ModelTask::Detection => Self::Detect,
+            ModelTask::PointDetection => Self::PointDetect,
+            ModelTask::Segmentation => Self::Segment,
+            ModelTask::Semantic => Self::Semantic,
+            ModelTask::Depth => Self::Depth,
+            ModelTask::Classification => Self::Classify,
         }
     }
 }
@@ -60,6 +60,10 @@ pub struct ModelSpec {
     pub num_classes: usize,
     pub class_names: Vec<String>,
     pub input_size: [usize; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_stride: Option<crate::PointStride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_backbone: Option<crate::models::dinov3::BackboneTuning>,
 }
 
 impl ModelSpec {
@@ -76,14 +80,40 @@ impl ModelSpec {
             num_classes: class_names.len(),
             class_names,
             input_size: input_size.unwrap_or([default, default]),
+            train_backbone: None,
+            point_stride: (task == TaskKind::PointDetect).then(crate::PointStride::default),
         };
         spec.validate()?;
         Ok(spec)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(policy) = self.train_backbone {
+            let ModelId::DinoPoints(scale) = self.architecture else {
+                return Err(ConfigError::new(
+                    "train-backbone requires DINOv3 point detection",
+                ));
+            };
+            if let crate::models::dinov3::BackboneTuning::Last(n) = policy
+                && (n == 0 || n > scale.depth())
+            {
+                return Err(ConfigError::new(format!(
+                    "{} supports 1 to {} trailing blocks or stages",
+                    scale.name(),
+                    scale.depth()
+                )));
+            }
+        }
         if self.task != TaskKind::for_model(self.architecture) {
             return Err(ConfigError::new("model suffix and task disagree"));
+        }
+        if self.point_stride.is_some() && self.task != TaskKind::PointDetect {
+            return Err(ConfigError::new(
+                "point stride requires a point-detection model",
+            ));
+        }
+        if self.task == TaskKind::PointDetect && self.num_classes != 1 {
+            return Err(ConfigError::new("point-detect requires one class"));
         }
         if self.num_classes == 0 {
             return Err(ConfigError::new("num_classes must be greater than zero"));
@@ -107,6 +137,13 @@ impl ModelSpec {
         let [height, width] = self.input_size;
         if height == 0 || width == 0 {
             return Err(ConfigError::new("input dimensions must be positive"));
+        }
+        if matches!(self.architecture, ModelId::EfficientNet(config) if config.species())
+            && height < 32
+        {
+            return Err(ConfigError::new(
+                "SpeciesNet needs a square input of at least 32 pixels",
+            ));
         }
         if self.task == TaskKind::Classify {
             if height != width {
@@ -141,6 +178,8 @@ pub struct ValidationConfig {
     pub confidence: f32,
     pub iou: f32,
     pub max_detections: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_radius: Option<f32>,
 }
 
 impl Default for ValidationConfig {
@@ -149,6 +188,7 @@ impl Default for ValidationConfig {
             confidence: 0.001,
             iou: 0.7,
             max_detections: 300,
+            point_radius: None,
         }
     }
 }
@@ -193,6 +233,7 @@ impl TrainingConfig {
     pub fn yolox(model: ModelSpec, data: PathBuf, run_root: PathBuf) -> Self {
         let imgsz = model.input_size[0];
         let batch_size = 8;
+        let task = model.task;
         Self {
             model,
             data,
@@ -215,10 +256,17 @@ impl TrainingConfig {
             validation_interval: 1,
             checkpoint_interval: 10,
             patience: 50,
-            validation: ValidationConfig::default(),
+            validation: if task == TaskKind::PointDetect {
+                ValidationConfig {
+                    confidence: 0.25,
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            },
             augmentation: AugmentationConfig {
                 imgsz,
-                ..AugmentationConfig::default()
+                ..AugmentationConfig::for_task(task)
             },
         }
     }
@@ -275,6 +323,21 @@ impl TrainingConfig {
                 "weight_decay must be finite and non-negative",
             ));
         }
+        self.validate_thresholds()?;
+        self.augmentation
+            .resolve(self.model.task, true)
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_thresholds(&self) -> Result<(), ConfigError> {
+        if let Some(radius) = self.validation.point_radius
+            && (self.model.task != TaskKind::PointDetect || !radius.is_finite() || radius <= 0.)
+        {
+            return Err(ConfigError::new(
+                "point radius requires point detection and a finite positive pixel distance",
+            ));
+        }
         if !self.validation.confidence.is_finite()
             || !(0.0..=1.0).contains(&self.validation.confidence)
             || !self.validation.iou.is_finite()
@@ -285,9 +348,6 @@ impl TrainingConfig {
                 "validation confidence/IoU must be in [0, 1] and max_detections must be positive",
             ));
         }
-        self.augmentation
-            .resolve(self.model.task, true)
-            .map_err(|error| ConfigError::new(error.to_string()))?;
         Ok(())
     }
 }

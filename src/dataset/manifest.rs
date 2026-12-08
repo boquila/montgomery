@@ -14,12 +14,14 @@ pub enum DatasetFormat {
     Yolo,
     Coco,
     ClassificationFolders,
+    PointDetect,
 }
 
 impl fmt::Display for DatasetFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Yolo => "yolo",
+            Self::PointDetect => "point-detect",
             Self::Coco => "coco",
             Self::ClassificationFolders => "classification-folders",
         })
@@ -179,13 +181,12 @@ impl DatasetManifest {
 
     fn resolve(self, manifest: PathBuf) -> Result<ResolvedDataset, DatasetError> {
         if self.kpt_shape.is_some()
-            || self
-                .task
-                .as_deref()
-                .is_some_and(|task| !matches!(task, "detect" | "segment" | "classify"))
+            || self.task.as_deref().is_some_and(|task| {
+                !matches!(task, "detect" | "segment" | "classify" | "point-detect")
+            })
         {
             return Err(DatasetError::new(
-                "dataset tools support detection, instance segmentation, and classification; pose, OBB, semantic, and depth labels are unsupported",
+                "dataset tools support detection, point detection, instance segmentation, and classification; pose, OBB, semantic, and depth labels are unsupported",
             ));
         }
         let manifest_dir = manifest.parent().expect("canonical file has a parent");
@@ -218,7 +219,30 @@ impl DatasetManifest {
                 "training split contains no supported images",
             ));
         }
+        let point_task = self.task.as_deref() == Some("point-detect")
+            || self.format == Some(DatasetFormat::PointDetect);
+        if point_task
+            && self
+                .task
+                .as_deref()
+                .is_some_and(|task| task != "point-detect")
+        {
+            return Err(DatasetError::new(
+                "point-detect format conflicts with the declared task",
+            ));
+        }
+        if point_task
+            && (self
+                .format
+                .is_some_and(|f| !matches!(f, DatasetFormat::Yolo | DatasetFormat::PointDetect))
+                || self.train_annotations.is_some()
+                || self.val_annotations.is_some()
+                || self.test_annotations.is_some())
+        {
+            return Err(DatasetError::new("point-detect requires XY text labels"));
+        }
         let format = match self.format {
+            _ if point_task => DatasetFormat::PointDetect,
             Some(format) => format,
             None if self.train_annotations.is_some() => DatasetFormat::Coco,
             None if self.task.as_deref() == Some("classify") => {
@@ -256,6 +280,7 @@ impl DatasetManifest {
         }
         let class_names = match self.names {
             Some(names) => names.ordered()?,
+            None if format == DatasetFormat::PointDetect => vec!["point".into()],
             None if format == DatasetFormat::ClassificationFolders => {
                 classification_names(&root, &self.train)?
             }
@@ -266,6 +291,9 @@ impl DatasetManifest {
             }
         };
         validate_names(&class_names)?;
+        if format == DatasetFormat::PointDetect && class_names.len() != 1 {
+            return Err(DatasetError::new("point-detect requires a single class"));
+        }
         let mut class_folders = BTreeMap::new();
         if format == DatasetFormat::ClassificationFolders {
             for split in [Some(&self.train), self.val.as_ref(), self.test.as_ref()]

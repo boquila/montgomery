@@ -15,6 +15,8 @@ pub enum ExportFamily {
     Yolov8,
     Yolo12,
     Yolo26,
+    Dinov3,
+    Efficientnetv2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,9 @@ pub enum ExportTask {
     Semantic,
     Depth,
     Classify,
+    #[serde(rename = "point-detect")]
+    PointDetect,
+    Embeddings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -562,10 +567,86 @@ impl ExportSpec {
                 "x",
                 "yolo26x-cls.yaml",
             ),
+            EfficientNet(config) => (
+                ExportFamily::Efficientnetv2,
+                ExportTask::Classify,
+                match config {
+                    crate::EfficientConfig::Small => "s",
+                    crate::EfficientConfig::Large => "l",
+                    _ => "m",
+                },
+                model_id.as_str(),
+            ),
+            DinoEmbeddings(scale) => (
+                ExportFamily::Dinov3,
+                ExportTask::Embeddings,
+                scale.name(),
+                scale.model_name(false),
+            ),
+            DinoPoints(scale) => (
+                ExportFamily::Dinov3,
+                ExportTask::PointDetect,
+                scale.name(),
+                scale.model_name(false),
+            ),
+            Yolo26NPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "n",
+                "yolo26n.yaml",
+            ),
+            Yolo26SPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "s",
+                "yolo26s.yaml",
+            ),
+            Yolo26MPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "m",
+                "yolo26m.yaml",
+            ),
+            Yolo26LPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "l",
+                "yolo26l.yaml",
+            ),
+            Yolo26XPoint => (
+                ExportFamily::Yolo26,
+                ExportTask::PointDetect,
+                "x",
+                "yolo26x.yaml",
+            ),
         };
 
         let default_size = model_id.default_input_size();
         let outputs = match task {
+            ExportTask::Embeddings => &[
+                OutputTensorSpec {
+                    name: "image_embedding",
+                    rank: 2,
+                    semantic: "Layer-normalized image descriptor",
+                },
+                OutputTensorSpec {
+                    name: "patch_embeddings",
+                    rank: 4,
+                    semantic: "LayerNorm patch grid in NCHW order",
+                },
+            ][..],
+            ExportTask::PointDetect => &[
+                OutputTensorSpec {
+                    name: "heatmap",
+                    rank: 4,
+                    semantic: "center logits at the trained output stride",
+                },
+                OutputTensorSpec {
+                    name: "offsets",
+                    rank: 4,
+                    semantic: "XY in cell units",
+                },
+            ][..],
             ExportTask::Detect => DETECT_OUTPUTS,
             ExportTask::Segment => SEGMENT_OUTPUTS,
             ExportTask::Semantic => SEMANTIC_OUTPUTS,
@@ -573,18 +654,34 @@ impl ExportSpec {
             ExportTask::Classify => CLASSIFY_OUTPUTS,
         };
         let box_format = match (family, task) {
-            (_, ExportTask::Classify) | (_, ExportTask::Semantic) | (_, ExportTask::Depth) => None,
+            (_, ExportTask::Embeddings)
+            | (_, ExportTask::PointDetect)
+            | (_, ExportTask::Classify)
+            | (_, ExportTask::Semantic)
+            | (_, ExportTask::Depth) => None,
             (ExportFamily::Yolo11 | ExportFamily::Yolov8 | ExportFamily::Yolo12, _) => {
                 Some(BoxFormat::Xywh)
             }
             _ => Some(BoxFormat::Xyxy),
         };
-        let graph_source = if family == ExportFamily::Yolox {
+        let graph_source = if task == ExportTask::PointDetect
+            || matches!(family, ExportFamily::Dinov3 | ExportFamily::Efficientnetv2)
+        {
+            "montgomery"
+        } else if family == ExportFamily::Yolox {
             "yolox@0.1.1rc0"
         } else {
             "ultralytics@461196cf09175b64c9b9bd8babebf081c0540520"
         };
-        let license = if family == ExportFamily::Yolox {
+        let license = if family == ExportFamily::Dinov3 {
+            "DINOv3 License (encoder weights)"
+        } else if let EfficientNet(config) = model_id {
+            if config.species() {
+                "Apache-2.0 (SpeciesNet release)"
+            } else {
+                "See source checkpoint and ImageNet terms"
+            }
+        } else if family == ExportFamily::Yolox {
             "Apache-2.0"
         } else {
             "AGPL-3.0"
@@ -596,12 +693,20 @@ impl ExportSpec {
             task,
             scale,
             default_input: [1, 3, default_size, default_size],
-            stride: 32,
-            num_classes: if task == ExportTask::Classify {
+            stride: if let ModelId::DinoEmbeddings(encoder) = model_id {
+                encoder.patch_stride()
+            } else {
+                32
+            },
+            num_classes: if task == ExportTask::Embeddings {
+                0
+            } else if matches!(model_id, EfficientNet(config) if config.species()) {
+                2498
+            } else if task == ExportTask::Classify {
                 1000
             } else if task == ExportTask::Semantic {
                 19
-            } else if task == ExportTask::Depth {
+            } else if matches!(task, ExportTask::Depth | ExportTask::PointDetect) {
                 1
             } else {
                 80
@@ -626,7 +731,12 @@ impl ExportSpec {
     pub fn supports_profile(self, profile: OnnxProfile) -> bool {
         match profile {
             OnnxProfile::Portable => true,
-            OnnxProfile::Ultralytics => self.family != ExportFamily::Yolox,
+            OnnxProfile::Ultralytics => {
+                !matches!(
+                    self.family,
+                    ExportFamily::Efficientnetv2 | ExportFamily::Dinov3 | ExportFamily::Yolox
+                ) && self.task != ExportTask::PointDetect
+            }
             OnnxProfile::End2end => false,
         }
     }
@@ -649,6 +759,18 @@ mod tests {
             assert_eq!(spec.default_input[1], 3);
             assert_eq!(spec.default_input[2] % spec.stride, 0);
             assert!(!spec.outputs.is_empty());
+            if spec.task == ExportTask::PointDetect {
+                assert_eq!(spec.model_id.task(), crate::ModelTask::PointDetection);
+                assert!(spec.supports_profile(OnnxProfile::Portable));
+                assert!(!spec.supports_profile(OnnxProfile::Ultralytics));
+                assert_eq!(
+                    spec.outputs
+                        .iter()
+                        .map(|output| output.name)
+                        .collect::<Vec<_>>(),
+                    ["heatmap", "offsets"]
+                );
+            }
         }
     }
 

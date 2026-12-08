@@ -154,10 +154,13 @@ macro_rules! select_predictions {
 
 mod conv;
 pub(crate) mod decode;
+pub mod point;
 pub use decode::FeatureLevelLayout;
 mod resample;
 #[cfg(feature = "pretrained")]
 pub(crate) use conv::inference::{KernelPolicy, PrepareForInference};
+pub mod dinov3;
+pub mod efficientnetv2;
 pub mod yolo11;
 pub mod yolo12;
 pub mod yolo26;
@@ -198,4 +201,10 @@ mod tests {
             );
         }
     }
+}
+
+pub(super) fn imagenet_normalize(rgb: Tensor<4>) -> Tensor<4> {
+    let device = rgb.device();
+    let channel = |values: [f32; 3]| Tensor::<1>::from_data(values, &device).reshape([1, 3, 1, 1]);
+    (rgb - channel([0.485, 0.456, 0.406])) / channel([0.229, 0.224, 0.225])
 }

@@ -40,6 +40,8 @@ pub enum LossFamily {
     Semantic,
     Depth,
     Classification,
+    PointHeatmap,
+    Embeddings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +81,19 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
             loss: LossFamily::YoloxSimOta,
             levels: 3,
             reg_max: 1,
+            end_to_end: false,
+        },
+        DinoEmbeddings(_) => TrainingRecipe {
+            loss: LossFamily::Embeddings,
+            levels: 1,
+            reg_max: 0,
+            end_to_end: false,
+        },
+        DinoPoints(_) | Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint
+        | Yolo26XPoint => TrainingRecipe {
+            loss: LossFamily::PointHeatmap,
+            levels: 1,
+            reg_max: 0,
             end_to_end: false,
         },
         Yolov3TinyU => TrainingRecipe {
@@ -138,9 +153,9 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
                 end_to_end: false,
             }
         }
-        Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls | Yolov8NCls
-        | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls | Yolo26SCls
-        | Yolo26MCls | Yolo26LCls | Yolo26XCls => TrainingRecipe {
+        EfficientNet(_) | Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls
+        | Yolov8NCls | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls
+        | Yolo26SCls | Yolo26MCls | Yolo26LCls | Yolo26XCls => TrainingRecipe {
             loss: LossFamily::Classification,
             levels: 0,
             reg_max: 0,
@@ -155,6 +170,24 @@ fn detection_targets(batch: &DetectionBatch) -> Result<&[Vec<GroundTruth>], Stri
         return Err("host target batch size differs from image batch".into());
     }
     Ok(&batch.targets)
+}
+
+impl<M: burn::module::Module + crate::models::point::PointForward> TrainableTask for M {
+    type Batch = crate::training::data::point::PointBatch;
+    fn frozen_parameters(&self) -> Vec<burn::module::ParamId> {
+        self.frozen_encoder_ids()
+    }
+
+    fn forward_loss(
+        &self,
+        batch: &Self::Batch,
+        _: LossContext,
+    ) -> Result<crate::training::loss::common::LossOutput, String> {
+        crate::training::loss::point::point_loss(
+            self.forward_points(batch.images.clone()),
+            &batch.points,
+        )
+    }
 }
 
 impl TrainableTask for Yolox {
@@ -195,8 +228,22 @@ macro_rules! classification_task {
 }
 
 classification_task!(
-    Yolo11ClsN, Yolo11ClsS, Yolo11ClsM, Yolo11ClsL, Yolo11ClsX, Yolo26ClsN, Yolo26ClsS, Yolo26ClsM,
-    Yolo26ClsL, Yolo26ClsX, Yolov8ClsN, Yolov8ClsS, Yolov8ClsM, Yolov8ClsL, Yolov8ClsX,
+    crate::models::efficientnetv2::EfficientNet,
+    Yolo11ClsN,
+    Yolo11ClsS,
+    Yolo11ClsM,
+    Yolo11ClsL,
+    Yolo11ClsX,
+    Yolo26ClsN,
+    Yolo26ClsS,
+    Yolo26ClsM,
+    Yolo26ClsL,
+    Yolo26ClsX,
+    Yolov8ClsN,
+    Yolov8ClsS,
+    Yolov8ClsM,
+    Yolov8ClsL,
+    Yolov8ClsX,
 );
 
 impl TrainableTask for Yolov3Tiny {

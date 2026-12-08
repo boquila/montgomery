@@ -28,8 +28,9 @@ use crate::{
         yolo12::{Yolo12LConfig, Yolo12MConfig, Yolo12NConfig, Yolo12SConfig, Yolo12XConfig},
         yolo26::{
             Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig,
-            Yolo26ClsXConfig, Yolo26LConfig, Yolo26MConfig, Yolo26NConfig, Yolo26SConfig,
-            Yolo26XConfig,
+            Yolo26ClsXConfig, Yolo26LConfig, Yolo26LPointConfig, Yolo26MConfig, Yolo26MPointConfig,
+            Yolo26NConfig, Yolo26NPointConfig, Yolo26SConfig, Yolo26SPointConfig, Yolo26XConfig,
+            Yolo26XPointConfig,
         },
         yolov3_tiny::Yolov3TinyConfig,
         yolov8::{
@@ -57,6 +58,7 @@ use crate::{
                 ClassificationBatch, DetectionBatch, FormattedDetectionBatch,
                 FormattedSegmentationBatch, PackedSegmentationBatch,
             },
+            point::PointBatch,
             prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
@@ -92,28 +94,22 @@ fn prefetch_sample_capacity(batch_size: usize, prefetch: usize) -> usize {
     batch_size.saturating_mul(prefetch).max(1)
 }
 
-struct HostBatch<P, T> {
+struct HostBatch<P, T, M = ImageMeta> {
     pixels: Vec<P>,
     samples: Vec<T>,
-    metadata: Vec<ImageMeta>,
+    metadata: Vec<M>,
 }
 
 /// Workers write disjoint image slots in the final batch allocation. Joining in permutation
 /// order preserves the logical seed positions and the order seen by the optimizer.
-fn prepare_window<W: Send, P: Default + Clone + Send, T: Send>(
+fn prepare_window<W: Send, P: Default + Clone + Send, T: Send, M: Send>(
     workers: impl ExactSizeIterator<Item = W>,
     indices: &[usize],
     start: usize,
     batch_size: usize,
     image_shape: [usize; 3],
-    prepare: impl Fn(
-        &mut W,
-        usize,
-        usize,
-        &mut [P],
-    ) -> Result<(T, ImageMeta), Box<dyn Error + Send + Sync>>
-    + Sync,
-) -> Result<Vec<HostBatch<P, T>>, Box<dyn Error + Send + Sync>> {
+    prepare: impl Fn(&mut W, usize, usize, &mut [P]) -> crate::Result<(T, M)> + Sync,
+) -> crate::Result<Vec<HostBatch<P, T, M>>> {
     let image_len = image_shape
         .into_iter()
         .try_fold(1usize, usize::checked_mul)
@@ -176,6 +172,96 @@ fn prepare_window<W: Send, P: Default + Clone + Send, T: Send>(
         .collect())
 }
 
+struct PointBatchSource<'a> {
+    config: &'a TrainingConfig,
+    images: &'a [PathBuf],
+    device: &'a Device,
+    order: Vec<usize>,
+    epoch: u64,
+    next: usize,
+}
+
+impl<'a> PointBatchSource<'a> {
+    fn new(
+        config: &'a TrainingConfig,
+        images: &'a [PathBuf],
+        device: &'a Device,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            config,
+            images,
+            device,
+            epoch,
+            next: 0,
+            order: crate::training::data::loader::epoch_permutation(
+                images.len(),
+                config.seed,
+                epoch,
+            ),
+        }
+    }
+}
+
+impl EpochBatchSource<PointBatch> for PointBatchSource<'_> {
+    fn batch_count(&self) -> usize {
+        self.images.len().div_ceil(self.config.batch_size)
+    }
+    fn next_batch(&mut self) -> Result<Option<PointBatch>, String> {
+        self.prepare()?
+            .map(|host| Self::upload(host, self.device))
+            .transpose()
+    }
+}
+
+impl PrepareBatch<PointBatch> for PointBatchSource<'_> {
+    type Host = (TensorData, Vec<Vec<[f32; 2]>>);
+    fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
+        if self.next >= self.order.len() {
+            return Ok(None);
+        }
+        let end = (self.next + self.config.batch_size).min(self.order.len());
+        let side = self.config.model.input_size[0];
+        let mut batches = prepare_window(
+            std::iter::repeat_n((), self.config.workers.min(end - self.next)),
+            &self.order[self.next..end],
+            self.next,
+            self.config.batch_size,
+            [3, side, side],
+            |_, position, index, pixels| {
+                let path = &self.images[index];
+                let key = SeedKey {
+                    run_seed: self.config.seed,
+                    epoch: self.epoch,
+                    logical_position: position as u64,
+                    sample_index: index as u64,
+                    rank: 0,
+                    path: &path.to_string_lossy(),
+                };
+                crate::training::data::point::prepare(path, &self.config.augmentation, key, pixels)
+                    .map(|points| (points, ()))
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        self.next = end;
+        let batch = batches.pop().expect("nonempty point batch");
+        Ok(Some((
+            TensorData::new(batch.pixels, [batch.samples.len(), 3, side, side]),
+            batch.samples,
+        )))
+    }
+    fn upload((data, points): Self::Host, device: &Device) -> Result<PointBatch, String> {
+        Ok(PointBatch {
+            images: crate::training::data::batch::rgb_tensor(
+                data,
+                device,
+                crate::training::dispatch::PixelRange::Unit,
+            ),
+            points,
+        })
+    }
+}
+
 struct HostClassificationBatch {
     images: TensorData,
     classes: Vec<u32>,
@@ -188,6 +274,7 @@ struct ClassificationBatchSource<'a> {
     images: &'a [PathBuf],
     device: &'a Device,
     pipeline: ClassificationPipeline,
+    use_inference_crop: bool,
     order: Vec<usize>,
     epoch: u64,
     next_sample: usize,
@@ -208,6 +295,8 @@ impl<'a> ClassificationBatchSource<'a> {
             labels: dataset.classification_labels(),
             images,
             device,
+            use_inference_crop: !training
+                && matches!(config.model.architecture, ModelId::EfficientNet(_)),
             pipeline: ClassificationPipeline::new(
                 config
                     .augmentation
@@ -255,8 +344,16 @@ impl<'a> ClassificationBatchSource<'a> {
             self.config.batch_size,
             [channels, height, width],
             |_, position, index, slot| {
-                let (image, class_id, metadata) =
-                    load_classification_image(self.config, &self.labels, &self.images[index])?;
+                let (image, class_id, metadata) = load_classification_image(
+                    self.config,
+                    &self.labels,
+                    &self.images[index],
+                    self.use_inference_crop,
+                )?;
+                if self.use_inference_crop {
+                    format(&self.pipeline, image, slot)?;
+                    return Ok((class_id, metadata));
+                }
                 let key = SeedKey {
                     run_seed: self.config.seed,
                     epoch: self.epoch,
@@ -380,6 +477,9 @@ impl<'a> VisionSampleLoader<'a> {
         split: VisionDatasetSplit,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         match dataset.format {
+            DatasetFormat::PointDetect => {
+                Err("expected box or mask labels, found point labels".into())
+            }
             DatasetFormat::Yolo => Ok(Self::Yolo { dataset, images }),
             DatasetFormat::Coco => {
                 // Auto-batch probes may reorder samples, so never infer the split from equality.
@@ -1179,12 +1279,15 @@ pub struct TrainingRequest {
     pub workers: usize,
     pub prefetch: usize,
     pub image_size: Option<usize>,
+    pub point_stride: Option<crate::PointStride>,
+    pub train_backbone: Option<crate::models::dinov3::BackboneTuning>,
     pub seed: u64,
     pub run_root: PathBuf,
     pub name: String,
     pub dry_run: bool,
     pub val_confidence: Option<f32>,
     pub val_iou: Option<f32>,
+    pub point_radius: Option<f32>,
     pub max_detections: Option<usize>,
     pub validation_enabled: bool,
     pub export_artifacts: bool,
@@ -1237,6 +1340,28 @@ fn spawn_training(
     })?
 }
 
+pub(crate) fn load_point_body<M: Module>(
+    model: &mut M,
+    store: burn_store::BurnpackStore,
+) -> crate::Result<()> {
+    // Transfer only encoder parameters. The new point decoder keeps its initialization.
+    let mut store = store
+        .with_regex(r"^(body|convnext)\.")
+        .with_from_adapter(burn_store::HalfPrecisionAdapter::new())
+        .allow_partial(true);
+    let result = model.load_from(&mut store)?;
+    if result.applied.is_empty()
+        || !result.errors.is_empty()
+        || result
+            .missing
+            .iter()
+            .any(|(path, _)| path.starts_with("body.") || path.starts_with("convnext."))
+    {
+        return Err(format!("incomplete detector body transfer: {result}").into());
+    }
+    Ok(())
+}
+
 fn train_inner(
     request: TrainingRequest,
     probe_only: bool,
@@ -1251,8 +1376,8 @@ fn train_inner(
         return Err("resumed training uses the checkpoint's saved learning rate".into());
     }
     let resume_manifest = resume.map(crate::training::checkpoint::load).transpose()?;
-    let (model_id, pretrained) = match &request.initialization {
-        TrainingInitialization::Scratch(model) => (*model, None),
+    let (model_id, pretrained, source_stride) = match &request.initialization {
+        TrainingInitialization::Scratch(model) => (*model, None, None),
         TrainingInitialization::Pretrained(path) => {
             crate::require_burnpack_path(path)?;
             let metadata = crate::artifact_metadata(path)?;
@@ -1265,6 +1390,7 @@ fn train_inner(
             (
                 model_id,
                 Some((burn_store::BurnpackStore::from_file(path), names)),
+                metadata.point_stride,
             )
         }
         TrainingInitialization::Resume(_) => (
@@ -1275,6 +1401,7 @@ fn train_inner(
                 .model
                 .architecture,
             None,
+            None,
         ),
     };
     let dataset_path = resume_manifest
@@ -1283,18 +1410,48 @@ fn train_inner(
         .or_else(|| request.data.clone())
         .ok_or("scratch and pretrained training require --data")?;
     let dataset = DatasetManifest::load(&dataset_path)?;
+    let point_variant = if resume.is_none() && dataset.format == DatasetFormat::PointDetect {
+        match model_id {
+            ModelId::DinoEmbeddings(scale) => Some(ModelId::DinoPoints(scale)),
+            ModelId::Yolo26N => Some(ModelId::Yolo26NPoint),
+            ModelId::Yolo26S => Some(ModelId::Yolo26SPoint),
+            ModelId::Yolo26M => Some(ModelId::Yolo26MPoint),
+            ModelId::Yolo26L => Some(ModelId::Yolo26LPoint),
+            ModelId::Yolo26X => Some(ModelId::Yolo26XPoint),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let model_id = point_variant.unwrap_or(model_id);
+    if resume.is_some() && request.train_backbone.is_some() {
+        return Err("resume restores the checkpoint encoder tuning policy".into());
+    }
+    if resume.is_some() && request.point_stride.is_some() {
+        return Err("resume uses the checkpoint's saved point stride".into());
+    }
     let spec = if let Some(manifest) = &resume_manifest {
         if manifest.config.model.class_names != dataset.class_names {
             return Err("resume checkpoint class table differs from the resolved dataset".into());
         }
         manifest.config.model.clone()
     } else {
-        ModelSpec::new(
+        let mut spec = ModelSpec::new(
             model_id,
             dataset.class_names.clone(),
             request.image_size.map(|side| [side, side]),
-        )?
+        )?;
+        spec.train_backbone = request.train_backbone;
+        spec.point_stride = request.point_stride.or(source_stride).or(spec.point_stride);
+        spec.validate()?;
+        spec
     };
+    if spec.task == crate::training::TaskKind::Embeddings {
+        return Err("DINOv3 encoder training requires a point-detect dataset".into());
+    }
+    if matches!(model_id, ModelId::DinoPoints(_)) && resume.is_none() && pretrained.is_none() {
+        return Err("DINOv3 point training requires a pretrained encoder or point Burnpack".into());
+    }
     if spec.task == crate::training::TaskKind::Semantic {
         return Err(
             "semantic segmentation models are inference-only; native training is not supported"
@@ -1306,11 +1463,7 @@ fn train_inner(
             "depth estimation models are inference-only; native training is not supported".into(),
         );
     }
-    if (spec.task == crate::training::TaskKind::Classify)
-        != (dataset.format == DatasetFormat::ClassificationFolders)
-    {
-        return Err("classification models require classification folders; detector models require YOLO/COCO annotations".into());
-    }
+    validate_dataset_task(spec.task, dataset.format)?;
     let mut config = resume_manifest
         .as_ref()
         .map(|manifest| manifest.config.clone())
@@ -1342,6 +1495,7 @@ fn train_inner(
         if let Some(value) = request.val_confidence {
             config.validation.confidence = value;
         }
+        config.validation.point_radius = request.point_radius;
         if let Some(value) = request.val_iou {
             config.validation.iou = value;
         }
@@ -1562,7 +1716,52 @@ fn train_inner(
             )
         }};
     }
+    macro_rules! run_point {
+        ($config:expr $(, $policy:expr)?) => {{
+            let stride = config.model.point_stride.unwrap_or_default();
+            let mut model = $config.init_with_stride(stride, &device)$(.tune($policy))?;
+            if let Some((store, _)) = pretrained {
+                if point_variant.is_some() || source_stride.unwrap_or_default() != stride {
+                    eprintln!(
+                        "Transferring the pretrained body and initializing a new stride-{} point head.",
+                        stride.pixels()
+                    );
+                    load_point_body(&mut model, store)?;
+                } else {
+                    model = crate::load_burnpack(model, store)?;
+                }
+            }
+            let batches =
+                |epoch| PointBatchSource::new(&config, &dataset.train_images, &device, epoch);
+            run_task(
+                model,
+                trainer,
+                batches(epoch),
+                |epoch| Ok(batches(epoch)),
+                |model| validate_point_loaded(model, &dataset, &config, &validation_device, None),
+                RunTaskOptions {
+                    dry_run: request.dry_run,
+                    probe_only,
+                    resume,
+                    device: &device,
+                },
+            )
+        }};
+    }
     let run = match model_id {
+        ModelId::DinoEmbeddings(_) => {
+            return Err("DINOv3 embeddings are inference-only".into());
+        }
+        ModelId::DinoPoints(scale) => run_point!(
+            crate::models::dinov3::DinoPointConfig(scale),
+            config.model.train_backbone.unwrap_or_default()
+        ),
+        ModelId::Yolo26NPoint => run_point!(Yolo26NPointConfig),
+        ModelId::Yolo26SPoint => run_point!(Yolo26SPointConfig),
+        ModelId::Yolo26MPoint => run_point!(Yolo26MPointConfig),
+        ModelId::Yolo26LPoint => run_point!(Yolo26LPointConfig),
+        ModelId::Yolo26XPoint => run_point!(Yolo26XPointConfig),
+        ModelId::EfficientNet(architecture) => run!(architecture),
         ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
         ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
         ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
@@ -1984,6 +2183,7 @@ where
         )?);
     }
 
+    let frozen = model.frozen_parameters().into_iter().collect();
     let mut probe_step = |model, optimizer, trainer: &mut Trainer, batches: &mut S| {
         with_prefetch(
             batches,
@@ -1996,10 +2196,11 @@ where
                     source,
                     external_weight_decay,
                     |current, _| {
-                        ema_model = crate::training::ema::update_model(
+                        ema_model = crate::training::ema::update_except(
                             ema_model.clone(),
                             current,
                             &mut ema_state,
+                            &frozen,
                         )?;
                         Ok(())
                     },
@@ -2045,8 +2246,22 @@ where
         let ema_bytes = std::fs::read(path.join("ema.bin"))?;
         ema_model = ema_model.load_record(decode_record(ema_bytes, options.device)?);
     }
+    let frozen = model.frozen_parameters().into_iter().collect();
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
     while trainer.state.epoch < trainer.config.epochs {
+        if matches!(trainer.config.model.architecture, ModelId::EfficientNet(_)) {
+            // Restart the dropout/stochastic-depth stream at each resumable epoch boundary.
+            let seed = crate::training::data::loader::derived_seed(
+                trainer.state.global_seed,
+                trainer.state.epoch as u64,
+                "dropout",
+                0,
+                0,
+            );
+            options
+                .device
+                .seed(u64::from_le_bytes(seed[..8].try_into().unwrap()));
+        }
         let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
             trainer.train_batches(
                 model,
@@ -2054,10 +2269,11 @@ where
                 prefetched,
                 external_weight_decay,
                 |current, _step| {
-                    ema_model = crate::training::ema::update_model(
+                    ema_model = crate::training::ema::update_except(
                         ema_model.clone(),
                         current,
                         &mut ema_state,
+                        &frozen,
                     )?;
                     Ok(())
                 },
@@ -2219,6 +2435,9 @@ where
 }
 
 fn validation_fitness(summary: &ValidationSummary) -> f64 {
+    if let Some(m) = &summary.point_metrics {
+        return f64::from(m.f1);
+    }
     if let Some(top1) = summary.top1_accuracy {
         return f64::from(top1);
     }
@@ -2237,6 +2456,7 @@ fn load_classification_image(
     config: &TrainingConfig,
     labels: &crate::dataset::manifest::ClassificationLabels<'_>,
     path: &std::path::Path,
+    use_inference_crop: bool,
 ) -> Result<(ByteImage, u32, ImageMeta), Box<dyn Error + Send + Sync>> {
     let class_id = labels.class_id(path).ok_or_else(|| {
         format!(
@@ -2244,8 +2464,18 @@ fn load_classification_image(
             path.display()
         )
     })?;
-    let rgb = image::open(path)?.into_rgb8();
-    let source_size = [rgb.width(), rgb.height()];
+    let decoded = image::open(path)?;
+    let source_size = [decoded.width(), decoded.height()];
+    let rgb = if use_inference_crop {
+        crate::data::classify_transform(
+            &decoded,
+            config.model.input_size[0],
+            config.model.architecture,
+        )
+    } else {
+        decoded
+    }
+    .into_rgb8();
     let image = ByteImage::new(
         rgb.width() as usize,
         rgb.height() as usize,
@@ -2342,27 +2572,74 @@ pub struct ValidationSummary {
     pub box_metrics: Option<crate::training::metrics::detection::DetectionMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mask_metrics: Option<crate::training::metrics::segmentation::SegmentationMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_metrics: Option<crate::training::metrics::point::PointMetrics>,
 }
 
-pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
-    let worker = std::thread::Builder::new()
-        .name("montgomery-training-validation".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || validate_inner(checkpoint))?;
-    worker.join().map_err(|_| {
-        Box::<dyn Error + Send + Sync>::from("native validation worker thread panicked")
-    })?
+/// Choose the saved EMA checkpoint or inference artifact for standalone validation.
+pub enum ValidationSource {
+    Checkpoint(PathBuf),
+    Burnpack { model: PathBuf, data: PathBuf },
+}
+
+pub fn validate(checkpoint: PathBuf) -> crate::Result<ValidationSummary> {
+    validate_with_options(
+        ValidationSource::Checkpoint(checkpoint),
+        ValidationOptions::default(),
+    )
 }
 
 /// Validate a native inference Burnpack against the validation split in a dataset manifest.
-pub fn validate_burnpack(
-    model: PathBuf,
-    data: PathBuf,
-) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
+pub fn validate_burnpack(model: PathBuf, data: PathBuf) -> crate::Result<ValidationSummary> {
+    validate_with_options(
+        ValidationSource::Burnpack { model, data },
+        ValidationOptions::default(),
+    )
+}
+
+/// Optional settings for standalone validation. Pixel distances refer to the source image.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ValidationOptions {
+    pub confidence: Option<f32>,
+    pub point_radius: Option<f32>,
+    pub tiling: Option<crate::PointTiling>,
+}
+
+/// Evaluate a checkpoint or Burnpack with the supplied settings.
+pub fn validate_with_options(
+    source: ValidationSource,
+    options: ValidationOptions,
+) -> crate::Result<ValidationSummary> {
     let worker = std::thread::Builder::new()
-        .name("montgomery-burnpack-validation".into())
+        .name("montgomery-validation".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || validate_burnpack_inner(model, data))?;
+        .spawn(move || {
+            let (mut config, weights, epoch) = match source {
+                ValidationSource::Checkpoint(checkpoint) => {
+                    let manifest = crate::training::checkpoint::load(&checkpoint)?;
+                    let bytes = std::fs::read(checkpoint.join("ema.bin"))
+                        .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
+                    (
+                        manifest.config,
+                        ValidationWeights::Checkpoint(bytes),
+                        manifest.state.epoch as u64,
+                    )
+                }
+                ValidationSource::Burnpack { model, data } => {
+                    let config = burnpack_validation_config(&model, data)?;
+                    (config, ValidationWeights::Burnpack(model), 0)
+                }
+            };
+            if let Some(value) = options.confidence {
+                config.validation.confidence = value;
+            }
+            if options.point_radius.is_some() {
+                config.validation.point_radius = options.point_radius;
+            }
+            config.validate_thresholds()?;
+            let dataset = DatasetManifest::load(&config.data)?;
+            validate_resolved(config, dataset, epoch, weights, options.tiling)
+        })?;
     worker.join().map_err(|_| {
         Box::<dyn Error + Send + Sync>::from("native validation worker thread panicked")
     })?
@@ -2391,35 +2668,37 @@ where
     }
 }
 
-fn validate_inner(checkpoint: PathBuf) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
-    let manifest = crate::training::checkpoint::load(&checkpoint)?;
-    let dataset = DatasetManifest::load(&manifest.config.data)?;
-    let bytes = std::fs::read(checkpoint.join("ema.bin"))
-        .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
-    validate_resolved(
-        manifest.config,
-        dataset,
-        manifest.state.epoch as u64,
-        ValidationWeights::Checkpoint(bytes),
-    )
-}
-
-fn validate_burnpack_inner(
-    model: PathBuf,
+fn burnpack_validation_config(
+    model: &std::path::Path,
     data: PathBuf,
-) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
-    let model_id = ModelId::from_burnpack(&model)?;
-    let metadata = crate::artifact_metadata(&model)?;
-    let dataset = DatasetManifest::load(&data)?;
+) -> crate::Result<TrainingConfig> {
+    let model_id = ModelId::from_burnpack(model)?;
+    let metadata = crate::artifact_metadata(model)?;
     let class_names = metadata
         .class_names
         .unwrap_or_else(|| crate::catalog_class_names(model_id));
     let input_size = metadata
         .input_size
         .unwrap_or_else(|| model_id.default_input_size());
-    let spec = ModelSpec::new(model_id, class_names, Some([input_size, input_size]))?;
-    let config = TrainingConfig::yolox(spec, data, PathBuf::from("runs"));
-    validate_resolved(config, dataset, 0, ValidationWeights::Burnpack(model))
+    let mut spec = ModelSpec::new(model_id, class_names, Some([input_size, input_size]))?;
+    spec.point_stride = metadata.point_stride.or(spec.point_stride);
+    spec.validate()?;
+    Ok(TrainingConfig::yolox(spec, data, PathBuf::from("runs")))
+}
+
+fn validate_dataset_task(
+    task: crate::training::TaskKind,
+    format: DatasetFormat,
+) -> crate::Result<()> {
+    if (task == crate::training::TaskKind::PointDetect) != (format == DatasetFormat::PointDetect) {
+        return Err("point models require a point-detect manifest with XY labels".into());
+    }
+    if (task == crate::training::TaskKind::Classify)
+        != (format == DatasetFormat::ClassificationFolders)
+    {
+        return Err("classification models require classification folders; detector models require YOLO/COCO annotations".into());
+    }
+    Ok(())
 }
 
 fn validate_resolved(
@@ -2427,21 +2706,45 @@ fn validate_resolved(
     dataset: crate::training::data::ResolvedDataset,
     epoch: u64,
     weights: ValidationWeights,
+    tiling: Option<crate::PointTiling>,
 ) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>> {
+    if tiling.is_some() && config.model.task != crate::training::TaskKind::PointDetect {
+        return Err("tiled validation requires a point-detection model".into());
+    }
     if dataset.class_names != config.model.class_names {
         return Err("validation dataset class table differs from model metadata".into());
     }
-    if (config.model.task == crate::training::TaskKind::Classify)
-        != (dataset.format == DatasetFormat::ClassificationFolders)
-    {
-        return Err("classification models require classification folders; detector models require YOLO/COCO annotations".into());
-    }
+    validate_dataset_task(config.model.task, dataset.format)?;
     if dataset.val_images.is_empty() {
         return Err("dataset manifest has no validation images".into());
     }
     let (device, adapter) = crate::default_wgpu_device();
     eprintln!("Validation adapter: {adapter}");
     let classes = config.model.num_classes;
+    if config.model.task == crate::training::TaskKind::PointDetect {
+        macro_rules! validate_point {
+            ($config:expr) => {{
+                let model = load_validation_model(
+                    $config
+                        .init_with_stride(config.model.point_stride.unwrap_or_default(), &device),
+                    weights,
+                    &device,
+                )?;
+                validate_point_loaded(model, &dataset, &config, &device, tiling)
+            }};
+        }
+        return match config.model.architecture {
+            ModelId::DinoPoints(scale) => {
+                validate_point!(crate::models::dinov3::DinoPointConfig(scale))
+            }
+            ModelId::Yolo26NPoint => validate_point!(Yolo26NPointConfig),
+            ModelId::Yolo26SPoint => validate_point!(Yolo26SPointConfig),
+            ModelId::Yolo26MPoint => validate_point!(Yolo26MPointConfig),
+            ModelId::Yolo26LPoint => validate_point!(Yolo26LPointConfig),
+            ModelId::Yolo26XPoint => validate_point!(Yolo26XPointConfig),
+            _ => Err("unsupported point architecture".into()),
+        };
+    }
     if config.model.task == crate::training::TaskKind::Detect {
         let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
         macro_rules! run_detect {
@@ -2612,6 +2915,7 @@ fn validate_resolved(
         }};
     }
     match config.model.architecture {
+        ModelId::EfficientNet(architecture) => run!(architecture),
         ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
         ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
         ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
@@ -2629,6 +2933,64 @@ fn validate_resolved(
         ModelId::Yolov8XCls => run!(Yolov8ClsXConfig),
         _ => Err("model is not a supported classifier".into()),
     }
+}
+
+fn validate_point_loaded(
+    model: impl Module + crate::models::point::PointForward,
+    dataset: &crate::training::data::ResolvedDataset,
+    config: &TrainingConfig,
+    device: &Device,
+    tiling: Option<crate::PointTiling>,
+) -> crate::Result<ValidationSummary> {
+    let model = model.valid();
+    let mut evaluator = crate::training::metrics::point::PointEvaluator::new(
+        config
+            .validation
+            .point_radius
+            .unwrap_or(crate::training::metrics::point::MATCH_RADIUS_PX),
+    );
+    let infer = |crop: &image::DynamicImage| {
+        let (geometry, input) = crate::data::LetterboxedImage::detection_tensor(
+            crop,
+            config.model.input_size[0],
+            device,
+        );
+        crate::postprocess::points::decode(
+            model.forward_points(input),
+            &geometry,
+            config.validation.confidence,
+            config.validation.max_detections,
+        )
+    };
+    for path in &dataset.val_images {
+        let image = image::open(path)?;
+        let (labels, _) = crate::dataset::read_point_labels(path)?;
+        let labels: Vec<_> = labels
+            .into_iter()
+            .map(|[x, y]| {
+                [
+                    (x * f64::from(image.width())) as f32,
+                    (y * f64::from(image.height())) as f32,
+                ]
+            })
+            .collect();
+        let points = match tiling {
+            Some(tiles) => crate::postprocess::points::tiled(&image, tiles, infer)?,
+            None => infer(&image)?,
+        };
+        evaluator.update(&points, &labels);
+    }
+    Ok(ValidationSummary {
+        model: config.model.architecture,
+        split: "val".into(),
+        images: dataset.val_images.len(),
+        mean_loss: None,
+        top1_accuracy: None,
+        top5_accuracy: None,
+        box_metrics: None,
+        mask_metrics: None,
+        point_metrics: Some(evaluator.finish(config.validation.confidence, tiling)),
+    })
 }
 
 fn validate_classification_loaded<M, S>(
@@ -2676,6 +3038,7 @@ where
         top1_accuracy: Some(top1 as f32 / count as f32),
         top5_accuracy: Some(top5 as f32 / count as f32),
         box_metrics: None,
+        point_metrics: None,
         mask_metrics: None,
     })
 }
@@ -2695,6 +3058,7 @@ macro_rules! classification_forward {
 }
 
 classification_forward!(
+    crate::models::efficientnetv2::EfficientNet,
     crate::models::yolo11::Yolo11ClsN,
     crate::models::yolo11::Yolo11ClsS,
     crate::models::yolo11::Yolo11ClsM,
@@ -2824,6 +3188,7 @@ where
         top1_accuracy: None,
         top5_accuracy: None,
         box_metrics: Some(boxes.finish()),
+        point_metrics: None,
         mask_metrics: None,
     })
 }
@@ -2998,6 +3363,7 @@ where
         top1_accuracy: None,
         top5_accuracy: None,
         box_metrics: Some(boxes.finish()),
+        point_metrics: None,
         mask_metrics: Some(mask_evaluator.finish()),
     })
 }
@@ -3044,14 +3410,17 @@ fn export_inner(
         .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
     let classes = manifest.config.model.num_classes;
     macro_rules! save {
-        ($config:expr) => {{
-            let model = $config.init_with_classes(classes, &device);
-            let model = model.load_record(decode_record(bytes, &device)?);
-            save_training_artifact(&model, &manifest.config.model, &output)?;
-            Ok(output)
-        }};
+        ($config:expr) => {
+            save_model!($config.init_with_classes(classes, &device))
+        };
+        (point $config:expr) => {
+            save_model!($config.init_with_stride(
+                manifest.config.model.point_stride.unwrap_or_default(),
+                &device
+            ))
+        };
     }
-    macro_rules! save_yolox {
+    macro_rules! save_model {
         ($model:expr) => {{
             let model = $model.load_record(decode_record(bytes, &device)?);
             save_training_artifact(&model, &manifest.config.model, &output)?;
@@ -3060,12 +3429,12 @@ fn export_inner(
     }
     let exported: Result<PathBuf, Box<dyn Error + Send + Sync>> =
         match manifest.config.model.architecture {
-            ModelId::YoloxNano => save_yolox!(Yolox::yolox_nano(classes, &device)),
-            ModelId::YoloxTiny => save_yolox!(Yolox::yolox_tiny(classes, &device)),
-            ModelId::YoloxS => save_yolox!(Yolox::yolox_s(classes, &device)),
-            ModelId::YoloxM => save_yolox!(Yolox::yolox_m(classes, &device)),
-            ModelId::YoloxL => save_yolox!(Yolox::yolox_l(classes, &device)),
-            ModelId::YoloxX => save_yolox!(Yolox::yolox_x(classes, &device)),
+            ModelId::YoloxNano => save_model!(Yolox::yolox_nano(classes, &device)),
+            ModelId::YoloxTiny => save_model!(Yolox::yolox_tiny(classes, &device)),
+            ModelId::YoloxS => save_model!(Yolox::yolox_s(classes, &device)),
+            ModelId::YoloxM => save_model!(Yolox::yolox_m(classes, &device)),
+            ModelId::YoloxL => save_model!(Yolox::yolox_l(classes, &device)),
+            ModelId::YoloxX => save_model!(Yolox::yolox_x(classes, &device)),
             ModelId::Yolov3TinyU => save!(Yolov3TinyConfig),
             ModelId::Yolov10N => save!(Yolov10NConfig),
             ModelId::Yolov10S => save!(Yolov10SConfig),
@@ -3083,6 +3452,7 @@ fn export_inner(
             ModelId::Yolo11MSeg => save!(crate::models::yolo11::Yolo11SegMConfig),
             ModelId::Yolo11LSeg => save!(crate::models::yolo11::Yolo11SegLConfig),
             ModelId::Yolo11XSeg => save!(crate::models::yolo11::Yolo11SegXConfig),
+            ModelId::EfficientNet(config) => save!(config),
             ModelId::Yolo11NCls => save!(Yolo11ClsNConfig),
             ModelId::Yolo11SCls => save!(Yolo11ClsSConfig),
             ModelId::Yolo11MCls => save!(Yolo11ClsMConfig),
@@ -3113,6 +3483,15 @@ fn export_inner(
             ModelId::Yolo12M => save!(Yolo12MConfig),
             ModelId::Yolo12L => save!(Yolo12LConfig),
             ModelId::Yolo12X => save!(Yolo12XConfig),
+            ModelId::DinoEmbeddings(_) => Err("DINOv3 embeddings are inference-only".into()),
+            ModelId::DinoPoints(scale) => {
+                save!(point crate::models::dinov3::DinoPointConfig(scale))
+            }
+            ModelId::Yolo26NPoint => save!(point Yolo26NPointConfig),
+            ModelId::Yolo26SPoint => save!(point Yolo26SPointConfig),
+            ModelId::Yolo26MPoint => save!(point Yolo26MPointConfig),
+            ModelId::Yolo26LPoint => save!(point Yolo26LPointConfig),
+            ModelId::Yolo26XPoint => save!(point Yolo26XPointConfig),
             ModelId::Yolo26N => save!(Yolo26NConfig),
             ModelId::Yolo26S => save!(Yolo26SConfig),
             ModelId::Yolo26M => save!(Yolo26MConfig),
@@ -3147,9 +3526,12 @@ fn export_inner(
     let predictor = crate::Predictor::from_trained_artifact_on_device(
         manifest.config.model.architecture,
         &exported,
-        device,
+        device.clone(),
         crate::PredictOptions::default(),
     )?;
+    // The caller can rename the temporary Burnpack immediately after we return.
+    // Wait for deferred device uploads that still read its file-backed tensor data.
+    device.sync().map_err(|error| error.to_string())?;
     if predictor.class_names() != manifest.config.model.class_names {
         return Err("public predictor reloaded a different artifact class table".into());
     }
@@ -3169,6 +3551,8 @@ where
     M: Module,
 {
     let task = match spec.task {
+        crate::training::TaskKind::Embeddings => "embeddings",
+        crate::training::TaskKind::PointDetect => "point-detect",
         crate::training::TaskKind::Detect => "detect",
         crate::training::TaskKind::Segment => "segment",
         crate::training::TaskKind::Semantic => "semantic",
@@ -3190,6 +3574,15 @@ where
         .metadata("montgomery.precision", "f16")
         .with_filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
         .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
+    if matches!(spec.architecture, ModelId::DinoPoints(_)) {
+        store = store.metadata("montgomery.encoder-license", "DINOv3 License");
+    }
+    if spec.task == crate::training::TaskKind::PointDetect {
+        store = store.metadata(
+            "montgomery.point-stride",
+            spec.point_stride.unwrap_or_default().pixels().to_string(),
+        );
+    }
     model.save_into(&mut store)?;
     Ok(())
 }

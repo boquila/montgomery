@@ -21,7 +21,7 @@ The report includes:
 - Images, unique image paths, object labels, and image storage in bytes.
 - Train/validation/test counts, backgrounds, missing and empty YOLO label files.
 - Per-class image and label counts, including classes with no examples.
-- Bounding box, polygon, RLE mask, or classification label counts.
+- Point, bounding box, polygon, RLE mask, or classification label counts.
 - Image dimension frequencies and invalid images/annotations with paths and line numbers.
 - Images shared between splits, which can leak training data into evaluation.
 
@@ -45,6 +45,23 @@ objects use their declared `bbox`, including RLE masks. Output labels use YOLO n
 Class ordering and split membership are preserved. Mask information is intentionally discarded.
 Crop, resizing, and JPEG encoding options apply to classification conversion; detection conversion
 rejects those options when they would have no effect on copied images.
+
+### YOLO boxes to point detection
+
+```console
+montgomery data convert --path boxes/data.yaml --to point-detect --out-dir points
+montgomery data inspect --path points/data.yaml --verify-images --check
+```
+
+Each YOLO box contributes its original normalized center. For example, `3 0.25 0.75 0.10 0.20`
+becomes `0.25 0.75`, even when some box edges extend beyond the image. Conversion copies the
+images byte-for-byte, preserves split membership and backgrounds, and writes a single class named
+`point`. For a polygon or COCO source, first convert to `detect` to establish the enclosing boxes.
+
+Hand-authored manifests use `task: point-detect` with the same `images/<split>` and
+`labels/<split>` directories. A label file has two finite coordinates in [0, 1] per nonblank
+line. A missing or empty file represents a background. The class table is optional and defaults
+to `[point]`. Resizing a point dataset transforms the coordinates with the image.
 
 ### Detection to classification
 

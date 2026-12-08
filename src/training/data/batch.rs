@@ -313,7 +313,7 @@ fn normalize_pixels(pixels: Tensor<4, Int>, range: PixelRange) -> Tensor<4> {
         .reshape(shape)
 }
 
-fn rgb_tensor(data: TensorData, device: &Device, range: PixelRange) -> Tensor<4> {
+pub(crate) fn rgb_tensor(data: TensorData, device: &Device, range: PixelRange) -> Tensor<4> {
     let shape = data.shape().dims::<4>();
     if device.supports_dtype(DType::U8) {
         normalize_pixels(Tensor::from_data(data, (device, DType::U8)), range)

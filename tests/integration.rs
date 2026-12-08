@@ -50,6 +50,17 @@ fn with_model_stack(body: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
+fn point_head_outputs_one_logit_and_two_offsets_at_stride_eight() {
+    with_model_stack(|| {
+        let device = Device::flex();
+        let model = montgomery::models::yolo26::Yolo26NPointConfig.init(&device);
+        let output = model.forward(Tensor::zeros([1, 3, 32, 64], &device));
+        assert_eq!(output.heatmap.dims(), [1, 1, 4, 8]);
+        assert_eq!(output.offsets.dims(), [1, 2, 4, 8]);
+    });
+}
+
+#[test]
 fn detection_families_run_complete_public_graphs() {
     with_model_stack(|| {
         let device = Device::new(FlexDevice);
@@ -156,8 +167,44 @@ fn classification_families_run_complete_public_graphs() {
 }
 
 #[test]
+fn model_ids_preserve_serde_variant_indices_and_names() {
+    use montgomery::models::dinov3::DinoScale;
+    use serde::Deserialize;
+    use serde::de::value::{Error, U32Deserializer};
+
+    // Binary formats may supply only a variant index. The earlier YOLO releases already
+    // assigned indices 0 through 77; DINOv3 scales extend that catalog.
+    for (index, model, name) in [
+        (0, ModelId::YoloxNano, "yolox-nano"),
+        (6, ModelId::Yolov3TinyU, "yolov3-tiny-u"),
+        (73, ModelId::Yolo26NPoint, "yolo26n-point"),
+        (77, ModelId::Yolo26XPoint, "yolo26x-point"),
+        (
+            78,
+            ModelId::DinoEmbeddings(DinoScale::Small),
+            "dinov3-vits16",
+        ),
+        (
+            97,
+            ModelId::DinoPoints(DinoScale::ConvNextLarge),
+            "dinov3-convnext-large-point",
+        ),
+    ] {
+        assert_eq!(
+            ModelId::deserialize(U32Deserializer::<Error>::new(index)).unwrap(),
+            model
+        );
+        assert_eq!(serde_json::to_value(model).unwrap(), name);
+    }
+    assert_eq!(
+        serde_json::from_str::<ModelId>(r#""yolo26-n-point""#).unwrap(),
+        ModelId::Yolo26NPoint
+    );
+}
+
+#[test]
 fn model_catalog_is_a_consistent_public_registry() {
-    assert_eq!(ModelId::ALL.len(), 73);
+    assert_eq!(ModelId::ALL.len(), 103);
     assert_eq!(ModelId::default(), ModelId::YoloxNano);
 
     let mut canonical_names = HashSet::new();
@@ -170,8 +217,19 @@ fn model_catalog_is_a_consistent_public_registry() {
 
         let encoded = serde_json::to_string(&model).unwrap();
         assert_eq!(serde_json::from_str::<ModelId>(&encoded).unwrap(), model);
+        if matches!(model, ModelId::DinoEmbeddings(_) | ModelId::DinoPoints(_)) {
+            assert_eq!(serde_json::to_value(model).unwrap(), name);
+        }
 
-        let expected_size = if name.ends_with("-cls") {
+        let expected_size = if matches!(model, ModelId::DinoEmbeddings(_)) {
+            224
+        } else if matches!(model, ModelId::DinoPoints(_)) {
+            512
+        } else if name == "efficientnetv2-s" {
+            384
+        } else if matches!(model, ModelId::EfficientNet(_)) {
+            480
+        } else if name.ends_with("-cls") {
             CLASSIFY_INPUT_SIZE
         } else if name.ends_with("-sem") {
             SEMANTIC_INPUT_SIZE
@@ -187,7 +245,11 @@ fn model_catalog_is_a_consistent_public_registry() {
             expected_size,
             "input size {name}"
         );
-        let expected_task = if name.ends_with("-cls") {
+        let expected_task = if matches!(model, ModelId::DinoEmbeddings(_)) {
+            ModelTask::Embeddings
+        } else if name.ends_with("-point") {
+            ModelTask::PointDetection
+        } else if name.ends_with("-cls") || matches!(model, ModelId::EfficientNet(_)) {
             ModelTask::Classification
         } else if name.ends_with("-sem") {
             ModelTask::Semantic
@@ -239,6 +301,14 @@ fn simple_model_api_has_a_concrete_cpu_default_and_task_aware_results() {
     assert!(detections.depth().is_none());
     assert!(detections.classifications().is_none());
     assert!(detections.is_empty());
+
+    let points = Prediction::Points(vec![[160.25, 360.5]]);
+    assert_eq!(points.points(), Some([[160.25, 360.5]].as_slice()));
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&points).unwrap(),
+        serde_json::json!({"points":[[160.25,360.5]]})
+    );
 
     let mask = Prediction::Semantics(SemanticMask {
         width: 2,

@@ -54,6 +54,13 @@ impl ResultView {
                     threshold * 100.0
                 )
             }
+            Prediction::Embeddings(features) => {
+                format!(
+                    "{}-dimensional image embedding",
+                    features.image_embedding.len()
+                )
+            }
+            Prediction::Points(points) => format!("{} points", points.len()),
             Prediction::Classifications(_) => "Top 5 ImageNet classes · centered crop".into(),
             Prediction::Semantics(_) => "Semantic classes · Cityscapes".into(),
             Prediction::Depth(map) => {
@@ -84,6 +91,7 @@ impl ResultView {
 
     pub fn legend(&self, ui: &mut egui::Ui, threshold: f32) {
         ui.horizontal_wrapped(|ui| match &self.prediction {
+            Prediction::Embeddings(_) => {}
             Prediction::Classifications(items) => {
                 for (rank, item) in items.iter().enumerate() {
                     ui.label(format!(
@@ -111,6 +119,11 @@ impl ResultView {
                         *count as f64 / mask.data.len() as f64 * 100.0
                     ));
                     ui.add_space(8.0);
+                }
+            }
+            Prediction::Points(points) => {
+                for [x, y] in points {
+                    ui.label(format!("({x:.1}, {y:.1})"));
                 }
             }
             Prediction::Depth(_) => {

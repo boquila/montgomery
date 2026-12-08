@@ -187,6 +187,195 @@ fn exported_yolo26n_starts_a_new_training_run() {
     );
 }
 
+#[cfg(feature = "training")]
+fn native_xy_fixture() -> Fixture {
+    let f = Fixture::new();
+    f.file(
+        "points.yaml",
+        "task: point-detect\ntrain: images/train\nval: images/val\n",
+    );
+    for split in ["train", "val"] {
+        f.image(&format!("images/{split}/center.png"), [64, 48]);
+        f.file(&format!("labels/{split}/center.txt"), "0.5 0.5\n");
+    }
+    f.image("images/train/background.png", [48, 64]);
+    f
+}
+
+#[cfg(feature = "training")]
+#[test]
+#[ignore = "runs native WGPU training; use --release"]
+fn native_xy_selects_point_training_and_exports_a_usable_artifact() {
+    let f = native_xy_fixture();
+    let train = f.run(&[
+        "train",
+        "--architecture",
+        "yolo26n",
+        "--data",
+        "points.yaml",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--imgsz",
+        "64",
+        "--point-stride",
+        "2",
+        "--project",
+        "runs",
+    ]);
+    assert!(
+        train.status.success(),
+        "{}",
+        String::from_utf8_lossy(&train.stderr)
+    );
+    let run = fs::read_dir(f.root.join("runs/point-detect"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let checkpoint = run.join("checkpoints/last");
+    let manifest: montgomery::training::checkpoint::CheckpointManifest =
+        serde_json::from_slice(&fs::read(checkpoint.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest.state.optimizer_step, 1);
+    assert_eq!(manifest.config.model.point_stride.unwrap().pixels(), 2);
+    let pack = run.join("exports/best.bpk");
+    let pack = pack.to_str().unwrap();
+    let val = f.json(&["val", "--model", pack, "--data", "points.yaml", "--json"]);
+    assert_eq!(val["point_metrics"]["labels"], 1);
+    let points = f.json(&[
+        "predict",
+        "--model",
+        pack,
+        "--source",
+        "images/val/center.png",
+        "--confidence",
+        "0",
+        "--output",
+        "result.png",
+        "--json",
+    ]);
+    let points = points.as_array().unwrap();
+    assert!(!points.is_empty());
+    assert!(
+        points
+            .iter()
+            .all(|p| p.as_array().is_some_and(|xy| xy.len() == 2))
+    );
+}
+
+#[cfg(feature = "training")]
+#[test]
+#[ignore = "runs native WGPU training; use --release"]
+fn dinov3_embeddings_finetune_on_native_xy_and_reload() {
+    use burn::tensor::Device;
+    use burn_store::{BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot};
+    use montgomery::models::dinov3::{BackboneTuning, DinoEmbeddings, DinoScale};
+    use montgomery::training::checkpoint::CheckpointManifest;
+
+    let f = native_xy_fixture();
+    let source = f.root.join("encoder.bpk");
+    let device = Device::flex();
+    device.seed(42);
+    let encoder_id = montgomery::ModelId::DinoEmbeddings(DinoScale::Small);
+    DinoEmbeddings::new(DinoScale::Small, &device)
+        .save_into(
+            &mut BurnpackStore::from_file(&source)
+                .metadata("montgomery.model", encoder_id.as_str())
+                .metadata("montgomery.task", "embeddings")
+                .with_to_adapter(HalfPrecisionAdapter::new()),
+        )
+        .unwrap();
+
+    let train = f.run(&[
+        "train",
+        "--model",
+        "encoder.bpk",
+        "--data",
+        "points.yaml",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--workers",
+        "1",
+        "--imgsz",
+        "32",
+        "--point-stride",
+        "2",
+        "--train-backbone",
+        "1",
+        "--project",
+        "runs",
+    ]);
+    assert!(
+        train.status.success(),
+        "{}",
+        String::from_utf8_lossy(&train.stderr)
+    );
+    let run = fs::read_dir(f.root.join("runs/point-detect"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest: CheckpointManifest =
+        serde_json::from_slice(&fs::read(run.join("checkpoints/last/manifest.json")).unwrap())
+            .unwrap();
+    let spec = &manifest.config.model;
+    assert_eq!(
+        spec.architecture,
+        montgomery::ModelId::DinoPoints(DinoScale::Small)
+    );
+    assert_eq!(spec.train_backbone, Some(BackboneTuning::Last(1)));
+    assert_eq!(spec.point_stride.unwrap().pixels(), 2);
+    assert_eq!(manifest.state.optimizer_step, 1);
+
+    let exported = run.join("exports/last.bpk");
+    let before = burn_pack::Reader::from_file(&source).unwrap();
+    let after = burn_pack::Reader::from_file(&exported).unwrap();
+    assert_eq!(
+        after.metadata()["montgomery.model"],
+        spec.architecture.as_str()
+    );
+    assert_eq!(after.metadata()["montgomery.point-stride"], "2");
+    assert!(
+        before.tensor_data("body.patch_embed.weight").unwrap()
+            == after.tensor_data("body.patch_embed.weight").unwrap(),
+        "the frozen patch projection changed"
+    );
+    assert!(
+        before.tensor_data("body.norm.beta").unwrap()
+            != after.tensor_data("body.norm.beta").unwrap(),
+        "the unfrozen final normalization did not update"
+    );
+
+    let pack = exported.to_str().unwrap();
+    let val = f.json(&["val", "--model", pack, "--data", "points.yaml", "--json"]);
+    assert_eq!(val["point_metrics"]["labels"], 1);
+    let result = f.json(&[
+        "predict",
+        "--model",
+        pack,
+        "--source",
+        "images/val/center.png",
+        "--confidence",
+        "0",
+        "--output",
+        "prediction.png",
+        "--json",
+    ]);
+    let points = result.as_array().unwrap();
+    assert!(!points.is_empty());
+    for point in points {
+        let xy = point.as_array().unwrap();
+        assert_eq!(xy.len(), 2);
+        assert!((0.0..=64.0).contains(&xy[0].as_f64().unwrap()));
+        assert!((0.0..=48.0).contains(&xy[1].as_f64().unwrap()));
+    }
+}
+
 #[test]
 fn inspect_and_segmentation_box_classification_pipeline() {
     let f = Fixture::new();
@@ -1096,4 +1285,55 @@ fn override_preflight_errors_preserve_the_entire_source() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("dedicated dataset"));
     assert!(f.root.join("source/data.yaml").exists());
+}
+
+#[test]
+fn point_conversion_keeps_original_centers_splits_and_backgrounds() {
+    let f = Fixture::new();
+    f.yolo();
+    f.file(
+        "source/labels/train/nested/same.txt",
+        "1 0 1 0.3 0.4\n0 0.25 0.75 0.1 0.2\n",
+    );
+    f.json(&[
+        "data",
+        "convert",
+        "--path",
+        "source/data.yaml",
+        "--to",
+        "point-detect",
+        "--out-dir",
+        "points",
+        "--json",
+    ]);
+    let report = f.json(&[
+        "data",
+        "inspect",
+        "--path",
+        "points/data.yaml",
+        "--json",
+        "--check",
+    ]);
+    assert_eq!(report["task"], "point-detect");
+    assert_eq!(report["label_types"], json!({"point":3}));
+    assert_eq!(report["splits"]["train"]["background_images"], 1);
+    assert_eq!(report["splits"]["val"]["labels"], 1);
+    let labeled = fs::read_dir(f.root.join("points/labels/train"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| fs::metadata(p).unwrap().len() > 0)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&labeled).unwrap(), "0 1\n0.25 0.75\n");
+    for invalid in ["NaN 0", "0 inf", "1.01 0", "0.1", "0 0 0", "-0.01 0.5"] {
+        fs::write(&labeled, invalid).unwrap();
+        let report = f.json(&["data", "inspect", "--path", "points/data.yaml", "--json"]);
+        assert_eq!(report["invalid_images"], 1);
+        assert!(
+            report["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("line 1")
+        );
+    }
 }

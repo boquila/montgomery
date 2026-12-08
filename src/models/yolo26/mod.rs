@@ -1,7 +1,5 @@
-//! Native Burn implementation of the Ultralytics YOLO26 detector family (n/s/m/l/x),
-//! with sibling `-seg` instance-segmentation, `-sem` semantic-segmentation, `-depth`
-//! monocular depth-estimation, and `-cls` classification families sharing the same
-//! backbone/neck vocabulary.
+//! Native Burn implementation of YOLO26 (n/s/m/l/x) and its detection, instance and semantic
+//! segmentation, depth estimation, classification, and point detection heads.
 //!
 //! [`body`] implements the complete backbone/neck for every scale and produces the P3/P4/P5
 //! tensors consumed by the Ultralytics Detect head. YOLO26 is DFL-free (`reg_max = 1`) and
@@ -16,6 +14,7 @@ pub mod classification;
 pub mod depth;
 pub mod head;
 pub mod model;
+pub mod point;
 pub mod segmentation;
 pub mod semantic;
 pub mod weights;
@@ -32,6 +31,10 @@ pub use depth::{
 pub use model::{
     Yolo26L, Yolo26LConfig, Yolo26M, Yolo26MConfig, Yolo26N, Yolo26NConfig, Yolo26S, Yolo26SConfig,
     Yolo26X, Yolo26XConfig,
+};
+pub use point::{
+    Yolo26LPoint, Yolo26LPointConfig, Yolo26MPoint, Yolo26MPointConfig, Yolo26NPoint,
+    Yolo26NPointConfig, Yolo26SPoint, Yolo26SPointConfig, Yolo26XPoint, Yolo26XPointConfig,
 };
 pub use segmentation::{
     Yolo26SegL, Yolo26SegLConfig, Yolo26SegM, Yolo26SegMConfig, Yolo26SegN, Yolo26SegNConfig,

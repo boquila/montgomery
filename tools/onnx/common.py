@@ -30,7 +30,7 @@ STANDARD_OPERATORS = {
     "Mod", "Mul", "Neg", "NonZero", "Pad", "Pow", "Range", "Reciprocal", "ReduceMax", "ReduceMean",
     "ReduceSum", "Relu", "Reshape", "Resize", "ScatterND", "Shape", "Sigmoid", "Slice",
     "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tile", "TopK", "Transpose", "Unsqueeze",
-    "Where",
+    "Where", "LayerNormalization", "DepthToSpace", "Sin", "Cos",
 }
 
 
@@ -58,6 +58,7 @@ def _metadata(manifest: dict) -> dict[str, str]:
         "montgomery.task": manifest["task"],
         "montgomery.profile": manifest["profile"],
         "montgomery.input.layout": manifest["input"]["layout"],
+        "montgomery.input.preprocessing": manifest["input"]["preprocessing"],
         "montgomery.input.color": manifest["input"]["color"],
         "montgomery.input.range": ",".join(str(value) for value in manifest["input"]["range"]),
         "montgomery.input.shape": ",".join(str(value) for value in manifest["input"]["shape"]),
@@ -74,6 +75,10 @@ def _metadata(manifest: dict) -> dict[str, str]:
         "model_license": manifest["license"],
         "model_notice": manifest["notice"],
     }
+    if manifest["task"] == "point-detect":
+        result["montgomery.point-stride"] = str(manifest["point_stride"])
+        if manifest["graph_source"]["kind"] != "montgomery":
+            result["montgomery.graph_source"] += f'+montgomery@{manifest["montgomery_git_commit"]}'
     if manifest.get("box_format"):
         result["montgomery.box.format"] = manifest["box_format"]
         result["montgomery.box.space"] = "model-input-pixels"
@@ -102,16 +107,25 @@ def _set_metadata(model: onnx.ModelProto, metadata: dict[str, str]) -> None:
 def _expected_ranks(manifest: dict, names: list[str]) -> dict[str, int]:
     if manifest["profile"] == "ultralytics":
         return {name: (4 if name == "output1" else 3 if manifest["task"] != "classify" else 2) for name in names}
-    ranks = {"boxes": 3, "scores": 3, "coefficients": 3, "prototypes": 4,
+    ranks = {"image_embedding": 2, "patch_embeddings": 4, "heatmap": 4, "offsets": 4, "boxes": 3, "scores": 3, "coefficients": 3, "prototypes": 4,
              "logits": 2, "probabilities": 2}
     return {name: ranks[name] for name in names}
 
 
 def validate_model(path: Path, manifest: dict, output_names: list[str]) -> tuple[onnx.ModelProto, list[str]]:
-    model = onnx.load(str(path), load_external_data=True)
-    onnx.checker.check_model(model, full_check=True)
-    inferred = shape_inference.infer_shapes(model, check_type=True, strict_mode=True, data_prop=True)
-    onnx.checker.check_model(inferred, full_check=True)
+    if manifest["tensor_audit"]["scalar_count"] * 4 >= 2**31:
+        # The protobuf size limit applies to in-memory checking, even for an external-data graph.
+        onnx.checker.check_model(str(path), full_check=True)
+        inferred_path = path.with_suffix(".inferred.onnx")
+        shape_inference.infer_shapes_path(str(path), str(inferred_path), check_type=True, strict_mode=True, data_prop=True)
+        onnx.checker.check_model(str(inferred_path), full_check=True)
+        inferred = onnx.load(str(inferred_path), load_external_data=False)
+        model = inferred
+    else:
+        model = onnx.load(str(path), load_external_data=True)
+        onnx.checker.check_model(model, full_check=True)
+        inferred = shape_inference.infer_shapes(model, check_type=True, strict_mode=True, data_prop=True)
+        onnx.checker.check_model(inferred, full_check=True)
     if [item.name for item in model.graph.input] != ["images"]:
         raise RuntimeError(f"ONNX input contract mismatch: {[item.name for item in model.graph.input]}")
     actual_names = [item.name for item in model.graph.output]
@@ -124,6 +138,23 @@ def validate_model(path: Path, manifest: dict, output_names: list[str]) -> tuple
             raise RuntimeError(f"{item.name}: expected float32 output")
         if len(tensor_type.shape.dim) != ranks[item.name]:
             raise RuntimeError(f"{item.name}: expected rank {ranks[item.name]}")
+        if manifest["task"] == "embeddings":
+            batch, _, height, width = manifest["input"]["shape"]
+            from dinov3_specs import ENCODERS
+            encoder = ENCODERS[manifest["scale"]]
+            expected = [batch, encoder.width]
+            if item.name == "patch_embeddings":
+                expected.extend([height // encoder.stride, width // encoder.stride])
+            actual = [dim.dim_value for dim in tensor_type.shape.dim]
+            if actual != expected:
+                raise RuntimeError(f"{item.name}: expected embedding shape {expected}, got {actual}")
+        if manifest["task"] == "point-detect":
+            batch, _, height, width = manifest["input"]["shape"]
+            stride = manifest["point_stride"]
+            expected = [batch, 1 if item.name == "heatmap" else 2, height // stride, width // stride]
+            actual = [dim.dim_value for dim in tensor_type.shape.dim]
+            if actual != expected:
+                raise RuntimeError(f"{item.name}: expected point grid {expected}, got {actual}")
     initializers = [item.name for item in model.graph.initializer]
     if len(initializers) != len(set(initializers)):
         raise RuntimeError("ONNX initializer names are not unique")
@@ -237,6 +268,27 @@ def validate_runtime(
     return reports
 
 
+def attach_external_weights(graph, wrapper, output):
+    """Stream parameter inputs into one ONNX external-data file without a multi-GB protobuf."""
+    state = wrapper.state_dict()
+    data_path = output.with_name(output.name + ".data")
+    with data_path.open("wb") as stream:
+        for value in list(graph.graph.input):
+            if value.name == "images":
+                continue
+            array = state[value.name].detach().cpu().contiguous().numpy()
+            tensor = graph.graph.initializer.add()
+            tensor.name = value.name
+            tensor.dims.extend(array.shape)
+            tensor.data_type = onnx.helper.np_dtype_to_tensor_dtype(array.dtype)
+            tensor.data_location = TensorProto.EXTERNAL
+            for key, entry in (("location", data_path.name), ("offset", stream.tell()), ("length", array.nbytes)):
+                item = tensor.external_data.add()
+                item.key, item.value = key, str(entry)
+            stream.write(memoryview(array).cast("B"))
+            graph.graph.input.remove(value)
+
+
 def export_and_validate(
     wrapper: torch.nn.Module,
     manifest: dict,
@@ -255,6 +307,11 @@ def export_and_validate(
     if len(dry_outputs) != len(output_names):
         raise RuntimeError("dry run output count does not match the declared contract")
 
+    large = manifest["tensor_audit"]["scalar_count"] * 4 >= 2**31
+    if large and manifest["external_data"] == "never":
+        raise ValueError("this model exceeds the ONNX protobuf limit, use --external-data auto or always")
+    if large and manifest["simplify"]:
+        raise ValueError("in-memory ONNX simplification exceeds the protobuf limit for this model")
     torch.onnx.export(
         wrapper,
         (sample,),
@@ -262,13 +319,15 @@ def export_and_validate(
         input_names=["images"],
         output_names=output_names,
         opset_version=int(manifest["opset"]),
-        export_params=True,
-        do_constant_folding=True,
+        export_params=not large,
+        do_constant_folding=not large,
         training=torch.onnx.TrainingMode.EVAL,
         dynamic_axes=None,
         dynamo=False,
     )
-    model = onnx.load(str(output), load_external_data=True)
+    model = onnx.load(str(output), load_external_data=not large)
+    if large:
+        attach_external_weights(model, wrapper, output)
     _set_metadata(model, _metadata(manifest))
     onnx.save(model, str(output))
 
@@ -285,10 +344,10 @@ def export_and_validate(
         _set_metadata(simplified, _metadata(manifest))
         onnx.save(simplified, str(output))
 
-    external = manifest["external_data"] == "always" or (
+    external = large or manifest["external_data"] == "always" or (
         manifest["external_data"] == "auto" and output.stat().st_size >= 1_500_000_000
     )
-    if external:
+    if external and not large:
         model = onnx.load(str(output), load_external_data=True)
         onnx.save_model(
             model,
@@ -350,6 +409,8 @@ def export_and_validate(
         "artifacts": artifacts,
         "reproducibility": {"timestamp_omitted": bool(manifest["reproducible"]), "dirty_source": manifest["montgomery_git_dirty"]},
     }
+    if manifest["task"] == "point-detect":
+        final["point_stride"] = manifest["point_stride"]
     if not manifest["reproducible"]:
         final["exported_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
     sidecar.write_text(json.dumps(final, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -357,6 +418,18 @@ def export_and_validate(
 
 def postprocessing(manifest: dict) -> list[str]:
     family = manifest["family"]
+    if manifest["task"] == "point-detect":
+        return [
+            "sigmoid heatmap logits and apply the confidence floor",
+            "add offsets (dx, dy) to (column, row) and multiply by point_stride",
+            "invert the letterbox and exclude coordinates outside the source",
+            "select local 3x3 peaks among valid cells, breaking ties in row-major order",
+            "keep up to 300 peaks per image by descending score and return source-pixel XY",
+        ]
+    if manifest["task"] == "embeddings":
+        descriptor = "pooled stage features" if manifest["scale"].startswith("convnext-") else "CLS token"
+        return [f"image_embedding is the LayerNorm output of the {descriptor}",
+                "patch_embeddings is the spatial NCHW patch grid"]
     if manifest["task"] == "semantic":
         return ["bilinear upsample logits to the letterboxed canvas with align_corners=false", "crop letterbox padding", "bilinear resize to the source image", "per-pixel argmax over classes"]
     if manifest["task"] == "depth":

@@ -65,26 +65,46 @@ pub fn update_model<M>(ema: M, current: &M, state: &mut EmaState) -> Result<M, &
 where
     M: Module,
 {
-    struct Collector {
+    update_except(ema, current, state, &Default::default())
+}
+
+pub(crate) fn update_except<M: Module>(
+    ema: M,
+    current: &M,
+    state: &mut EmaState,
+    frozen: &std::collections::HashSet<burn::module::ParamId>,
+) -> Result<M, &'static str> {
+    struct Collector<'a> {
+        frozen: &'a std::collections::HashSet<burn::module::ParamId>,
         values: GradientsParams,
     }
-    impl ModuleVisitor for Collector {
+    impl ModuleVisitor for Collector<'_> {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            if self.frozen.contains(&param.id) {
+                return;
+            }
             self.values.register(param.id, param.val());
         }
     }
     let mut collector = Collector {
+        frozen,
         values: GradientsParams::new(),
     };
-    current.visit(&mut collector);
+    // A direct visit sees BatchNorm statistics one forward late. The validation view flushes
+    // pending RunningState updates on-device and shares the live parameter storage.
+    current.valid().visit(&mut collector);
     let decay = state.next_decay() as f32;
-    struct EmaMapper {
+    struct EmaMapper<'a> {
+        frozen: &'a std::collections::HashSet<burn::module::ParamId>,
         current: GradientsParams,
         decay: f32,
         error: Option<&'static str>,
     }
-    impl ModuleMapper for EmaMapper {
+    impl ModuleMapper for EmaMapper<'_> {
         fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            if self.frozen.contains(&param.id) {
+                return param;
+            }
             let (id, tensor, mapper) = param.consume();
             let Some(current) = self.current.remove::<D>(id) else {
                 self.error = Some("EMA model parameter IDs differ from current model");
@@ -94,14 +114,13 @@ where
                 self.error = Some("EMA and current parameter shapes differ");
                 return Param::from_mapped_value(id, tensor, mapper);
             }
-            // EMA weights are used for validation and checkpointing. Detaching a live leaf
-            // retains its gradient setting in Burn, which would record this blend for backward.
-            let tensor = tensor.without_autodiff() * self.decay
-                + current.without_autodiff() * (1.0 - self.decay);
+            // Both inputs to the blend must be outside autodiff, including a freshly initialized EMA.
+            let tensor = tensor.without_autodiff() * self.decay + current * (1.0 - self.decay);
             Param::from_mapped_value(id, tensor, mapper)
         }
     }
     let mut mapper = EmaMapper {
+        frozen,
         current: collector.values,
         decay,
         error: None,
@@ -191,38 +210,29 @@ mod tests {
     }
 
     #[test]
-    fn ema_model_owns_and_averages_batch_norm_statistics() {
-        use burn::{nn::BatchNormConfig, tensor::Device};
+    fn optimizer_step_ema_includes_the_latest_batch_norm_statistics() {
+        use burn::{nn::BatchNormConfig, optim::SgdConfig, tensor::Device};
 
         let device = Device::flex().autodiff();
-        let live = BatchNormConfig::new(2).init(&device);
+        let live = BatchNormConfig::new(1).init(&device);
         let ema = init_model(&live);
-        let input = Tensor::<4>::from_floats(
-            [[[[1.0, 3.0]], [[-2.0, 6.0]]], [[[5.0, -1.0]], [[0.0, 4.0]]]],
-            &device,
-        );
-        let _ = live.forward(input).into_data();
-        let mean = |model: &burn::nn::BatchNorm| {
-            model
-                .running_mean
-                .value_sync()
-                .into_data()
-                .try_into_vec::<f32>()
-                .unwrap()
-        };
-        let live_mean = mean(&live);
-        assert_ne!(
-            live_mean,
-            mean(&ema),
-            "EMA shares the live model's running statistics"
-        );
-
+        let input = Tensor::<2>::from_floats([[2.0], [6.0]], &device);
+        let gradients = GradientsParams::from_grads(live.forward(input).mean().backward(), &live);
+        let live = SgdConfig::new().init().step(0.01, live, gradients);
         let mut state = EmaState::new(0.9999).unwrap();
         let decay = state.clone().next_decay() as f32;
         let ema = update_model(ema, &live, &mut state).unwrap();
-        // The EMA started from zero running means, so one step moves it by `1 - decay`.
-        for (ema, live) in mean(&ema).iter().zip(&live_mean) {
-            assert!((ema - live * (1.0 - decay)).abs() < 1e-6, "{ema} vs {live}");
+
+        // Inspect only after the step: reading live stats earlier would flush Burn's pending update.
+        for (live, ema, initial, expected) in [
+            (live.running_mean, ema.running_mean, 0.0, 0.4),
+            (live.running_var, ema.running_var, 1.0, 1.3),
+        ] {
+            let actual = live.value_sync().into_scalar::<f32>();
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+            let actual = ema.value_sync().into_scalar::<f32>();
+            let expected = decay * initial + (1.0 - decay) * expected;
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
         }
     }
 }

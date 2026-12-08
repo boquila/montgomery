@@ -1,12 +1,13 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'src/**'
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -121,7 +122,8 @@ jobs:
 
   training-wgpu:
     name: WGPU training
-    runs-on: ubuntu-latest
+    # Mesa on Ubuntu 26.04 can hang during convolution gradient parity.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -141,11 +143,13 @@ jobs:
       - name: WGPU training and inference parity
         run: cargo test --release --features training --lib wgpu_ -- --ignored --test-threads 1
 
-      - name: Train from an exported YOLO26n Burnpack
-        run: cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
+      - name: Train and reload exported artifacts
+        run: |
+          cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
+          cargo test --release --features training --test dataset_cli native_xy_selects_point_training_and_exports_a_usable_artifact -- --ignored --exact
+          cargo test --release --features training --test dataset_cli dinov3_embeddings_finetune_on_native_xy_and_reload -- --ignored --exact
         env:
-          # Chrome on the hosted runner includes SwiftShader. Mesa's llvmpipe
-          # segfaults during the full detector workload on Ubuntu 26.04.
+          # Exercise the exported models on Chrome's SwiftShader as well as Mesa above.
           VK_DRIVER_FILES: /opt/google/chrome/vk_swiftshader_icd.json
 
       - name: Show kernel diagnostics on failure

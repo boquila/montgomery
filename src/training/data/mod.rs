@@ -5,6 +5,7 @@ pub mod coco;
 pub mod loader;
 pub mod manifest;
 pub mod masks;
+pub mod point;
 pub(crate) mod prefetch;
 pub mod sample;
 pub mod transforms;

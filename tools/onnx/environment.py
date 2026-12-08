@@ -54,7 +54,7 @@ def _require_modules() -> dict[str, str]:
         joined = ", ".join(sorted(missing))
         raise PreflightError(
             f"missing locked ONNX export packages: {joined}. Install explicitly with:\n"
-            f"  uv pip sync --python {sys.executable} tools/onnx/requirements.lock.txt\n"
+            f"  uv pip install --python {sys.executable} -r tools/onnx/requirements.lock.txt\n"
             "No packages were installed and no network request was made by Montgomery."
         )
     mismatched = [
@@ -66,7 +66,7 @@ def _require_modules() -> dict[str, str]:
         raise PreflightError(
             "ONNX export environment does not match requirements.lock.txt: "
             + ", ".join(mismatched)
-            + f". Recreate it explicitly with:\n  uv pip sync --python {sys.executable} tools/onnx/requirements.lock.txt"
+            + f". Recreate it explicitly with:\n  uv pip install --python {sys.executable} -r tools/onnx/requirements.lock.txt"
         )
     return versions
 
@@ -130,6 +130,14 @@ def preflight(family: str, ultralytics_repo: Path, yolox_repo: Path) -> dict[str
     versions = _require_modules()
     if family == "yolox":
         verify_yolox(yolox_repo)
-    else:
+    elif family == "efficientnetv2":
+        try:
+            import torchvision
+        except ImportError as exc:
+            raise PreflightError("EfficientNetV2 export requires torchvision==0.28.0") from exc
+        versions["torchvision"] = torchvision.__version__
+        if torchvision.__version__.split("+", 1)[0] != "0.28.0":
+            raise PreflightError(f"expected torchvision==0.28.0, found {torchvision.__version__}")
+    elif family != "dinov3":
         verify_ultralytics(ultralytics_repo)
     return versions

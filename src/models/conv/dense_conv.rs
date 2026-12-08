@@ -209,6 +209,16 @@ fn launch(
     [n, c, h, width]: [usize; 4],
     stride: usize,
 ) -> Option<CubeTensor> {
+    // SwiftShader can return all zeros from CubeK's fixed unit tiling for a 3×3 convolution.
+    // Use Burn's native convolution on that driver for this operation.
+    if x.client
+        .properties()
+        .identity
+        .name
+        .starts_with("SwiftShader")
+    {
+        return None;
+    }
     if [x, w, b]
         .iter()
         .any(|t| t.meta.is_tiled() || t.required_address_type() != AddressType::U32)

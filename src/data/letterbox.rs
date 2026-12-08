@@ -78,7 +78,16 @@ impl<'a> LinearResize<'a> {
         }
     }
 
-    fn row(&self, y: usize, mut write: impl FnMut(usize, [u8; 3])) {
+    fn row(&self, y: usize, write: impl FnMut(usize, [u8; 3])) {
+        self.row_quantized(y, |v| v.round() as u8, write);
+    }
+
+    fn row_quantized(
+        &self,
+        y: usize,
+        quantize: impl Fn(f64) -> u8,
+        mut write: impl FnMut(usize, [u8; 3]),
+    ) {
         let stride = self.source.width() as usize * 3;
         let bytes = self.source.as_raw();
         if self.columns.is_empty() {
@@ -104,7 +113,7 @@ impl<'a> LinearResize<'a> {
                 std::array::from_fn(|c| {
                     let t = f64::from(top[a + c]) * (1.0 - fx) + f64::from(top[b + c]) * fx;
                     let b = f64::from(bottom[a + c]) * (1.0 - fx) + f64::from(bottom[b + c]) * fx;
-                    (t * (1.0 - fy) + b * fy).round() as u8
+                    quantize(t * (1.0 - fy) + b * fy)
                 }),
             );
         }
@@ -370,27 +379,86 @@ impl LetterboxedImage {
     }
 }
 
-/// Match Ultralytics' classification inference transform (`classify_transforms`): resize the
-/// shortest edge to `size` with anti-aliased bilinear filtering (torchvision `T.Resize` with an
-/// int size truncates the long-edge dimension), then a centered `size x size` crop.
-///
-/// The normalization constants of the official transform are identity, so callers only need RGB
-/// values scaled to `[0, 1]`. Classification models carry no geometry: nothing is padded, so
-/// there is no source-image mapping.
-pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicImage {
+/// Prepare RGB bytes with the classifier's training-time image geometry. Graphs consume unit RGB.
+pub(crate) fn classify_transform(
+    source: &DynamicImage,
+    size: usize,
+    model: crate::ModelId,
+) -> DynamicImage {
+    use crate::models::efficientnetv2::EfficientConfig;
+    if let crate::ModelId::EfficientNet(config) = model {
+        if config.species() {
+            let cropped;
+            let source = if config == EfficientConfig::SpeciesFull {
+                let h = source.height();
+                let keep = ((f64::from(h) * 0.7) as u32)
+                    .max(h.saturating_sub(400))
+                    .max(1);
+                let top = (f64::from(h - keep) / 2.0).round_ties_even() as u32;
+                cropped = source.crop_imm(0, top, source.width(), keep);
+                &cropped
+            } else {
+                source
+            };
+            // TorchVision resizes a float tensor without antialiasing, then converts it back to u8.
+            let sampler = LinearResize::new(source, size as u32, size as u32);
+            let mut out = RgbImage::new(size as u32, size as u32);
+            for (y, row) in out.as_mut().chunks_exact_mut(size * 3).enumerate() {
+                sampler.row_quantized(
+                    y,
+                    |v| (v * (255.999 / 255.0)) as u8,
+                    |x, rgb| row[x * 3..x * 3 + 3].copy_from_slice(&rgb),
+                );
+            }
+            return DynamicImage::ImageRgb8(out);
+        }
+        let filter = if config == EfficientConfig::Large {
+            fir::FilterType::CatmullRom
+        } else {
+            fir::FilterType::Bilinear
+        };
+        return center_crop_transform(source, size, size, filter, true);
+    }
+    center_crop_transform(source, size, size, fir::FilterType::Bilinear, false)
+}
+
+pub(crate) fn embedding_transform(source: &DynamicImage, size: usize) -> DynamicImage {
+    center_crop_transform(
+        source,
+        size * 256 / 224,
+        size,
+        fir::FilterType::CatmullRom,
+        true,
+    )
+}
+
+fn center_crop_transform(
+    source: &DynamicImage,
+    resize: usize,
+    size: usize,
+    filter: fir::FilterType,
+    round_center: bool,
+) -> DynamicImage {
     let source_width = source.width();
     let source_height = source.height();
     let short = source_width.min(source_height);
     let long = source_width.max(source_height);
-    let new_long = (size as f64 * long as f64 / short as f64) as u32;
+    let new_long = (resize as f64 * long as f64 / short as f64) as u32;
     let (resized_width, resized_height) = if source_width <= source_height {
-        (size as u32, new_long)
+        (resize as u32, new_long)
     } else {
-        (new_long, size as u32)
+        (new_long, resize as u32)
     };
     let crop = size as u32;
-    let left = (resized_width - crop) / 2;
-    let top = (resized_height - crop) / 2;
+    let center = |n: u32| {
+        if round_center {
+            (n as f64 * 0.5).round_ties_even() as u32
+        } else {
+            n / 2
+        }
+    };
+    let left = center(resized_width - crop);
+    let top = center(resized_height - crop);
     // A fractional source window can change FIR's coefficient rounding by one byte.
     // Keep its full resize grid and compact the center rows in the same allocation.
     if (source_width, source_height) == (resized_width, resized_height) {
@@ -402,7 +470,7 @@ pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicI
         source,
         resized_width,
         resized_height,
-        fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
+        fir::ResizeAlg::Convolution(filter),
     );
     if resized_width == crop && resized_height == crop {
         return DynamicImage::ImageRgb8(resized);
@@ -423,6 +491,20 @@ pub(crate) fn classify_transform(source: &DynamicImage, size: usize) -> DynamicI
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn speciesnet_crop_and_full_image_use_different_vertical_windows() {
+        use crate::{ModelId, models::efficientnetv2::EfficientConfig};
+        // 10 -> 7 rows. Python rounds the centered crop offset of 1.5 to 2.
+        let image =
+            DynamicImage::ImageRgb8(RgbImage::from_fn(4, 10, |_, y| Rgb([20 * y as u8; 3])));
+        let project =
+            |config| classify_transform(&image, 2, ModelId::EfficientNet(config)).into_rgb8();
+        let crop = project(EfficientConfig::SpeciesCrop);
+        let full = project(EfficientConfig::SpeciesFull);
+        assert_eq!([crop[(0, 0)][0], crop[(1, 1)][0]], [40, 140]);
+        assert_eq!([full[(0, 0)][0], full[(1, 1)][0]], [65, 135]);
+    }
 
     #[test]
     fn classification_crop_matches_full_resize() {
@@ -455,7 +537,8 @@ mod tests {
                 let expected =
                     imageops::crop_imm(&full, (rw - size) / 2, (rh - size) / 2, size, size)
                         .to_image();
-                let actual = classify_transform(&image, size as usize).into_rgb8();
+                let actual = classify_transform(&image, size as usize, crate::ModelId::Yolo26NCls)
+                    .into_rgb8();
                 assert!(expected == actual, "crop differs at {w}x{h} -> {size}");
             }
         }
