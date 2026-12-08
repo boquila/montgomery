@@ -1,6 +1,6 @@
 [package]
 name = "montgomery"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Native YOLO inference and training in Rust with Burn"
 license = "AGPL-3.0"
