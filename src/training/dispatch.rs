@@ -73,6 +73,74 @@ impl TrainingRecipe {
     }
 }
 
+pub(super) trait ClassificationForward {
+    fn classification_logits(&self, images: burn::tensor::Tensor<4>) -> burn::tensor::Tensor<2>;
+}
+
+macro_rules! classification_task {
+    ($($model:ty),+ $(,)?) => {$ (
+        impl ClassificationForward for $model {
+            fn classification_logits(&self, images: burn::tensor::Tensor<4>) -> burn::tensor::Tensor<2> {
+                self.forward_train(images)
+            }
+        }
+
+        impl TrainableTask for $model {
+            type Batch = ClassificationBatch;
+            fn forward_loss(
+                &self,
+                batch: &Self::Batch,
+                _context: LossContext,
+            ) -> Result<crate::training::loss::common::LossOutput, String> {
+                classification::tensor_loss(
+                    self.classification_logits(batch.images.clone()),
+                    batch.classes.clone(),
+                )
+                .map_err(str::to_string)
+            }
+        }
+    )+ };
+}
+
+// One table for exhaustive task matches and concrete classifier construction.
+// EfficientNetV2 carries its config directly in the model ID.
+macro_rules! classifiers {
+    ($($id:ident => $model:ident, $config:ident;)+) => {
+        macro_rules! classifier_ids {
+            () => { ModelId::EfficientNet(_) $(| ModelId::$id)+ };
+        }
+        macro_rules! dispatch_classifier {
+            ($architecture:expr, $run:ident) => {
+                match $architecture {
+                    ModelId::EfficientNet(config) => $run!(config),
+                    $(ModelId::$id => $run!($config),)+
+                    _ => return Err("model is not a supported classifier".into()),
+                }
+            };
+        }
+        classification_task!(crate::models::efficientnetv2::EfficientNet, $($model),+);
+    };
+}
+
+classifiers! {
+    Yolo11NCls => Yolo11ClsN, Yolo11ClsNConfig;
+    Yolo11SCls => Yolo11ClsS, Yolo11ClsSConfig;
+    Yolo11MCls => Yolo11ClsM, Yolo11ClsMConfig;
+    Yolo11LCls => Yolo11ClsL, Yolo11ClsLConfig;
+    Yolo11XCls => Yolo11ClsX, Yolo11ClsXConfig;
+    Yolo26NCls => Yolo26ClsN, Yolo26ClsNConfig;
+    Yolo26SCls => Yolo26ClsS, Yolo26ClsSConfig;
+    Yolo26MCls => Yolo26ClsM, Yolo26ClsMConfig;
+    Yolo26LCls => Yolo26ClsL, Yolo26ClsLConfig;
+    Yolo26XCls => Yolo26ClsX, Yolo26ClsXConfig;
+    Yolov8NCls => Yolov8ClsN, Yolov8ClsNConfig;
+    Yolov8SCls => Yolov8ClsS, Yolov8ClsSConfig;
+    Yolov8MCls => Yolov8ClsM, Yolov8ClsMConfig;
+    Yolov8LCls => Yolov8ClsL, Yolov8ClsLConfig;
+    Yolov8XCls => Yolov8ClsX, Yolov8ClsXConfig;
+}
+pub(super) use {classifier_ids, dispatch_classifier};
+
 /// Resolve architecture semantics once before entering a monomorphized family-specific loop.
 pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
     use ModelId::*;
@@ -153,9 +221,7 @@ pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
                 end_to_end: false,
             }
         }
-        EfficientNet(_) | Yolo11NCls | Yolo11SCls | Yolo11MCls | Yolo11LCls | Yolo11XCls
-        | Yolov8NCls | Yolov8SCls | Yolov8MCls | Yolov8LCls | Yolov8XCls | Yolo26NCls
-        | Yolo26SCls | Yolo26MCls | Yolo26LCls | Yolo26XCls => TrainingRecipe {
+        classifier_ids!() => TrainingRecipe {
             loss: LossFamily::Classification,
             levels: 0,
             reg_max: 0,
@@ -207,44 +273,6 @@ impl TrainableTask for Yolox {
         .map_err(str::to_string)
     }
 }
-
-macro_rules! classification_task {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl TrainableTask for $model {
-            type Batch = ClassificationBatch;
-            fn forward_loss(
-                &self,
-                batch: &Self::Batch,
-                _context: LossContext,
-            ) -> Result<crate::training::loss::common::LossOutput, String> {
-                classification::tensor_loss(
-                    self.forward_train(batch.images.clone()),
-                    batch.classes.clone(),
-                )
-                .map_err(str::to_string)
-            }
-        }
-    )+ };
-}
-
-classification_task!(
-    crate::models::efficientnetv2::EfficientNet,
-    Yolo11ClsN,
-    Yolo11ClsS,
-    Yolo11ClsM,
-    Yolo11ClsL,
-    Yolo11ClsX,
-    Yolo26ClsN,
-    Yolo26ClsS,
-    Yolo26ClsM,
-    Yolo26ClsL,
-    Yolo26ClsX,
-    Yolov8ClsN,
-    Yolov8ClsS,
-    Yolov8ClsM,
-    Yolov8ClsL,
-    Yolov8ClsX,
-);
 
 impl TrainableTask for Yolov3Tiny {
     type Batch = DetectionBatch;

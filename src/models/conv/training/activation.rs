@@ -13,7 +13,8 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, Wgpu};
 use cubek::reduce::components::instructions::ReduceOperationConfig;
 mod channel_grad;
-mod channel_stats;
+pub(in crate::models) mod channel_stats;
+pub(in crate::models) mod frozen;
 
 fn sigmoid(x: Primitive) -> Primitive {
     let exp = Wgpu::float_exp(Wgpu::float_neg(x));
@@ -265,6 +266,8 @@ mod tests {
             input.clone(),
             input.clone().swap_dims(2, 3).slice_dim(3, 1..33),
             input.clone().slice_dim(2, 1..34).slice_dim(3, 1..32),
+            input.clone().slice_dim(2, 0..28).slice_dim(3, 0..21),
+            input.clone().slice_dim(2, 0..26).slice_dim(3, 0..26),
             input.clone().slice_dim(2, 1..6),
         ] {
             let x = sample.clone().require_grad();

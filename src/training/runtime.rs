@@ -62,10 +62,13 @@ use crate::{
             prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
+        dispatch::{ClassificationForward, classifier_ids, dispatch_classifier},
         engine::{BatchLoss, EpochBatchSource, TrainableTask},
         report::ResultsRow,
     },
 };
+
+pub mod distill;
 
 impl<T> EpochBatchSource<T> for VecDeque<T> {
     fn batch_count(&self) -> usize {
@@ -1761,22 +1764,7 @@ fn train_inner(
         ModelId::Yolo26MPoint => run_point!(Yolo26MPointConfig),
         ModelId::Yolo26LPoint => run_point!(Yolo26LPointConfig),
         ModelId::Yolo26XPoint => run_point!(Yolo26XPointConfig),
-        ModelId::EfficientNet(architecture) => run!(architecture),
-        ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
-        ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
-        ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
-        ModelId::Yolo11LCls => run!(Yolo11ClsLConfig),
-        ModelId::Yolo11XCls => run!(Yolo11ClsXConfig),
-        ModelId::Yolo26NCls => run!(Yolo26ClsNConfig),
-        ModelId::Yolo26SCls => run!(Yolo26ClsSConfig),
-        ModelId::Yolo26MCls => run!(Yolo26ClsMConfig),
-        ModelId::Yolo26LCls => run!(Yolo26ClsLConfig),
-        ModelId::Yolo26XCls => run!(Yolo26ClsXConfig),
-        ModelId::Yolov8NCls => run!(Yolov8ClsNConfig),
-        ModelId::Yolov8SCls => run!(Yolov8ClsSConfig),
-        ModelId::Yolov8MCls => run!(Yolov8ClsMConfig),
-        ModelId::Yolov8LCls => run!(Yolov8ClsLConfig),
-        ModelId::Yolov8XCls => run!(Yolov8ClsXConfig),
+        classifier_ids!() => dispatch_classifier!(model_id, run),
         ModelId::YoloxNano
         | ModelId::YoloxTiny
         | ModelId::YoloxS
@@ -2914,25 +2902,7 @@ fn validate_resolved(
             validate_classification_loaded(model, batches, config.model.architecture)
         }};
     }
-    match config.model.architecture {
-        ModelId::EfficientNet(architecture) => run!(architecture),
-        ModelId::Yolo11NCls => run!(Yolo11ClsNConfig),
-        ModelId::Yolo11SCls => run!(Yolo11ClsSConfig),
-        ModelId::Yolo11MCls => run!(Yolo11ClsMConfig),
-        ModelId::Yolo11LCls => run!(Yolo11ClsLConfig),
-        ModelId::Yolo11XCls => run!(Yolo11ClsXConfig),
-        ModelId::Yolo26NCls => run!(Yolo26ClsNConfig),
-        ModelId::Yolo26SCls => run!(Yolo26ClsSConfig),
-        ModelId::Yolo26MCls => run!(Yolo26ClsMConfig),
-        ModelId::Yolo26LCls => run!(Yolo26ClsLConfig),
-        ModelId::Yolo26XCls => run!(Yolo26ClsXConfig),
-        ModelId::Yolov8NCls => run!(Yolov8ClsNConfig),
-        ModelId::Yolov8SCls => run!(Yolov8ClsSConfig),
-        ModelId::Yolov8MCls => run!(Yolov8ClsMConfig),
-        ModelId::Yolov8LCls => run!(Yolov8ClsLConfig),
-        ModelId::Yolov8XCls => run!(Yolov8ClsXConfig),
-        _ => Err("model is not a supported classifier".into()),
-    }
+    dispatch_classifier!(config.model.architecture, run)
 }
 
 fn validate_point_loaded(
@@ -3042,39 +3012,6 @@ where
         mask_metrics: None,
     })
 }
-
-trait ClassificationForward {
-    fn classification_logits(&self, images: Tensor<4>) -> Tensor<2>;
-}
-
-macro_rules! classification_forward {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl ClassificationForward for $model {
-            fn classification_logits(&self, images: Tensor<4>) -> Tensor<2> {
-                self.forward_train(images)
-            }
-        }
-    )+ };
-}
-
-classification_forward!(
-    crate::models::efficientnetv2::EfficientNet,
-    crate::models::yolo11::Yolo11ClsN,
-    crate::models::yolo11::Yolo11ClsS,
-    crate::models::yolo11::Yolo11ClsM,
-    crate::models::yolo11::Yolo11ClsL,
-    crate::models::yolo11::Yolo11ClsX,
-    crate::models::yolo26::Yolo26ClsN,
-    crate::models::yolo26::Yolo26ClsS,
-    crate::models::yolo26::Yolo26ClsM,
-    crate::models::yolo26::Yolo26ClsL,
-    crate::models::yolo26::Yolo26ClsX,
-    crate::models::yolov8::Yolov8ClsN,
-    crate::models::yolov8::Yolov8ClsS,
-    crate::models::yolov8::Yolov8ClsM,
-    crate::models::yolov8::Yolov8ClsL,
-    crate::models::yolov8::Yolov8ClsX,
-);
 
 trait DetectionForward {
     fn validation_detections(
@@ -3452,12 +3389,7 @@ fn export_inner(
             ModelId::Yolo11MSeg => save!(crate::models::yolo11::Yolo11SegMConfig),
             ModelId::Yolo11LSeg => save!(crate::models::yolo11::Yolo11SegLConfig),
             ModelId::Yolo11XSeg => save!(crate::models::yolo11::Yolo11SegXConfig),
-            ModelId::EfficientNet(config) => save!(config),
-            ModelId::Yolo11NCls => save!(Yolo11ClsNConfig),
-            ModelId::Yolo11SCls => save!(Yolo11ClsSConfig),
-            ModelId::Yolo11MCls => save!(Yolo11ClsMConfig),
-            ModelId::Yolo11LCls => save!(Yolo11ClsLConfig),
-            ModelId::Yolo11XCls => save!(Yolo11ClsXConfig),
+            classifier_ids!() => dispatch_classifier!(manifest.config.model.architecture, save),
             ModelId::Yolov8N => save!(Yolov8NConfig),
             ModelId::Yolov8S => save!(Yolov8SConfig),
             ModelId::Yolov8M => save!(Yolov8MConfig),
@@ -3468,16 +3400,6 @@ fn export_inner(
             ModelId::Yolov8MSeg => save!(Yolov8SegMConfig),
             ModelId::Yolov8LSeg => save!(Yolov8SegLConfig),
             ModelId::Yolov8XSeg => save!(Yolov8SegXConfig),
-            ModelId::Yolo26NCls => save!(Yolo26ClsNConfig),
-            ModelId::Yolo26SCls => save!(Yolo26ClsSConfig),
-            ModelId::Yolo26MCls => save!(Yolo26ClsMConfig),
-            ModelId::Yolo26LCls => save!(Yolo26ClsLConfig),
-            ModelId::Yolo26XCls => save!(Yolo26ClsXConfig),
-            ModelId::Yolov8NCls => save!(Yolov8ClsNConfig),
-            ModelId::Yolov8SCls => save!(Yolov8ClsSConfig),
-            ModelId::Yolov8MCls => save!(Yolov8ClsMConfig),
-            ModelId::Yolov8LCls => save!(Yolov8ClsLConfig),
-            ModelId::Yolov8XCls => save!(Yolov8ClsXConfig),
             ModelId::Yolo12N => save!(Yolo12NConfig),
             ModelId::Yolo12S => save!(Yolo12SConfig),
             ModelId::Yolo12M => save!(Yolo12MConfig),

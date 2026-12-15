@@ -9,10 +9,14 @@ use burn_autodiff::{
     grads::Gradients,
     ops::{Backward, Ops, OpsKind},
 };
-use burn_wgpu::Wgpu;
+use burn_fusion::custom::{
+    CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
+};
+use burn_wgpu::{CubeBackend, Wgpu};
 
-mod activation;
+pub(in crate::models) mod activation;
 mod depthwise;
+mod product;
 pub(super) use activation::{batch_norm_silu, silu};
 
 type Primitive = <Wgpu as BackendTypes>::FloatTensorPrimitive;
@@ -22,17 +26,19 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
     if conv.bias.is_some() || conv.dilation != [1, 1] || input.dtype() != DType::F32 {
         return None;
     }
+    let weight = conv.weight.val();
+    let frozen = !weight.is_tracked();
     let padding = match (&conv.padding, conv.kernel_size, conv.stride) {
-        (PaddingConfig2d::Explicit(1, 1, 1, 1), [3, 3], [1, 1] | [2, 2]) => 1,
-        (PaddingConfig2d::Explicit(0, 0, 0, 0), [1, 1], [1, 1]) if conv.groups == 1 => 0,
+        (PaddingConfig2d::Explicit(1, 1, 1, 1), [3, 3], [1, 1] | [2, 2]) => (1, 1),
+        (PaddingConfig2d::Explicit(0, 0, 1, 1), [3, 3], [2, 2]) if frozen => (0, 1),
+        (PaddingConfig2d::Explicit(0, 0, 0, 0), [1, 1], [1, 1]) if conv.groups == 1 => (0, 0),
         _ => return None,
     };
-    let weight = conv.weight.val();
     let [outputs, inputs_per_group, kh, kw] = weight.dims();
     if [kh, kw] != conv.kernel_size || input.device() != weight.device() {
         return None;
     }
-    let channels = input.dims()[1];
+    let [batch, channels, h, width] = input.dims();
     let dense = conv.groups == 1 && inputs_per_group == channels;
     let depthwise = conv.groups == channels && outputs == channels && inputs_per_group == 1;
     if channels == 0 || outputs == 0 || !(dense || depthwise) {
@@ -43,17 +49,36 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
         .try_into_primitive::<Autodiff<Wgpu>>()
         .ok()?
         .into_parts();
+    if weight.dtype() != DType::F32 {
+        return None;
+    }
     let (w, w_node) = weight
         .try_into_primitive::<Autodiff<Wgpu>>()
         .ok()?
         .into_parts();
     let weight = Tensor::from_primitive::<Wgpu>(w.clone());
-    if !super::dense_conv::supported(&weight) {
+    let prepared = super::dense_conv::supported(&weight);
+    if !prepared && !frozen {
         return None;
     }
-    let options = ConvOptions::new(conv.stride, [padding; 2], conv.dilation, conv.groups);
-    // Burn's native forward handles 1×1 projections and the three-channel stem efficiently.
-    let output = if padding == 0 || inputs_per_group == 3 {
+    let options =
+        ConvOptions::new_with_padding(conv.stride, [padding; 2], conv.dilation, conv.groups);
+    // Keep the native path for the RGB stem and trainable projections.
+    let output = if prepared
+        && frozen
+        && channels.is_multiple_of(8)
+        && outputs >= 16
+        && (dense || conv.stride == [1, 1])
+    {
+        let out_size = |d: usize| (d + padding.0 + padding.1 - kh) / conv.stride[0] + 1;
+        spatial(
+            x.clone(),
+            w.clone(),
+            [batch, outputs, out_size(h), out_size(width)],
+            options.clone(),
+            false,
+        )
+    } else if !prepared || padding.0 == 0 || inputs_per_group == 3 {
         Wgpu::conv2d(x.clone(), w.clone(), None, options.clone())
     } else {
         let input = Tensor::from_primitive::<Wgpu>(x.clone());
@@ -62,6 +87,19 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
             .try_into_primitive::<Wgpu>()
             .ok()?
     };
+    if frozen {
+        // A fixed filter only needs the original input shape to propagate gradients.
+        // Release the activation now instead of retaining a full tensor per layer.
+        let op = FrozenConv
+            .prepare::<NoCheckpointing>([x_node])
+            .compute_bound()
+            .stateful();
+        let output = match op {
+            OpsKind::Tracked(op) => op.finish((x.shape.dims(), w, options), output),
+            OpsKind::UnTracked(op) => op.finish(output),
+        };
+        return Some(Tensor::from_primitive::<Autodiff<Wgpu>>(output));
+    }
     let op = SpatialConv
         .prepare::<NoCheckpointing>([x_node, w_node])
         .compute_bound()
@@ -71,6 +109,65 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
         OpsKind::UnTracked(op) => op.finish(output),
     };
     Some(Tensor::from_primitive::<Autodiff<Wgpu>>(output))
+}
+
+#[derive(Debug)]
+struct FrozenConv;
+
+impl Backward<Wgpu, 1> for FrozenConv {
+    type State = ([usize; 4], Primitive, ConvOptions<2>);
+
+    fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _: &mut Checkpointer) {
+        let [Some(parent)] = ops.parents else { return };
+        let (shape, w, options) = ops.state;
+        let dy = grads.consume::<Wgpu>(&ops.node);
+        let dx = spatial(dy, w, shape, options, true);
+        grads.register::<Wgpu>(parent.id, dx);
+    }
+}
+
+fn spatial(
+    input: Primitive,
+    weight: Primitive,
+    shape: [usize; 4],
+    options: ConvOptions<2>,
+    backward: bool,
+) -> Primitive {
+    let client = input.client.clone();
+    let id = client.create_empty_handle();
+    let inputs = [input.into_ir(), weight.into_ir()];
+    let out = TensorIr::uninit(id, shape.into(), DType::F32);
+    let name = if backward {
+        "montgomery::conv_dx"
+    } else {
+        "montgomery::conv_forward"
+    };
+    let op = CustomOpIr::new(name, &inputs, &[out]);
+    let run = OperationFn(move |handles: &mut HandleContainer<_>| {
+        let [x, w] = inputs
+            .each_ref()
+            .map(|t| handles.get_float_tensor::<CubeBackend>(t));
+        let result = product::launch(&x, &w, shape, &options, backward).unwrap_or_else(|| {
+            if backward {
+                burn_cubecl::kernel::conv::conv_data_backward(
+                    x,
+                    w,
+                    shape.into(),
+                    options.clone(),
+                    Default::default(),
+                )
+                .expect("convolution input gradient")
+            } else {
+                CubeBackend::conv2d(x, w, None, options.clone())
+            }
+        });
+        handles.register_float_tensor::<CubeBackend>(&id, result);
+        Ok(())
+    });
+    client
+        .register(StreamId::current(), OperationIr::Custom(op), run)
+        .pop()
+        .unwrap()
 }
 
 #[derive(Debug)]
@@ -91,7 +188,21 @@ impl Backward<Wgpu, 2> for SpatialConv {
             return;
         }
         if let Some(node) = input {
-            let dx = Wgpu::conv2d_x_backward(x.clone(), w.clone(), grad.clone(), options.clone());
+            let dx = if options.stride == [1, 1]
+                && options.groups == 1
+                && x.shape[1] >= 16
+                && grad.shape[1].is_multiple_of(8)
+            {
+                spatial(
+                    grad.clone(),
+                    w.clone(),
+                    x.shape.dims(),
+                    options.clone(),
+                    true,
+                )
+            } else {
+                Wgpu::conv2d_x_backward(x.clone(), w.clone(), grad.clone(), options.clone())
+            };
             grads.register::<Wgpu>(node.id, dx);
         }
         if let Some(node) = weight {
@@ -224,6 +335,77 @@ mod tests {
             let expected = compute(usize::MAX).unwrap().into_data();
             assert_eq!(compute(budget).unwrap().into_data(), expected);
             assert!(compute(1).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_frozen_convolution_matches_native_output_and_input_gradient() {
+        use super::super::ConvConfig;
+        use burn::{
+            module::{Module, Param},
+            tensor::{Tolerance, activation::silu},
+        };
+        let device = crate::default_wgpu_device().0.autodiff();
+        let asymmetric = PaddingConfig2d::Explicit(0, 0, 1, 1);
+        for config in [
+            ConvConfig::new(8, 4, 1, 1).without_act(),
+            ConvConfig::new(80, 48, 1, 1).without_act(),
+            ConvConfig::new(48, 80, 3, 1),
+            ConvConfig::new(80, 320, 3, 1),
+            ConvConfig::new(48, 192, 3, 1),
+            ConvConfig::new(32, 64, 3, 2),
+            ConvConfig::new(32, 48, 1, 1),
+            ConvConfig::new(48, 48, 3, 1).depthwise(),
+            ConvConfig::new(24, 96, 3, 2).with_padding(asymmetric.clone()),
+            ConvConfig::new(4, 4, 3, 1).depthwise(),
+            ConvConfig::new(4, 4, 3, 2).with_padding(asymmetric.clone()),
+            ConvConfig::new(4, 4, 3, 2)
+                .depthwise()
+                .with_padding(asymmetric),
+        ] {
+            let mut layer = config.init(&device);
+            let param = |v: [f32; 4]| {
+                let channels = layer.bn.gamma.val().dims()[0];
+                Param::from_tensor(Tensor::from_data(
+                    TensorData::new(v.repeat(channels / 4), [channels]),
+                    &device,
+                ))
+            };
+            let gamma = param([0., -0.75, 1.25, 0.5]);
+            layer.bn.beta = param([0.2, -1., 0.6, -0.4]);
+            layer.bn.gamma = gamma;
+            let layer = layer.freeze();
+            let shape = [2, 16, 14, config.in_channels];
+            let values = (0..shape.iter().product::<usize>())
+                .map(|k| (k % 17) as f32 * 0.3 - 1.8)
+                .collect();
+            let x = Tensor::<4>::from_data(TensorData::new(values, shape), &device)
+                .permute([0, 3, 1, 2])
+                .require_grad();
+            let x_ref = x.clone().detach().require_grad();
+            let raw = forward(&layer.conv, &x).unwrap();
+            let y = activation::frozen::forward(&layer.bn, &raw, layer.act).unwrap();
+            let reference = layer.bn.forward(layer.conv.forward(x_ref.clone()));
+            let reference = if layer.act {
+                silu(reference)
+            } else {
+                reference
+            };
+            let tolerance = Tolerance::rel_abs(1e-4, 1e-4);
+            y.to_data()
+                .assert_approx_eq::<f32>(&reference.to_data(), tolerance);
+            let dy = if layer.act {
+                Tensor::from_data(reference.to_data(), &device)
+            } else {
+                y.clone().detach()
+            };
+            let grad = (y * dy.clone()).sum().backward();
+            let grad_ref = (reference * dy).sum().backward();
+            x.grad(&grad)
+                .unwrap()
+                .to_data()
+                .assert_approx_eq::<f32>(&x_ref.grad(&grad_ref).unwrap().to_data(), tolerance);
         }
     }
 

@@ -1,8 +1,8 @@
 use super::{
     BatchStats, Primitive,
     channel_stats::{
-        LANES, Quad, WideQuad, empty, packed_channels, packed_parameter, pixel, spatial_offset,
-        workgroup_sum,
+        LANES, Quad, WideQuad, channel_sum, empty, nhwc_output, packed_channels, packed_parameter,
+        pixel, reduction_lanes, spatial_offset,
     },
 };
 use burn::tensor::{DType, Tensor as BurnTensor};
@@ -52,7 +52,6 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
     ]
     .map(|t| t.into_ir());
     let partial_shape = [2, channels, groups];
-    let grad_shape = [batch, height, width, channels];
     let ids = std::array::from_fn::<_, 3, _>(|_| client.create_empty_handle());
     let outputs = [
         TensorIr::uninit(ids[0], stats.input.shape.clone(), DType::F32),
@@ -66,7 +65,7 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
             .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
         let client = &x.client;
         let partials = empty(&x, partial_shape, DType::F64);
-        let dz = empty(&x, grad_shape, DType::F32);
+        let (dz, out) = nhwc_output(&x, Some((&dy, 1)));
         let linear = [&x, &dy]
             .iter()
             .all(|t| t.meta.strides()[2] == width * t.meta.strides()[3]);
@@ -88,7 +87,7 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
                 gamma.clone().into_tensor_arg(),
                 beta.into_tensor_arg(),
                 partials.clone().into_tensor_arg(),
-                dz.clone().into_tensor_arg(),
+                out,
             );
         } else {
             channel_partials::launch(
@@ -102,22 +101,25 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
                 gamma.clone().into_tensor_arg(),
                 beta.into_tensor_arg(),
                 partials.clone().into_tensor_arg(),
-                dz.clone().into_tensor_arg(),
+                out,
                 linear,
             );
         }
         let means = empty(&x, [2, channels], DType::F32);
         let dg = empty(&x, [channels], DType::F32);
         let db = empty(&x, [channels], DType::F32);
+        let units = reduction_lanes(&x);
+        let reduce = CubeDim::new_1d(units as u32);
         finish_partials::launch(
             client,
-            cubecl::calculate_cube_count_elemwise(client, channels * LANES, dim),
-            dim,
+            cubecl::calculate_cube_count_elemwise(client, channels * units, reduce),
+            reduce,
             partials.into_tensor_arg(),
             means.clone().into_tensor_arg(),
             dg.clone().into_tensor_arg(),
             db.clone().into_tensor_arg(),
             samples as f64,
+            units,
         );
         if packed_channels(&x) && packed_parameter(&gamma) {
             input_packed::launch(
@@ -163,6 +165,7 @@ fn finish_partials(
     dg: &mut Tensor<f32>,
     db: &mut Tensor<f32>,
     samples: f64,
+    #[comptime] units: usize,
 ) {
     let c = CUBE_POS;
     let channels = partials.shape(1);
@@ -176,10 +179,10 @@ fn finish_partials(
     while group < groups {
         bias += partials[c * groups + group];
         scale += partials[(channels + c) * groups + group];
-        group += LANES;
+        group += units;
     }
-    let bias = workgroup_sum(bias);
-    let scale = workgroup_sum(scale);
+    let bias = channel_sum(bias, units);
+    let scale = channel_sum(scale, units);
     if UNIT_POS == 0 {
         // Divide before narrowing. A finite mean may have an overflowing FP32 sum.
         means[c] = f32::cast_from(bias / samples);

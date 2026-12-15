@@ -21,7 +21,6 @@ use crate::{LetterboxedImage, ModelId, Result};
 // The limit is shared by every predictor using the private runtime. The measured depth
 // graphs guard considerably more allocator memory than their input/output tensors alone.
 const MAX_GRAPHS: usize = 4;
-#[cfg(not(target_os = "macos"))]
 const MAX_RESERVED: u64 = 512 << 20;
 const HISTORY: usize = 12;
 
@@ -49,7 +48,7 @@ fn runtime(model: ModelId) -> Option<&'static Runtime> {
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
-fn create_runtime() -> Option<Runtime> {
+pub(crate) fn private_device() -> Option<Device> {
     use burn::tensor::wgpu::{WgpuSetup, wgpu};
     use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig, profiling::ProfilingLogLevel};
     // Per-dispatch timing inserts GPU queries that cannot be recorded in a dispatch-only graph.
@@ -69,14 +68,23 @@ fn create_runtime() -> Option<Runtime> {
         cubecl::wgpu::vulkan::try_request_vulkan_device(&setup.adapter),
     )
     .ok()??;
-    let device = Device::wgpu_options()
+    Device::wgpu_options()
         .setup(WgpuSetup {
             device,
             queue,
             ..setup.clone()
         })
         .init()
-        .ok()?;
+        .ok()
+}
+
+#[cfg(any(target_os = "macos", target_family = "wasm"))]
+pub(crate) fn private_device() -> Option<Device> {
+    None
+}
+
+fn create_runtime() -> Option<Runtime> {
+    let device = private_device()?;
     Some(Runtime {
         budget: device
             .memory_capacity()
@@ -85,11 +93,6 @@ fn create_runtime() -> Option<Runtime> {
         stream: StreamId::allocate(),
         cache: Mutex::default(),
     })
-}
-
-#[cfg(any(target_os = "macos", target_family = "wasm"))]
-fn create_runtime() -> Option<Runtime> {
-    None
 }
 
 pub(super) struct Session {
@@ -257,7 +260,7 @@ impl Cache {
         {
             return Ok(forward(input));
         }
-        let Some((graph, output)) = capture(device, || forward(input.clone()))? else {
+        let Some((graph, output)) = capture(device, || forward(input.clone()), |_| Ok(()))? else {
             // An unsupported capture stays eager while this shape is in the bounded history.
             self.seen.back_mut().unwrap().1 = u64::MAX;
             return Ok(forward(input));
@@ -291,7 +294,7 @@ impl Runtime {
     }
 }
 
-fn resolve(input: BurnTensor<4>) -> Result<Option<CubeTensor>> {
+pub(crate) fn resolve(input: BurnTensor<4>) -> Result<Option<CubeTensor>> {
     let Ok(x) = input.try_into_primitive::<Wgpu>() else {
         return Ok(None);
     };
@@ -300,9 +303,10 @@ fn resolve(input: BurnTensor<4>) -> Result<Option<CubeTensor>> {
     ))
 }
 
-fn capture(
+pub(crate) fn capture(
     device: &Device,
     forward: impl Fn() -> BurnTensor<4>,
+    mut warmup: impl FnMut(&BurnTensor<4>) -> Result<()>,
 ) -> Result<Option<(BackendGraph<Dispatch>, BurnTensor<4>)>> {
     let d = device.as_dispatch();
     if Dispatch::graph_prepare(d).is_err() {
@@ -322,6 +326,7 @@ fn capture(
     // the recording. Keep each output live through the drain or fusion can elide it.
     for _ in 0..3 {
         let warm = forward();
+        warmup(&warm)?;
         device.sync()?;
         drop(warm);
     }

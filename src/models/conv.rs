@@ -12,7 +12,7 @@ mod dense_activation;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_conv;
 #[cfg(feature = "training")]
-mod training;
+pub(super) mod training;
 
 // Flex exposes the underlying storage, so a uniquely owned convolution output needs
 // one elementwise pass. Shared views retain Flex's copy-on-write semantics.
@@ -162,6 +162,13 @@ impl Conv {
             return dense_activation::silu(x);
             #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
             return prepared_silu(x);
+        }
+        #[cfg(feature = "training")]
+        if !self.bn.training.is_enabled() && x.device().is_autodiff() {
+            if let Some(y) = training::activation::frozen::forward(&self.bn, &x, self.act) {
+                return y;
+            }
+            super::inversion::observe(&self.bn, &x);
         }
         if self.act {
             batch_norm_silu(&self.bn, x)

@@ -6,7 +6,31 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
 use cubecl::prelude::*;
 
-pub(super) const LANES: usize = 128;
+pub(in crate::models) const LANES: usize = 128;
+
+// A single fixed-width subgroup can reduce a channel without shared-memory barriers.
+pub(in crate::models) fn reduction_lanes(x: &CubeTensor) -> usize {
+    let p = x.client.properties();
+    if x.meta.shape()[1] >= 128
+        && x.client.name() == "wgpu<spirv>"
+        && p.features.plane.contains(cubecl::ir::features::Plane::Ops)
+        && p.hardware.plane_size_min == 32
+        && p.hardware.plane_size_max == 32
+    {
+        32
+    } else {
+        LANES
+    }
+}
+
+#[cube]
+pub(in crate::models) fn channel_sum(value: f64, #[comptime] lanes: usize) -> f64 {
+    if comptime!(lanes == 32) {
+        plane_sum(value)
+    } else {
+        workgroup_sum(value)
+    }
+}
 
 /// Reduce tile statistics in FP64, then normalize and apply SiLU in one pass.
 pub(super) fn forward(
@@ -19,8 +43,8 @@ pub(super) fn forward(
     let spatial = height.checked_mul(width)?;
     let samples = batch.checked_mul(spatial)?;
     // Equal-sized tiles let both final reductions take an unweighted mean.
-    let tile = if spatial.is_multiple_of(32) { 32 } else { 16 };
-    if samples < 1024 || channels < 4 || !spatial.is_multiple_of(tile) {
+    let tile = moment_tile(spatial)?;
+    if samples < 1024 || channels < 4 {
         return None;
     }
     let tensor = BurnTensor::<4>::from_primitive::<Wgpu>(x.clone());
@@ -28,7 +52,6 @@ pub(super) fn forward(
         return None;
     }
     let groups = samples / tile;
-    let shape = [2, channels, groups];
     let bytes = groups
         .checked_mul(channels)?
         .checked_mul(2 * size_of::<f64>())?;
@@ -58,39 +81,21 @@ pub(super) fn forward(
             .each_ref()
             .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
         let client = &x.client;
-        let partials = empty(&x, shape, DType::F64);
-        let dim = CubeDim::new_1d(LANES as u32);
-        if packed_channels(&x) {
-            packed_moments::launch(
-                client,
-                cubecl::calculate_cube_count_elemwise(client, channels * groups / 4, dim),
-                dim,
-                x.clone().into_tensor_arg(),
-                partials.clone().into_tensor_arg(),
-                tile,
-            );
-        } else {
-            tile_moments::launch(
-                client,
-                cubecl::calculate_cube_count_elemwise(client, groups * channels, dim),
-                dim,
-                x.clone().into_tensor_arg(),
-                partials.clone().into_tensor_arg(),
-                tile,
-                x.meta.strides()[1] == 1,
-                x.meta.strides()[2] == width * x.meta.strides()[3],
-            );
-        }
+        let partials = partial_moments(&x, tile);
         let [mean, variance, inv] = std::array::from_fn(|_| empty(&x, [channels], DType::F32));
+        let dim = CubeDim::new_1d(LANES as u32);
+        let lanes = reduction_lanes(&x);
+        let reduce = CubeDim::new_1d(lanes as u32);
         finish_moments::launch(
             client,
-            cubecl::calculate_cube_count_elemwise(client, channels * LANES, dim),
-            dim,
+            cubecl::calculate_cube_count_elemwise(client, channels * lanes, reduce),
+            reduce,
             partials.into_tensor_arg(),
             mean.clone().into_tensor_arg(),
             variance.clone().into_tensor_arg(),
             inv.clone().into_tensor_arg(),
             epsilon as f32,
+            lanes,
         );
         let channels_last = x.meta.strides()[1] == 1;
         let y = empty(
@@ -145,7 +150,63 @@ pub(super) fn forward(
         .ok()
 }
 
-pub(super) fn packed_channels(x: &CubeTensor) -> bool {
+pub(in crate::models) fn moment_tile(spatial: usize) -> Option<usize> {
+    [32, 16, 7, 4]
+        .into_iter()
+        .find(|t| spatial.is_multiple_of(*t))
+}
+
+/// Shared by training normalization and inversion. The tile must divide each image.
+pub(in crate::models) fn partial_moments(x: &CubeTensor, tile: usize) -> CubeTensor {
+    let [batch, channels, height, width] = x.meta.shape().dims();
+    let groups = batch * height * width / tile;
+    let shape = [2, channels, groups];
+    let client = &x.client;
+    let partials = empty(x, shape, DType::F64);
+    let dim = CubeDim::new_1d(LANES as u32);
+    if packed_channels(x) {
+        packed_moments::launch(
+            client,
+            cubecl::calculate_cube_count_elemwise(client, channels * groups / 4, dim),
+            dim,
+            x.clone().into_tensor_arg(),
+            partials.clone().into_tensor_arg(),
+            tile,
+        );
+    } else {
+        tile_moments::launch(
+            client,
+            cubecl::calculate_cube_count_elemwise(client, groups * channels, dim),
+            dim,
+            x.clone().into_tensor_arg(),
+            partials.clone().into_tensor_arg(),
+            tile,
+            x.meta.strides()[1] == 1,
+            x.meta.strides()[2] == width * x.meta.strides()[3],
+        );
+    }
+    partials
+}
+
+// All normalization kernels write one NHWC element for the same element
+// they just read. Only a uniquely owned, tightly packed gradient can alias it.
+pub(super) fn nhwc_output(
+    x: &CubeTensor,
+    reuse: Option<(&CubeTensor, usize)>,
+) -> (CubeTensor, TensorArg) {
+    if let Some((dy, index)) = reuse
+        && packed_channels(dy)
+        && dy.can_mut()
+    {
+        let out = burn_cubecl::ops::permute(dy.clone(), &[0, 2, 3, 1]);
+        return (out, dy.as_tensor_alias(index));
+    }
+    let [batch, channels, height, width] = x.meta.shape().dims();
+    let out = empty(x, [batch, height, width, channels], DType::F32);
+    (out.clone(), out.into_tensor_arg())
+}
+
+pub(in crate::models) fn packed_channels(x: &CubeTensor) -> bool {
     let [_, channels, height, width] = x.meta.shape().dims();
     channels.is_multiple_of(4)
         && quad_aligned(x)
@@ -160,7 +221,7 @@ fn quad_aligned(tensor: &CubeTensor) -> bool {
         .is_multiple_of(4 * size_of::<f32>() as u64)
 }
 
-pub(super) fn packed_parameter(tensor: &CubeTensor) -> bool {
+pub(in crate::models::conv::training) fn packed_parameter(tensor: &CubeTensor) -> bool {
     tensor.is_contiguous() && quad_aligned(tensor)
 }
 
@@ -185,7 +246,11 @@ fn normalize_packed(
     y[p] = z * (Quad::one() / (Quad::one() + Quad::exp(-z)));
 }
 
-pub(super) fn empty<const D: usize>(x: &CubeTensor, shape: [usize; D], dtype: DType) -> CubeTensor {
+pub(in crate::models) fn empty<const D: usize>(
+    x: &CubeTensor,
+    shape: [usize; D],
+    dtype: DType,
+) -> CubeTensor {
     CubeTensor::new_contiguous(
         x.client.clone(),
         x.device.clone(),
@@ -206,7 +271,7 @@ pub(super) fn spatial_offset(t: &Tensor<f32>, flat: usize, #[comptime] linear: b
 }
 
 #[cube]
-pub(super) fn pixel(
+pub(in crate::models) fn pixel(
     x: &Tensor<f32>,
     pos: usize,
     #[comptime] channels_last: bool,
@@ -249,7 +314,7 @@ fn normalize_silu(
 }
 
 #[cube]
-pub(super) fn workgroup_sum(value: f64) -> f64 {
+pub(in crate::models) fn workgroup_sum(value: f64) -> f64 {
     let lane = UNIT_POS as usize;
     let mut shared = Shared::<[f64]>::new_slice(LANES);
     shared[lane] = value;
@@ -269,6 +334,34 @@ pub(super) fn workgroup_sum(value: f64) -> f64 {
     sum
 }
 
+#[cube]
+pub(in crate::models) fn channel_moments(
+    partials: &Tensor<f64>,
+    channel: usize,
+    #[comptime] lanes: usize,
+) -> (f32, f32) {
+    let channels = partials.shape(1);
+    let groups = partials.shape(2);
+    let base = channel * groups;
+    let mut sum = 0.0f64;
+    let mut group = UNIT_POS as usize;
+    while group < groups {
+        sum += partials[base + group];
+        group += lanes;
+    }
+    let center = f32::cast_from(channel_sum(sum, lanes) / groups as f64);
+    // Variance is centered on the rounded mean actually used by normalization.
+    let mut sum = 0.0f64;
+    let mut group = UNIT_POS as usize;
+    while group < groups {
+        let delta = partials[base + group] - f64::cast_from(center);
+        sum += partials[channels * groups + base + group] + delta * delta;
+        group += lanes;
+    }
+    let var = f32::cast_from(channel_sum(sum, lanes) / groups as f64);
+    (center, var)
+}
+
 #[cube(launch)]
 fn finish_moments(
     partials: &Tensor<f64>,
@@ -276,30 +369,14 @@ fn finish_moments(
     variance: &mut Tensor<f32>,
     inv: &mut Tensor<f32>,
     epsilon: f32,
+    #[comptime] lanes: usize,
 ) {
     let channel = CUBE_POS;
     let channels = mean.len();
     if channel >= channels {
         terminate!();
     }
-    let groups = partials.shape(2);
-    let base = channel * groups;
-    let mut sum = 0.0f64;
-    let mut group = UNIT_POS as usize;
-    while group < groups {
-        sum += partials[base + group];
-        group += LANES;
-    }
-    let center = f32::cast_from(workgroup_sum(sum) / groups as f64);
-    // Variance is centered on the rounded mean actually used by normalization.
-    let mut sum = 0.0f64;
-    let mut group = UNIT_POS as usize;
-    while group < groups {
-        let delta = partials[base + group] - f64::cast_from(center);
-        sum += partials[channels * groups + base + group] + delta * delta;
-        group += LANES;
-    }
-    let var = f32::cast_from(workgroup_sum(sum) / groups as f64);
+    let (center, var) = channel_moments(partials, channel, lanes);
     if UNIT_POS == 0 {
         mean[channel] = center;
         variance[channel] = var;

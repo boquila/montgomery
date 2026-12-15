@@ -107,6 +107,29 @@ Use `--learning-rate` to set the starting rate and `--save-period` to set the ch
 Each run saves metrics in `results.csv`, a plot in `results.svg`, and validation metrics in `validation.jsonl`.
 Find the best and latest Burnpacks in `exports/` and their resumable checkpoints in `checkpoints/`.
 
+## Data-free classifier distillation
+
+With `--features training`, any supported classifier can teach any other classifier on WGPU.
+This experimental example runs two small batches to check the workflow.
+
+```console
+montgomery distill --teacher efficientnetv2-s.bpk --student yolov8n-cls --iterations 2 --batch 4 --inversion-steps 10 --output student.bpk
+```
+
+Each iteration starts with fresh RGB noise and updates the student once using the teacher's
+full class distribution. `--method noise` uses the pixels directly. `inversion` optimizes them
+for target classes, smoothness and the frozen teacher's BatchNorm statistics.
+The default `adi` adds [Adaptive DeepInversion](https://arxiv.org/abs/1912.08795) to seek
+examples where the two classifiers disagree. Use `--inversion-steps` to control the cost per batch.
+For 10 or more inversion steps on supported Vulkan devices, Montgomery records the pixel
+gradient once per batch and replays it with updated pixels and reusable Adam buffers.
+If recording is unavailable, the same optimization runs eagerly.
+
+Both graphs use the student's input size (override with `--imgsz`) and their own normalization.
+Use at least two images per batch and an input size of at least 32 pixels.
+The output is an inference Burnpack with the teacher's ordered labels. Distillation uses no
+dataset. Check accuracy separately with `montgomery val` after training.
+
 ## Validation
 
 ```console
