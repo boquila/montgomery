@@ -121,6 +121,9 @@ full class distribution. `--method noise` uses the pixels directly. `inversion` 
 for target classes, smoothness and the frozen teacher's BatchNorm statistics.
 The default `adi` adds [Adaptive DeepInversion](https://arxiv.org/abs/1912.08795) to seek
 examples where the two classifiers disagree. Use `--inversion-steps` to control the cost per batch.
+For 10 or more inversion steps on supported Vulkan devices, Montgomery records the pixel
+gradient once per batch and replays it with updated pixels and reusable Adam buffers.
+If recording is unavailable, the same optimization runs eagerly.
 
 Both graphs use the student's input size (override with `--imgsz`) and their own normalization.
 Use at least two images per batch and an input size of at least 32 pixels.

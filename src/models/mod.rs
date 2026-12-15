@@ -207,6 +207,15 @@ mod tests {
 
 pub(super) fn imagenet_normalize(rgb: Tensor<4>) -> Tensor<4> {
     let device = rgb.device();
-    let channel = |values: [f32; 3]| Tensor::<1>::from_data(values, &device).reshape([1, 3, 1, 1]);
-    (rgb - channel([0.485, 0.456, 0.406])) / channel([0.229, 0.224, 0.225])
+    let channel = |values: [f32; 3]| {
+        #[cfg(feature = "training")]
+        if rgb.is_tracked() {
+            // Graph capture cannot record host uploads during inversion.
+            return Tensor::cat(values.map(|v| Tensor::full([1; 4], v, &device)).into(), 1);
+        }
+        Tensor::<1>::from_data(values, &device).reshape([1, 3, 1, 1])
+    };
+    let mean = channel([0.485, 0.456, 0.406]);
+    let std = channel([0.229, 0.224, 0.225]);
+    (rgb - mean) / std
 }

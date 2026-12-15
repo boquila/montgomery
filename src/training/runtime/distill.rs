@@ -1,10 +1,12 @@
 //! Data-free classifier distillation (Yin et al., CVPR 2020, sections 3.2 and 3.3).
 use super::*;
 use burn::{
-    module::Param,
-    optim::{AdamConfig, GradientsParams},
+    optim::{AdamConfig, GradientsParams, Optimizer},
     tensor::{Distribution, Int, activation::log_softmax},
 };
+
+#[cfg(not(target_family = "wasm"))]
+mod replay;
 
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
 pub enum Method {
@@ -89,12 +91,32 @@ impl Distill {
             return Err(format!("refusing to overwrite {}", output.display()).into());
         }
         let (device, adapter) = crate::default_wgpu_device();
-        let device = device.autodiff();
-        device.seed(self.seed);
         eprintln!(
             "{id} -> {} ({classes} classes, {size}px, {adapter})",
             self.student
         );
+        #[cfg(not(target_family = "wasm"))]
+        if self.method != Method::Noise
+            && self.inversion_steps >= 10
+            && let Some(private) = crate::dense_graph::private_device()
+        {
+            return burn_fusion::custom::StreamId::allocate()
+                .executes(|| self.train(id, spec, output, private, true));
+        }
+        self.train(id, spec, output, device, false)
+    }
+
+    fn train(
+        &self,
+        id: ModelId,
+        spec: ModelSpec,
+        output: PathBuf,
+        device: Device,
+        replay: bool,
+    ) -> crate::Result<()> {
+        let classes = spec.num_classes;
+        let device = device.autodiff();
+        device.seed(self.seed);
         macro_rules! load {
             ($config:expr) => {{
                 let model = $config.init_with_classes(classes, &device);
@@ -107,7 +129,7 @@ impl Distill {
         macro_rules! train {
             ($config:expr) => {{
                 let model = $config.init_with_classes(classes, &device);
-                let student = self.fit(&*teacher, model, &spec, &device)?;
+                let student = self.fit(&*teacher, model, &spec, &device, replay)?;
                 save_training_artifact(&student.valid(), &spec, &output)
             }};
         }
@@ -122,6 +144,7 @@ impl Distill {
         mut student: M,
         spec: &ModelSpec,
         device: &Device,
+        mut replay: bool,
     ) -> crate::Result<M> {
         let mut optimizer = AdamConfig::new().init();
         let [h, w] = spec.input_size;
@@ -150,6 +173,7 @@ impl Distill {
                     teacher,
                     frozen.as_ref().map(|m| m as &dyn ClassificationForward),
                     self.inversion_steps,
+                    &mut replay,
                 )?
             };
             let target = teacher.classification_logits(images.clone()).detach();
@@ -172,31 +196,48 @@ fn invert(
     teacher: &dyn ClassificationForward,
     student: Option<&dyn ClassificationForward>,
     steps: usize,
+    replay: &mut bool,
 ) -> crate::Result<Tensor<4>> {
-    let mut pixels = Param::from_tensor(noise);
-    let mut adam = AdamConfig::new().init();
-    let ce = burn::nn::loss::CrossEntropyLossConfig::new().init(&labels.device());
-    for _ in 0..steps {
-        let x = pixels.val();
-        let (logits, features) = crate::models::inversion::with_feature_loss(|| {
+    let [batch] = labels.dims();
+    let labels = labels.reshape([batch, 1]);
+    let gradient = |pixels: Tensor<4>, smooth: bool| {
+        let x = pixels.autodiff().require_grad();
+        let (logits, features) = crate::models::inversion::with_feature_gradient(|| {
             teacher.classification_logits(x.clone())
         });
-        let mut loss = ce.forward(logits.clone(), labels.clone())
-            + features * 0.01
-            + smoothness(x.clone()) * 0.1;
+        let log_p = log_softmax(logits, 1);
+        let ce = -log_p.clone().gather(1, labels.clone()).mean();
+        let mut loss = ce;
+        if smooth {
+            loss = loss + smoothness(x.clone()) * 0.1;
+        }
+        if let Some(features) = features {
+            loss = loss + features;
+        }
         if let Some(student) = student {
             // Maximize disagreement only during synthesis (ADI eq. 8, constant omitted).
-            loss = loss - js_divergence(logits, student.classification_logits(x)) * 0.2;
+            let log_q = log_softmax(student.classification_logits(x.clone()), 1);
+            loss = loss - js_divergence(log_p, log_q) * 0.2;
         }
-        let grads = GradientsParams::from_grads(loss.backward(), &pixels);
-        if grads.is_empty() {
-            return Err("inversion did not produce pixel gradients".into());
+        x.grad_remove(&mut loss.backward())
+            .expect("tracked inversion input")
+    };
+    let mut pixels = noise.without_autodiff();
+    #[cfg(not(target_family = "wasm"))]
+    if *replay {
+        if let Some(output) = replay::run(&pixels, steps, &|x| gradient(x, false))? {
+            return Ok(output.autodiff());
         }
-        pixels = adam
-            .step(0.01, pixels, grads)
-            .map(|x| x.clamp(0., 1.).detach().require_grad());
+        *replay = false;
     }
-    Ok(pixels.val().set_require_grad(false))
+    let adam = AdamConfig::new().build();
+    let mut state = None;
+    for _ in 0..steps {
+        let grad = gradient(pixels.clone(), true);
+        (pixels, state) = adam.step(0.01, pixels, grad, state);
+        pixels = pixels.clamp(0., 1.);
+    }
+    Ok(pixels.autodiff())
 }
 
 fn smoothness(x: Tensor<4>) -> Tensor<1> {
@@ -213,9 +254,7 @@ fn kl(log_p: Tensor<2>, log_q: Tensor<2>) -> Tensor<1> {
     (log_p.clone().exp() * (log_p - log_q)).sum_dim(1).mean()
 }
 
-fn js_divergence(teacher: Tensor<2>, student: Tensor<2>) -> Tensor<1> {
-    let p = log_softmax(teacher, 1);
-    let q = log_softmax(student, 1);
+fn js_divergence(p: Tensor<2>, q: Tensor<2>) -> Tensor<1> {
     let m = ((p.clone().exp() + q.clone().exp()) * 0.5)
         .clamp_min(1e-30)
         .log();
@@ -235,7 +274,8 @@ mod tests {
     fn disagreement_is_bounded_and_distillation_moves_towards_teacher() {
         let d = Device::flex().autodiff();
         let p = Tensor::from_floats([[1000., -1000.]], &d);
-        let q = -p.clone();
+        let q = log_softmax(-p.clone(), 1);
+        let p = log_softmax(p, 1);
         let js = js_divergence(p.clone(), q).into_scalar::<f32>();
         assert!((js - std::f32::consts::LN_2).abs() < 1e-6);
         assert!(
@@ -249,6 +289,41 @@ mod tests {
         let grad = student.grad(&loss.backward()).unwrap().into_data();
         let g = grad.as_slice::<f32>().unwrap();
         assert!(g[0] < 0. && g[1] > 0.);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a Vulkan WGPU device"]
+    fn wgpu_replayed_adi_matches_eager_updates() {
+        let Some(device) = crate::dense_graph::private_device() else {
+            return;
+        };
+        burn_fusion::custom::StreamId::allocate().executes(|| {
+            let d = device.autodiff();
+            d.seed(42);
+            let teacher = Yolov8ClsNConfig.init_with_classes(3, &d).freeze();
+            let student = Yolo26ClsNConfig.init_with_classes(3, &d).freeze();
+            let x = Tensor::random([2, 3, 32, 32], Distribution::Default, &d);
+            let before = x.to_data();
+            let run = |replay: &mut bool| {
+                invert(
+                    x.clone(),
+                    Tensor::from_ints([0, 2], &d),
+                    &teacher,
+                    Some(&student),
+                    10,
+                    replay,
+                )
+                .unwrap()
+                .into_data()
+            };
+            let mut replay = true;
+            let actual = run(&mut replay);
+            assert!(replay);
+            assert_eq!(before, x.to_data());
+            let eager = run(&mut false);
+            actual.assert_approx_eq::<f32>(&eager, burn::tensor::Tolerance::rel_abs(1e-4, 1e-4));
+        });
     }
 
     #[test]
@@ -274,7 +349,7 @@ mod tests {
             learning_rate: 0.001,
             seed: 42,
         };
-        let trained = request.fit(&teacher, student, &spec, &d).unwrap();
+        let trained = request.fit(&teacher, student, &spec, &d, false).unwrap();
         let x = Tensor::zeros([1, 3, 32, 32], &Device::flex());
         assert!(
             trained
@@ -305,6 +380,7 @@ mod tests {
             &teacher,
             Some(&student),
             2,
+            &mut false,
         )
         .unwrap();
         assert!(!images.is_require_grad());
