@@ -1,8 +1,7 @@
 # EfficientNetV2 classification plan
 
-Bring up `efficientnetv2-s` as an experimental Montgomery classifier using TorchVision's
-pretrained ImageNet-1K weights. The first milestone is a native `efficientnetv2-s.bpk` that
-works with `Predictor::predict_classification` and `montgomery predict --json`.
+Convert TorchVision's ImageNet-1K weights to a native `efficientnetv2-s.bpk` for use with
+`Predictor::predict_classification` and `montgomery predict --json`.
 
 ## Import TorchVision EfficientNetV2
 

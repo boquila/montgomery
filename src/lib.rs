@@ -1,15 +1,9 @@
-//! A small, end-to-end object detection API built on [Burn](https://burn.dev).
+//! Computer vision in Rust with [Burn](https://burn.dev).
 //!
-//! The stable path supports YOLOX (nano/tiny/s/m/l/x) trained on COCO, with experimental native
-//! YOLOv3-Tiny-Ultralytics, YOLOv10 (n/s/m/b/l/x), YOLO26 (n/s/m/l/x), YOLO11 (n/s/m/l/x),
-//! YOLOv8 (n/s/m/l/x), and YOLO12 (n/s/m/l/x) inference paths, plus YOLO11-seg (n/s/m/l/x),
-//! YOLO26-seg (n/s/m/l/x), and YOLOv8-seg (n/s/m/l/x) instance segmentation, the
-//! YOLO26-sem (n/s/m/l/x) semantic segmentation, the YOLO26-depth (n/s/m/l/x) monocular
-//! depth estimation, DINOv3 embeddings, class-agnostic point detection with YOLO26 and DINOv3, and the
-//! YOLO26-cls/YOLO11-cls/YOLOv8-cls and EfficientNetV2 classifiers, including SpeciesNet. Model inference and
-//! post-processing run from Rust, on the Flex CPU backend by default, or on the Wgpu GPU backend
-//! (Vulkan/DX12/Metal) when built with the `gpu` feature. No Python runtime or ONNX runtime is
-//! involved.
+//! Load a native Burnpack with `Model::new`. Its [`ModelId`] identifies the architecture
+//! and scale, and [`ModelId::task`] describes the prediction it produces.
+//! Inference and post-processing run in Rust on the Flex CPU backend by default.
+//! The `gpu` feature enables WGPU (Vulkan, DX12 or Metal).
 
 extern crate alloc;
 
@@ -24,6 +18,8 @@ mod data;
 pub mod dataset;
 #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
 mod dense_graph;
+#[cfg(feature = "pretrained")]
+mod detectors;
 #[cfg(feature = "onnx")]
 pub mod export;
 #[cfg(feature = "pretrained")]
@@ -117,8 +113,7 @@ pub const CLASSIFICATION_TOP_K: usize = 5;
 // use their declaration order as a discriminant, while JSON uses their Serde names.
 macro_rules! model_catalog {
     (
-        $default:ident => $default_name:literal,
-        $( $(#[$wire_attr:meta])* $variant:ident => $name:literal, )+
+        $( $(#[$attr:meta])* $variant:ident => $name:literal $(| $alias:literal)* $(serde($($wire_attr:tt)*))?, )+
         ;
         $( $scale:ident => ($embedding:ident, $point:ident), )+
         ;
@@ -128,9 +123,7 @@ macro_rules! model_catalog {
         #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(from = "WireModelId", into = "WireModelId")]
         pub enum ModelId {
-            #[default]
-            $default,
-            $( $variant, )+
+            $( $(#[$attr])* $variant, )+
             DinoEmbeddings(models::dinov3::DinoScale),
             DinoPoints(models::dinov3::DinoScale),
             EfficientNet(EfficientConfig),
@@ -139,8 +132,7 @@ macro_rules! model_catalog {
         #[derive(Serialize, Deserialize)]
         #[serde(rename = "ModelId", rename_all = "kebab-case")]
         enum WireModelId {
-            $default,
-            $( $(#[$wire_attr])* $variant, )+
+            $( $(#[serde($($wire_attr)*)])? $variant, )+
             $( $embedding, $point, )+
             $( #[serde(rename = $efficient_name)] $wire, )+
         }
@@ -150,7 +142,6 @@ macro_rules! model_catalog {
                 use models::dinov3::DinoScale;
                 match id {
                     $( ModelId::EfficientNet(EfficientConfig::$config) => Self::$wire, )+
-                    ModelId::$default => Self::$default,
                     $( ModelId::$variant => Self::$variant, )+
                     $( ModelId::DinoEmbeddings(DinoScale::$scale) => Self::$embedding,
                        ModelId::DinoPoints(DinoScale::$scale) => Self::$point, )+
@@ -163,7 +154,6 @@ macro_rules! model_catalog {
                 use models::dinov3::DinoScale;
                 match id {
                     $( WireModelId::$wire => Self::EfficientNet(EfficientConfig::$config), )+
-                    WireModelId::$default => Self::$default,
                     $( WireModelId::$variant => Self::$variant, )+
                     $( WireModelId::$embedding => Self::DinoEmbeddings(DinoScale::$scale),
                        WireModelId::$point => Self::DinoPoints(DinoScale::$scale), )+
@@ -176,15 +166,20 @@ macro_rules! model_catalog {
             pub const ALL: [Self; 103] = [
                 $( Self::DinoEmbeddings(models::dinov3::DinoScale::$scale),
                    Self::DinoPoints(models::dinov3::DinoScale::$scale), )+
-                Self::$default,
                 $( Self::$variant, )+
                 $( Self::EfficientNet(EfficientConfig::$config), )+
             ];
 
+            fn parse_name(value: &str) -> Option<Self> {
+                match value {
+                    $( $name $(| $alias)* => Some(Self::$variant), )+
+                    _ => Self::ALL.into_iter().find(|id| id.as_str() == value),
+                }
+            }
+
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::EfficientNet(EfficientConfig::$config) => $efficient_name,)+
-                    Self::$default => $default_name,
                     $( Self::$variant => $name, )+
                     Self::DinoEmbeddings(scale) => scale.model_name(false),
                     Self::DinoPoints(scale) => scale.model_name(true),
@@ -195,89 +190,85 @@ macro_rules! model_catalog {
 }
 
 model_catalog!(
-    YoloxNano => "yolox-nano",
-    YoloxTiny => "yolox-tiny",
-    YoloxS => "yolox-s",
-    YoloxM => "yolox-m",
-    YoloxL => "yolox-l",
-    YoloxX => "yolox-x",
-    Yolov3TinyU => "yolov3-tinyu",
-    Yolov10N => "yolov10n",
-    Yolov10S => "yolov10s",
-    Yolov10M => "yolov10m",
-    Yolov10B => "yolov10b",
-    Yolov10L => "yolov10l",
-    Yolov10X => "yolov10x",
-    Yolo11N => "yolo11n",
-    Yolo11S => "yolo11s",
-    Yolo11M => "yolo11m",
-    Yolo11L => "yolo11l",
-    Yolo11X => "yolo11x",
-    Yolo11NSeg => "yolo11n-seg",
-    Yolo11SSeg => "yolo11s-seg",
-    Yolo11MSeg => "yolo11m-seg",
-    Yolo11LSeg => "yolo11l-seg",
-    Yolo11XSeg => "yolo11x-seg",
-    Yolo11NCls => "yolo11n-cls",
-    Yolo11SCls => "yolo11s-cls",
-    Yolo11MCls => "yolo11m-cls",
-    Yolo11LCls => "yolo11l-cls",
-    Yolo11XCls => "yolo11x-cls",
-    Yolov8N => "yolov8n",
-    Yolov8S => "yolov8s",
-    Yolov8M => "yolov8m",
-    Yolov8L => "yolov8l",
-    Yolov8X => "yolov8x",
-    Yolov8NSeg => "yolov8n-seg",
-    Yolov8SSeg => "yolov8s-seg",
-    Yolov8MSeg => "yolov8m-seg",
-    Yolov8LSeg => "yolov8l-seg",
-    Yolov8XSeg => "yolov8x-seg",
-    Yolov8NCls => "yolov8n-cls",
-    Yolov8SCls => "yolov8s-cls",
-    Yolov8MCls => "yolov8m-cls",
-    Yolov8LCls => "yolov8l-cls",
-    Yolov8XCls => "yolov8x-cls",
-    Yolo12N => "yolo12n",
-    Yolo12S => "yolo12s",
-    Yolo12M => "yolo12m",
-    Yolo12L => "yolo12l",
-    Yolo12X => "yolo12x",
-    Yolo26N => "yolo26n",
-    Yolo26S => "yolo26s",
-    Yolo26M => "yolo26m",
-    Yolo26L => "yolo26l",
-    Yolo26X => "yolo26x",
-    Yolo26NSeg => "yolo26n-seg",
-    Yolo26SSeg => "yolo26s-seg",
-    Yolo26MSeg => "yolo26m-seg",
-    Yolo26LSeg => "yolo26l-seg",
-    Yolo26XSeg => "yolo26x-seg",
-    Yolo26NSem => "yolo26n-sem",
-    Yolo26SSem => "yolo26s-sem",
-    Yolo26MSem => "yolo26m-sem",
-    Yolo26LSem => "yolo26l-sem",
-    Yolo26XSem => "yolo26x-sem",
-    Yolo26NDepth => "yolo26n-depth",
-    Yolo26SDepth => "yolo26s-depth",
-    Yolo26MDepth => "yolo26m-depth",
-    Yolo26LDepth => "yolo26l-depth",
-    Yolo26XDepth => "yolo26x-depth",
-    Yolo26NCls => "yolo26n-cls",
-    Yolo26SCls => "yolo26s-cls",
-    Yolo26MCls => "yolo26m-cls",
-    Yolo26LCls => "yolo26l-cls",
-    Yolo26XCls => "yolo26x-cls",
-    #[serde(rename = "yolo26n-point", alias = "yolo26-n-point")]
-    Yolo26NPoint => "yolo26n-point",
-    #[serde(rename = "yolo26s-point")]
-    Yolo26SPoint => "yolo26s-point",
-    #[serde(rename = "yolo26m-point")]
-    Yolo26MPoint => "yolo26m-point",
-    #[serde(rename = "yolo26l-point")]
-    Yolo26LPoint => "yolo26l-point",
-    #[serde(rename = "yolo26x-point")]
-    Yolo26XPoint => "yolo26x-point",
+    #[default]
+    YoloxNano => "yolox-nano" | "yolox_nano" | "nano",
+    YoloxTiny => "yolox-tiny" | "yolox_tiny" | "tiny",
+    YoloxS => "yolox-s" | "yolox_s" | "s",
+    YoloxM => "yolox-m" | "yolox_m" | "m",
+    YoloxL => "yolox-l" | "yolox_l" | "l",
+    YoloxX => "yolox-x" | "yolox_x" | "x",
+    Yolov3TinyU => "yolov3-tinyu" | "yolov3_tinyu",
+    Yolov10N => "yolov10n" | "yolov10-nano",
+    Yolov10S => "yolov10s" | "yolov10-small",
+    Yolov10M => "yolov10m" | "yolov10-medium",
+    Yolov10B => "yolov10b" | "yolov10-balanced",
+    Yolov10L => "yolov10l" | "yolov10-large",
+    Yolov10X => "yolov10x" | "yolov10-xlarge",
+    Yolo11N => "yolo11n" | "yolo11-nano",
+    Yolo11S => "yolo11s" | "yolo11-small",
+    Yolo11M => "yolo11m" | "yolo11-medium",
+    Yolo11L => "yolo11l" | "yolo11-large",
+    Yolo11X => "yolo11x" | "yolo11-xlarge",
+    Yolo11NSeg => "yolo11n-seg" | "yolo11n_seg",
+    Yolo11SSeg => "yolo11s-seg" | "yolo11s_seg",
+    Yolo11MSeg => "yolo11m-seg" | "yolo11m_seg",
+    Yolo11LSeg => "yolo11l-seg" | "yolo11l_seg",
+    Yolo11XSeg => "yolo11x-seg" | "yolo11x_seg",
+    Yolo11NCls => "yolo11n-cls" | "yolo11n_cls",
+    Yolo11SCls => "yolo11s-cls" | "yolo11s_cls",
+    Yolo11MCls => "yolo11m-cls" | "yolo11m_cls",
+    Yolo11LCls => "yolo11l-cls" | "yolo11l_cls",
+    Yolo11XCls => "yolo11x-cls" | "yolo11x_cls",
+    Yolov8N => "yolov8n" | "yolov8-nano",
+    Yolov8S => "yolov8s" | "yolov8-small",
+    Yolov8M => "yolov8m" | "yolov8-medium",
+    Yolov8L => "yolov8l" | "yolov8-large",
+    Yolov8X => "yolov8x" | "yolov8-xlarge",
+    Yolov8NSeg => "yolov8n-seg" | "yolov8n_seg",
+    Yolov8SSeg => "yolov8s-seg" | "yolov8s_seg",
+    Yolov8MSeg => "yolov8m-seg" | "yolov8m_seg",
+    Yolov8LSeg => "yolov8l-seg" | "yolov8l_seg",
+    Yolov8XSeg => "yolov8x-seg" | "yolov8x_seg",
+    Yolov8NCls => "yolov8n-cls" | "yolov8n_cls",
+    Yolov8SCls => "yolov8s-cls" | "yolov8s_cls",
+    Yolov8MCls => "yolov8m-cls" | "yolov8m_cls",
+    Yolov8LCls => "yolov8l-cls" | "yolov8l_cls",
+    Yolov8XCls => "yolov8x-cls" | "yolov8x_cls",
+    Yolo12N => "yolo12n" | "yolo12-nano",
+    Yolo12S => "yolo12s" | "yolo12-small",
+    Yolo12M => "yolo12m" | "yolo12-medium",
+    Yolo12L => "yolo12l" | "yolo12-large",
+    Yolo12X => "yolo12x" | "yolo12-xlarge",
+    Yolo26N => "yolo26n" | "yolo26-nano",
+    Yolo26S => "yolo26s" | "yolo26-small",
+    Yolo26M => "yolo26m" | "yolo26-medium",
+    Yolo26L => "yolo26l" | "yolo26-large",
+    Yolo26X => "yolo26x" | "yolo26-xlarge",
+    Yolo26NSeg => "yolo26n-seg" | "yolo26n_seg",
+    Yolo26SSeg => "yolo26s-seg" | "yolo26s_seg",
+    Yolo26MSeg => "yolo26m-seg" | "yolo26m_seg",
+    Yolo26LSeg => "yolo26l-seg" | "yolo26l_seg",
+    Yolo26XSeg => "yolo26x-seg" | "yolo26x_seg",
+    Yolo26NSem => "yolo26n-sem" | "yolo26n_sem",
+    Yolo26SSem => "yolo26s-sem" | "yolo26s_sem",
+    Yolo26MSem => "yolo26m-sem" | "yolo26m_sem",
+    Yolo26LSem => "yolo26l-sem" | "yolo26l_sem",
+    Yolo26XSem => "yolo26x-sem" | "yolo26x_sem",
+    Yolo26NDepth => "yolo26n-depth" | "yolo26n_depth",
+    Yolo26SDepth => "yolo26s-depth" | "yolo26s_depth",
+    Yolo26MDepth => "yolo26m-depth" | "yolo26m_depth",
+    Yolo26LDepth => "yolo26l-depth" | "yolo26l_depth",
+    Yolo26XDepth => "yolo26x-depth" | "yolo26x_depth",
+    Yolo26NCls => "yolo26n-cls" | "yolo26n_cls",
+    Yolo26SCls => "yolo26s-cls" | "yolo26s_cls",
+    Yolo26MCls => "yolo26m-cls" | "yolo26m_cls",
+    Yolo26LCls => "yolo26l-cls" | "yolo26l_cls",
+    Yolo26XCls => "yolo26x-cls" | "yolo26x_cls",
+    Yolo26NPoint => "yolo26n-point" | "yolo26n_point" serde(rename = "yolo26n-point", alias = "yolo26-n-point"),
+    Yolo26SPoint => "yolo26s-point" | "yolo26s_point" serde(rename = "yolo26s-point"),
+    Yolo26MPoint => "yolo26m-point" | "yolo26m_point" serde(rename = "yolo26m-point"),
+    Yolo26LPoint => "yolo26l-point" | "yolo26l_point" serde(rename = "yolo26l-point"),
+    Yolo26XPoint => "yolo26x-point" | "yolo26x_point" serde(rename = "yolo26x-point"),
     ;
     Small => (Dinov3Vits16, Dinov3Vits16Point),
     SmallPlus => (Dinov3Vits16plus, Dinov3Vits16plusPoint),
@@ -434,94 +425,14 @@ impl FromStr for ModelId {
     type Err = String;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "yolox-nano" | "yolox_nano" | "nano" => Ok(Self::YoloxNano),
-            "yolox-tiny" | "yolox_tiny" | "tiny" => Ok(Self::YoloxTiny),
-            "yolox-s" | "yolox_s" | "s" => Ok(Self::YoloxS),
-            "yolox-m" | "yolox_m" | "m" => Ok(Self::YoloxM),
-            "yolox-l" | "yolox_l" | "l" => Ok(Self::YoloxL),
-            "yolox-x" | "yolox_x" | "x" => Ok(Self::YoloxX),
-            "yolov3-tinyu" | "yolov3_tinyu" => Ok(Self::Yolov3TinyU),
-            "yolov10n" | "yolov10-nano" => Ok(Self::Yolov10N),
-            "yolov10s" | "yolov10-small" => Ok(Self::Yolov10S),
-            "yolov10m" | "yolov10-medium" => Ok(Self::Yolov10M),
-            "yolov10b" | "yolov10-balanced" => Ok(Self::Yolov10B),
-            "yolov10l" | "yolov10-large" => Ok(Self::Yolov10L),
-            "yolov10x" | "yolov10-xlarge" => Ok(Self::Yolov10X),
-            "yolo11n" | "yolo11-nano" => Ok(Self::Yolo11N),
-            "yolo11s" | "yolo11-small" => Ok(Self::Yolo11S),
-            "yolo11m" | "yolo11-medium" => Ok(Self::Yolo11M),
-            "yolo11l" | "yolo11-large" => Ok(Self::Yolo11L),
-            "yolo11x" | "yolo11-xlarge" => Ok(Self::Yolo11X),
-            "yolo11n-seg" | "yolo11n_seg" => Ok(Self::Yolo11NSeg),
-            "yolo11s-seg" | "yolo11s_seg" => Ok(Self::Yolo11SSeg),
-            "yolo11m-seg" | "yolo11m_seg" => Ok(Self::Yolo11MSeg),
-            "yolo11l-seg" | "yolo11l_seg" => Ok(Self::Yolo11LSeg),
-            "yolo11x-seg" | "yolo11x_seg" => Ok(Self::Yolo11XSeg),
-            "yolo11n-cls" | "yolo11n_cls" => Ok(Self::Yolo11NCls),
-            "yolo11s-cls" | "yolo11s_cls" => Ok(Self::Yolo11SCls),
-            "yolo11m-cls" | "yolo11m_cls" => Ok(Self::Yolo11MCls),
-            "yolo11l-cls" | "yolo11l_cls" => Ok(Self::Yolo11LCls),
-            "yolo11x-cls" | "yolo11x_cls" => Ok(Self::Yolo11XCls),
-            "yolov8n" | "yolov8-nano" => Ok(Self::Yolov8N),
-            "yolov8s" | "yolov8-small" => Ok(Self::Yolov8S),
-            "yolov8m" | "yolov8-medium" => Ok(Self::Yolov8M),
-            "yolov8l" | "yolov8-large" => Ok(Self::Yolov8L),
-            "yolov8x" | "yolov8-xlarge" => Ok(Self::Yolov8X),
-            "yolov8n-seg" | "yolov8n_seg" => Ok(Self::Yolov8NSeg),
-            "yolov8s-seg" | "yolov8s_seg" => Ok(Self::Yolov8SSeg),
-            "yolov8m-seg" | "yolov8m_seg" => Ok(Self::Yolov8MSeg),
-            "yolov8l-seg" | "yolov8l_seg" => Ok(Self::Yolov8LSeg),
-            "yolov8x-seg" | "yolov8x_seg" => Ok(Self::Yolov8XSeg),
-            "yolov8n-cls" | "yolov8n_cls" => Ok(Self::Yolov8NCls),
-            "yolov8s-cls" | "yolov8s_cls" => Ok(Self::Yolov8SCls),
-            "yolov8m-cls" | "yolov8m_cls" => Ok(Self::Yolov8MCls),
-            "yolov8l-cls" | "yolov8l_cls" => Ok(Self::Yolov8LCls),
-            "yolov8x-cls" | "yolov8x_cls" => Ok(Self::Yolov8XCls),
-            "yolo12n" | "yolo12-nano" => Ok(Self::Yolo12N),
-            "yolo12s" | "yolo12-small" => Ok(Self::Yolo12S),
-            "yolo12m" | "yolo12-medium" => Ok(Self::Yolo12M),
-            "yolo12l" | "yolo12-large" => Ok(Self::Yolo12L),
-            "yolo12x" | "yolo12-xlarge" => Ok(Self::Yolo12X),
-            "yolo26n" | "yolo26-nano" => Ok(Self::Yolo26N),
-            "yolo26s" | "yolo26-small" => Ok(Self::Yolo26S),
-            "yolo26m" | "yolo26-medium" => Ok(Self::Yolo26M),
-            "yolo26l" | "yolo26-large" => Ok(Self::Yolo26L),
-            "yolo26x" | "yolo26-xlarge" => Ok(Self::Yolo26X),
-            "yolo26n-seg" | "yolo26n_seg" => Ok(Self::Yolo26NSeg),
-            "yolo26s-seg" | "yolo26s_seg" => Ok(Self::Yolo26SSeg),
-            "yolo26m-seg" | "yolo26m_seg" => Ok(Self::Yolo26MSeg),
-            "yolo26l-seg" | "yolo26l_seg" => Ok(Self::Yolo26LSeg),
-            "yolo26x-seg" | "yolo26x_seg" => Ok(Self::Yolo26XSeg),
-            "yolo26n-sem" | "yolo26n_sem" => Ok(Self::Yolo26NSem),
-            "yolo26s-sem" | "yolo26s_sem" => Ok(Self::Yolo26SSem),
-            "yolo26m-sem" | "yolo26m_sem" => Ok(Self::Yolo26MSem),
-            "yolo26l-sem" | "yolo26l_sem" => Ok(Self::Yolo26LSem),
-            "yolo26x-sem" | "yolo26x_sem" => Ok(Self::Yolo26XSem),
-            "yolo26n-depth" | "yolo26n_depth" => Ok(Self::Yolo26NDepth),
-            "yolo26s-depth" | "yolo26s_depth" => Ok(Self::Yolo26SDepth),
-            "yolo26m-depth" | "yolo26m_depth" => Ok(Self::Yolo26MDepth),
-            "yolo26l-depth" | "yolo26l_depth" => Ok(Self::Yolo26LDepth),
-            "yolo26x-depth" | "yolo26x_depth" => Ok(Self::Yolo26XDepth),
-            "yolo26n-cls" | "yolo26n_cls" => Ok(Self::Yolo26NCls),
-            "yolo26s-cls" | "yolo26s_cls" => Ok(Self::Yolo26SCls),
-            "yolo26m-cls" | "yolo26m_cls" => Ok(Self::Yolo26MCls),
-            "yolo26l-cls" | "yolo26l_cls" => Ok(Self::Yolo26LCls),
-            "yolo26x-cls" | "yolo26x_cls" => Ok(Self::Yolo26XCls),
-            "yolo26n-point" | "yolo26n_point" => Ok(Self::Yolo26NPoint),
-            "yolo26s-point" | "yolo26s_point" => Ok(Self::Yolo26SPoint),
-            "yolo26m-point" | "yolo26m_point" => Ok(Self::Yolo26MPoint),
-            "yolo26l-point" | "yolo26l_point" => Ok(Self::Yolo26LPoint),
-            "yolo26x-point" | "yolo26x_point" => Ok(Self::Yolo26XPoint),
-            _ => Self::ALL.into_iter().find(|id| id.as_str() == value).ok_or_else(|| format!(
+        Self::parse_name(value).ok_or_else(|| format!(
                 "unknown model '{value}'; available models: yolox-nano/tiny/s/m/l/x, \
                  yolov3-tinyu, yolov10n/s/m/b/l/x, yolo11n/s/m/l/x, yolo11n/s/m/l/x-seg, \
                  yolo11n/s/m/l/x-cls, yolov8n/s/m/l/x, yolov8n/s/m/l/x-seg, yolov8n/s/m/l/x-cls, \
                  yolo12n/s/m/l/x, yolo26n/s/m/l/x, yolo26n/s/m/l/x-seg, yolo26n/s/m/l/x-sem, \
                  yolo26n/s/m/l/x-depth, yolo26n/s/m/l/x-cls, yolo26n/s/m/l/x-point, \
                  dinov3-<backbone> and its -point variant, efficientnetv2-s/m/l, speciesnet-crop/full"
-            )),
-        }
+        ))
     }
 }
 
@@ -1386,36 +1297,13 @@ fn run_model_loader(
             }
         };
     }
+    macro_rules! load_detector {
+        ($variant:ident, $projection:ident, $build:expr) => {
+            Box::new(prepared!(@init RuntimeModel::$variant, |device| $build(num_classes, device)))
+        };
+    }
     let loader: ModelLoader = match model_id {
-        ModelId::YoloxNano
-        | ModelId::YoloxTiny
-        | ModelId::YoloxS
-        | ModelId::YoloxM
-        | ModelId::YoloxL
-        | ModelId::YoloxX => Box::new(move |device: &Device| {
-            let constructor = yolox_constructor(model_id);
-            let model = constructor(num_classes, device);
-            let model = if mode == LoadMode::Inference {
-                inference_burnpack::load(model, factory(), device, |model| {
-                    model.prepare_for_inference(model_id.into())
-                })?
-            } else {
-                load_burnpack(model, factory())?
-            };
-            Ok(RuntimeModel::Yolox(Box::new(model)))
-        }),
-        ModelId::Yolov3TinyU => Box::new(prepared!(Yolov3TinyConfig, RuntimeModel::Yolov3Tiny)),
-        ModelId::Yolov10N => Box::new(prepared!(Yolov10NConfig, RuntimeModel::Yolov10N)),
-        ModelId::Yolov10S => Box::new(prepared!(Yolov10SConfig, RuntimeModel::Yolov10S)),
-        ModelId::Yolov10M => Box::new(prepared!(Yolov10MConfig, RuntimeModel::Yolov10M)),
-        ModelId::Yolov10B => Box::new(prepared!(Yolov10BConfig, RuntimeModel::Yolov10B)),
-        ModelId::Yolov10L => Box::new(prepared!(Yolov10LConfig, RuntimeModel::Yolov10L)),
-        ModelId::Yolov10X => Box::new(prepared!(Yolov10XConfig, RuntimeModel::Yolov10X)),
-        ModelId::Yolo11N => Box::new(prepared!(Yolo11NConfig, RuntimeModel::Yolo11N)),
-        ModelId::Yolo11S => Box::new(prepared!(Yolo11SConfig, RuntimeModel::Yolo11S)),
-        ModelId::Yolo11M => Box::new(prepared!(Yolo11MConfig, RuntimeModel::Yolo11M)),
-        ModelId::Yolo11L => Box::new(prepared!(Yolo11LConfig, RuntimeModel::Yolo11L)),
-        ModelId::Yolo11X => Box::new(prepared!(Yolo11XConfig, RuntimeModel::Yolo11X)),
+        detectors::detector_ids!() => detectors::dispatch_detector!(model_id, load_detector),
         ModelId::Yolo11NSeg => Box::new(prepared!(Yolo11SegNConfig, RuntimeModel::Yolo11SegN)),
         ModelId::Yolo11SSeg => Box::new(prepared!(Yolo11SegSConfig, RuntimeModel::Yolo11SegS)),
         ModelId::Yolo11MSeg => Box::new(prepared!(Yolo11SegMConfig, RuntimeModel::Yolo11SegM)),
@@ -1426,11 +1314,6 @@ fn run_model_loader(
         ModelId::Yolo11MCls => Box::new(prepared!(Yolo11ClsMConfig, RuntimeModel::Yolo11ClsM)),
         ModelId::Yolo11LCls => Box::new(prepared!(Yolo11ClsLConfig, RuntimeModel::Yolo11ClsL)),
         ModelId::Yolo11XCls => Box::new(prepared!(Yolo11ClsXConfig, RuntimeModel::Yolo11ClsX)),
-        ModelId::Yolov8N => Box::new(prepared!(Yolov8NConfig, RuntimeModel::Yolov8N)),
-        ModelId::Yolov8S => Box::new(prepared!(Yolov8SConfig, RuntimeModel::Yolov8S)),
-        ModelId::Yolov8M => Box::new(prepared!(Yolov8MConfig, RuntimeModel::Yolov8M)),
-        ModelId::Yolov8L => Box::new(prepared!(Yolov8LConfig, RuntimeModel::Yolov8L)),
-        ModelId::Yolov8X => Box::new(prepared!(Yolov8XConfig, RuntimeModel::Yolov8X)),
         ModelId::Yolov8NSeg => Box::new(prepared!(Yolov8SegNConfig, RuntimeModel::Yolov8SegN)),
         ModelId::Yolov8SSeg => Box::new(prepared!(Yolov8SegSConfig, RuntimeModel::Yolov8SegS)),
         ModelId::Yolov8MSeg => Box::new(prepared!(Yolov8SegMConfig, RuntimeModel::Yolov8SegM)),
@@ -1441,16 +1324,6 @@ fn run_model_loader(
         ModelId::Yolov8MCls => Box::new(prepared!(Yolov8ClsMConfig, RuntimeModel::Yolov8ClsM)),
         ModelId::Yolov8LCls => Box::new(prepared!(Yolov8ClsLConfig, RuntimeModel::Yolov8ClsL)),
         ModelId::Yolov8XCls => Box::new(prepared!(Yolov8ClsXConfig, RuntimeModel::Yolov8ClsX)),
-        ModelId::Yolo12N => Box::new(prepared!(Yolo12NConfig, RuntimeModel::Yolo12N)),
-        ModelId::Yolo12S => Box::new(prepared!(Yolo12SConfig, RuntimeModel::Yolo12S)),
-        ModelId::Yolo12M => Box::new(prepared!(Yolo12MConfig, RuntimeModel::Yolo12M)),
-        ModelId::Yolo12L => Box::new(prepared!(Yolo12LConfig, RuntimeModel::Yolo12L)),
-        ModelId::Yolo12X => Box::new(prepared!(Yolo12XConfig, RuntimeModel::Yolo12X)),
-        ModelId::Yolo26N => Box::new(prepared!(Yolo26NConfig, RuntimeModel::Yolo26N)),
-        ModelId::Yolo26S => Box::new(prepared!(Yolo26SConfig, RuntimeModel::Yolo26S)),
-        ModelId::Yolo26M => Box::new(prepared!(Yolo26MConfig, RuntimeModel::Yolo26M)),
-        ModelId::Yolo26L => Box::new(prepared!(Yolo26LConfig, RuntimeModel::Yolo26L)),
-        ModelId::Yolo26X => Box::new(prepared!(Yolo26XConfig, RuntimeModel::Yolo26X)),
         ModelId::Yolo26NSeg => Box::new(prepared!(Yolo26SegNConfig, RuntimeModel::Yolo26SegN)),
         ModelId::Yolo26SSeg => Box::new(prepared!(Yolo26SegSConfig, RuntimeModel::Yolo26SegS)),
         ModelId::Yolo26MSeg => Box::new(prepared!(Yolo26SegMConfig, RuntimeModel::Yolo26SegM)),
@@ -1524,21 +1397,6 @@ fn run_model_loader(
     #[cfg(target_arch = "wasm32")]
     let model = loader(&device)?;
     Ok(model)
-}
-
-/// Resolve the YOLOX graph constructor for a YOLOX scale identifier. Every YOLOX scale shares the
-/// same [`Yolox`] graph; the scale is baked into the depth/width parameters passed here.
-#[cfg(feature = "pretrained")]
-fn yolox_constructor(model_id: ModelId) -> fn(usize, &Device) -> Yolox {
-    match model_id {
-        ModelId::YoloxNano => Yolox::yolox_nano,
-        ModelId::YoloxTiny => Yolox::yolox_tiny,
-        ModelId::YoloxS => Yolox::yolox_s,
-        ModelId::YoloxM => Yolox::yolox_m,
-        ModelId::YoloxL => Yolox::yolox_l,
-        ModelId::YoloxX => Yolox::yolox_x,
-        _ => unreachable!("non-YOLOX models do not use the YOLOX constructor"),
-    }
 }
 
 /// Uniform end-to-end detection entry point shared by every YOLOv10/YOLO26 scale variant, so the
@@ -3239,9 +3097,12 @@ pub fn pack_weights_to_with_options(
             let device = Device::flex();
             macro_rules! pack_variant {
                 ($config:ty) => {{
-                    let mut model = <$config>::default().init(&device);
+                    pack_variant!(@init <$config>::default().init(&device));
+                }};
+                (@init $init:expr $(, $name:expr)?) => {{
+                    let mut model = $init;
                     model.load_pytorch_weights(&input)?;
-                    model.save_burnpack_weights(&output)?;
+                    model.save_burnpack_weights(&output $(, $name)?)?;
                 }};
             }
             macro_rules! pack_point {
@@ -3257,32 +3118,19 @@ pub fn pack_weights_to_with_options(
                     )?;
                 }};
             }
-            macro_rules! pack_yolox {
-                ($constructor:path) => {{
-                    let mut model = $constructor(COCO_CLASSES.len(), &device);
-                    model.load_pytorch_weights(&input)?;
-                    model.save_burnpack_weights(&output, model_id.as_str())?;
-                }};
+            macro_rules! pack_detector {
+                // All YOLOX scales share one graph type, so the writer needs its scale ID.
+                (Yolox, $projection:ident, $build:expr) => {
+                    pack_variant!(@init $build(COCO_CLASSES.len(), &device), model_id.as_str())
+                };
+                ($variant:ident, $projection:ident, $build:expr) => {
+                    pack_variant!(@init $build(COCO_CLASSES.len(), &device))
+                };
             }
             match model_id {
-                ModelId::YoloxNano => pack_yolox!(Yolox::yolox_nano),
-                ModelId::YoloxTiny => pack_yolox!(Yolox::yolox_tiny),
-                ModelId::YoloxS => pack_yolox!(Yolox::yolox_s),
-                ModelId::YoloxM => pack_yolox!(Yolox::yolox_m),
-                ModelId::YoloxL => pack_yolox!(Yolox::yolox_l),
-                ModelId::YoloxX => pack_yolox!(Yolox::yolox_x),
-                ModelId::Yolov3TinyU => pack_variant!(Yolov3TinyConfig),
-                ModelId::Yolov10N => pack_variant!(Yolov10NConfig),
-                ModelId::Yolov10S => pack_variant!(Yolov10SConfig),
-                ModelId::Yolov10M => pack_variant!(Yolov10MConfig),
-                ModelId::Yolov10B => pack_variant!(Yolov10BConfig),
-                ModelId::Yolov10L => pack_variant!(Yolov10LConfig),
-                ModelId::Yolov10X => pack_variant!(Yolov10XConfig),
-                ModelId::Yolo11N => pack_variant!(Yolo11NConfig),
-                ModelId::Yolo11S => pack_variant!(Yolo11SConfig),
-                ModelId::Yolo11M => pack_variant!(Yolo11MConfig),
-                ModelId::Yolo11L => pack_variant!(Yolo11LConfig),
-                ModelId::Yolo11X => pack_variant!(Yolo11XConfig),
+                detectors::detector_ids!() => {
+                    detectors::dispatch_detector!(model_id, pack_detector)
+                }
                 ModelId::Yolo11NSeg => pack_variant!(Yolo11SegNConfig),
                 ModelId::Yolo11SSeg => pack_variant!(Yolo11SegSConfig),
                 ModelId::Yolo11MSeg => pack_variant!(Yolo11SegMConfig),
@@ -3293,11 +3141,6 @@ pub fn pack_weights_to_with_options(
                 ModelId::Yolo11MCls => pack_variant!(Yolo11ClsMConfig),
                 ModelId::Yolo11LCls => pack_variant!(Yolo11ClsLConfig),
                 ModelId::Yolo11XCls => pack_variant!(Yolo11ClsXConfig),
-                ModelId::Yolov8N => pack_variant!(Yolov8NConfig),
-                ModelId::Yolov8S => pack_variant!(Yolov8SConfig),
-                ModelId::Yolov8M => pack_variant!(Yolov8MConfig),
-                ModelId::Yolov8L => pack_variant!(Yolov8LConfig),
-                ModelId::Yolov8X => pack_variant!(Yolov8XConfig),
                 ModelId::Yolov8NSeg => pack_variant!(Yolov8SegNConfig),
                 ModelId::Yolov8SSeg => pack_variant!(Yolov8SegSConfig),
                 ModelId::Yolov8MSeg => pack_variant!(Yolov8SegMConfig),
@@ -3308,16 +3151,6 @@ pub fn pack_weights_to_with_options(
                 ModelId::Yolov8MCls => pack_variant!(Yolov8ClsMConfig),
                 ModelId::Yolov8LCls => pack_variant!(Yolov8ClsLConfig),
                 ModelId::Yolov8XCls => pack_variant!(Yolov8ClsXConfig),
-                ModelId::Yolo12N => pack_variant!(Yolo12NConfig),
-                ModelId::Yolo12S => pack_variant!(Yolo12SConfig),
-                ModelId::Yolo12M => pack_variant!(Yolo12MConfig),
-                ModelId::Yolo12L => pack_variant!(Yolo12LConfig),
-                ModelId::Yolo12X => pack_variant!(Yolo12XConfig),
-                ModelId::Yolo26N => pack_variant!(Yolo26NConfig),
-                ModelId::Yolo26S => pack_variant!(Yolo26SConfig),
-                ModelId::Yolo26M => pack_variant!(Yolo26MConfig),
-                ModelId::Yolo26L => pack_variant!(Yolo26LConfig),
-                ModelId::Yolo26X => pack_variant!(Yolo26XConfig),
                 ModelId::Yolo26NSeg => pack_variant!(Yolo26SegNConfig),
                 ModelId::Yolo26SSeg => pack_variant!(Yolo26SegSConfig),
                 ModelId::Yolo26MSeg => pack_variant!(Yolo26SegMConfig),

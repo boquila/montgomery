@@ -19,7 +19,7 @@ Native object detection, instance segmentation, semantic segmentation, depth est
 
 ---
 
-Montgomery is an experimental Rust computer-vision stack:
+Montgomery is a Rust library and CLI for computer vision.
 
 - Computer vision inference on CPU or GPU
 - WGPU training with validation, resumable checkpoints, and ready-to-use exports
@@ -42,7 +42,7 @@ Normal inference needs no Python, PyTorch, or ONNX Runtime.
 | YOLO12 | `n, s, m, l, x` | Detect |
 | YOLO26 | `n, s, m, l, x` | Detect, segment, semantic, depth, classify, point detection |
 | DINOv3 | `S, S+, B, L, H+, 7B` / `T, S, B, L` | Embeddings, point detection |
-| EfficientNetV2 | `s, m, l` | Classify |
+| EfficientNetV2 | `s, m, l`, `speciesnet-crop`, `speciesnet-full` | Classify |
 
 ## Rust API
 
@@ -110,7 +110,7 @@ Find the best and latest Burnpacks in `exports/` and their resumable checkpoints
 ## Data-free classifier distillation
 
 With `--features training`, any supported classifier can teach any other classifier on WGPU.
-This experimental example runs two small batches to check the workflow.
+This example runs two small batches to check the workflow.
 
 ```console
 montgomery distill --teacher efficientnetv2-s.bpk --student yolov8n-cls --iterations 2 --batch 4 --inversion-steps 10 --output student.bpk
