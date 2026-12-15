@@ -1,0 +1,320 @@
+//! Data-free classifier distillation (Yin et al., CVPR 2020, sections 3.2 and 3.3).
+use super::*;
+use burn::{
+    module::Param,
+    optim::{AdamConfig, GradientsParams},
+    tensor::{Distribution, Int, activation::log_softmax},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum Method {
+    Noise,
+    Inversion,
+    #[value(alias = "adaptive-inversion")]
+    Adi,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Distill {
+    /// Frozen classification Burnpack.
+    #[arg(long)]
+    pub teacher: PathBuf,
+    /// Classifier architecture to initialize from scratch.
+    #[arg(long)]
+    pub student: ModelId,
+    /// New inference Burnpack (defaults to the student architecture name).
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "adi")]
+    pub method: Method,
+    /// Number of synthetic batches and student updates.
+    #[arg(long, alias = "steps")]
+    pub iterations: usize,
+    /// Pixel optimization steps per synthetic batch.
+    #[arg(long, default_value_t = 100)]
+    pub inversion_steps: usize,
+    #[arg(long, default_value_t = 8)]
+    pub batch: usize,
+    /// Shared square RGB input size (defaults to the student size).
+    #[arg(long)]
+    pub imgsz: Option<usize>,
+    #[arg(long, default_value_t = 0.001)]
+    pub learning_rate: f64,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
+impl Distill {
+    pub fn run(self) -> crate::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || self.run_inner())?
+            .join()
+            .map_err(|_| "distillation worker panicked")?
+    }
+
+    fn run_inner(self) -> crate::Result<()> {
+        let metadata = crate::Predictor::model_metadata(&self.teacher)?;
+        let id = metadata.model_id.unwrap();
+        if [id, self.student]
+            .iter()
+            .any(|id| id.task() != crate::ModelTask::Classification)
+        {
+            return Err("distill requires a classification teacher and student".into());
+        }
+        let names = metadata
+            .class_names
+            .unwrap_or_else(|| crate::catalog_class_names(id));
+        let size = self
+            .imgsz
+            .unwrap_or_else(|| self.student.default_input_size());
+        let spec = ModelSpec::new(self.student, names, Some([size; 2]))?;
+        let classes = spec.num_classes;
+        if classes < 2
+            || size < 32
+            || self.batch < 2
+            || self.iterations == 0
+            || (self.method != Method::Noise && self.inversion_steps == 0)
+            || !self.learning_rate.is_finite()
+            || self.learning_rate <= 0.0
+        {
+            return Err("distill requires at least two classes, imgsz >= 32, batch >= 2, positive step counts and a finite positive learning rate".into());
+        }
+        let output = self
+            .output
+            .clone()
+            .unwrap_or_else(|| self.student.artifact_filename().into());
+        crate::require_burnpack_path(&output)?;
+        if output.try_exists()? {
+            return Err(format!("refusing to overwrite {}", output.display()).into());
+        }
+        let (device, adapter) = crate::default_wgpu_device();
+        let device = device.autodiff();
+        device.seed(self.seed);
+        eprintln!(
+            "{id} -> {} ({classes} classes, {size}px, {adapter})",
+            self.student
+        );
+        macro_rules! load {
+            ($config:expr) => {{
+                let model = $config.init_with_classes(classes, &device);
+                let store = burn_store::BurnpackStore::from_file(&self.teacher);
+                Box::new(crate::load_burnpack(model, store)?.freeze())
+                    as Box<dyn ClassificationForward>
+            }};
+        }
+        let teacher = dispatch_classifier!(id, load);
+        macro_rules! train {
+            ($config:expr) => {{
+                let model = $config.init_with_classes(classes, &device);
+                let student = self.fit(&*teacher, model, &spec, &device)?;
+                save_training_artifact(&student.valid(), &spec, &output)
+            }};
+        }
+        dispatch_classifier!(self.student, train)?;
+        eprintln!("Saved {}", output.display());
+        Ok(())
+    }
+
+    fn fit<M: Module + ClassificationForward>(
+        &self,
+        teacher: &dyn ClassificationForward,
+        mut student: M,
+        spec: &ModelSpec,
+        device: &Device,
+    ) -> crate::Result<M> {
+        let mut optimizer = AdamConfig::new().init();
+        let [h, w] = spec.input_size;
+        for i in 1..=self.iterations {
+            let noise = Tensor::random(
+                [self.batch, 3, h, w],
+                Distribution::Normal(0.5, 0.25),
+                device,
+            )
+            .clamp(0., 1.);
+            let images = if self.method == Method::Noise {
+                noise
+            } else {
+                // Both networks remain differentiable w.r.t. pixels, with dropout and BN updates off.
+                // valid() materializes lazy parameters and syncs running stats. Freezing
+                // a plain clone could also freeze the original lazy initializer.
+                let frozen = (self.method == Method::Adi).then(|| student.valid().train().freeze());
+                let labels = Tensor::random(
+                    [self.batch],
+                    Distribution::Uniform(0., spec.num_classes as f64),
+                    device,
+                );
+                invert(
+                    noise,
+                    labels,
+                    teacher,
+                    frozen.as_ref().map(|m| m as &dyn ClassificationForward),
+                    self.inversion_steps,
+                )?
+            };
+            let target = teacher.classification_logits(images.clone()).detach();
+            let loss = distillation_loss(target, student.classification_logits(images));
+            let value = loss.clone().try_into_scalar::<f32>()?;
+            if !value.is_finite() {
+                return Err(format!("non-finite distillation loss at step {i}").into());
+            }
+            let grads = GradientsParams::from_grads(loss.backward(), &student);
+            student = optimizer.step(self.learning_rate, student, grads);
+            eprintln!("{i}/{} KL {value:.5}", self.iterations);
+        }
+        Ok(student)
+    }
+}
+
+fn invert(
+    noise: Tensor<4>,
+    labels: Tensor<1, Int>,
+    teacher: &dyn ClassificationForward,
+    student: Option<&dyn ClassificationForward>,
+    steps: usize,
+) -> crate::Result<Tensor<4>> {
+    let mut pixels = Param::from_tensor(noise);
+    let mut adam = AdamConfig::new().init();
+    let ce = burn::nn::loss::CrossEntropyLossConfig::new().init(&labels.device());
+    for _ in 0..steps {
+        let x = pixels.val();
+        let (logits, features) = crate::models::inversion::with_feature_loss(|| {
+            teacher.classification_logits(x.clone())
+        });
+        let mut loss = ce.forward(logits.clone(), labels.clone())
+            + features * 0.01
+            + smoothness(x.clone()) * 0.1;
+        if let Some(student) = student {
+            // Maximize disagreement only during synthesis (ADI eq. 8, constant omitted).
+            loss = loss - js_divergence(logits, student.classification_logits(x)) * 0.2;
+        }
+        let grads = GradientsParams::from_grads(loss.backward(), &pixels);
+        if grads.is_empty() {
+            return Err("inversion did not produce pixel gradients".into());
+        }
+        pixels = adam
+            .step(0.01, pixels, grads)
+            .map(|x| x.clamp(0., 1.).detach().require_grad());
+    }
+    Ok(pixels.val().set_require_grad(false))
+}
+
+fn smoothness(x: Tensor<4>) -> Tensor<1> {
+    let diff = |axis: usize| {
+        let n = x.dims()[axis] - 1;
+        (x.clone().narrow(axis, 0, n) - x.clone().narrow(axis, 1, n))
+            .square()
+            .mean()
+    };
+    diff(2) + diff(3)
+}
+
+fn kl(log_p: Tensor<2>, log_q: Tensor<2>) -> Tensor<1> {
+    (log_p.clone().exp() * (log_p - log_q)).sum_dim(1).mean()
+}
+
+fn js_divergence(teacher: Tensor<2>, student: Tensor<2>) -> Tensor<1> {
+    let p = log_softmax(teacher, 1);
+    let q = log_softmax(student, 1);
+    let m = ((p.clone().exp() + q.clone().exp()) * 0.5)
+        .clamp_min(1e-30)
+        .log();
+    (kl(p, m.clone()) + kl(q, m)) * 0.5
+}
+
+fn distillation_loss(teacher: Tensor<2>, student: Tensor<2>) -> Tensor<1> {
+    const T: f32 = 3.;
+    kl(log_softmax(teacher / T, 1), log_softmax(student / T, 1)) * (T * T)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disagreement_is_bounded_and_distillation_moves_towards_teacher() {
+        let d = Device::flex().autodiff();
+        let p = Tensor::from_floats([[1000., -1000.]], &d);
+        let q = -p.clone();
+        let js = js_divergence(p.clone(), q).into_scalar::<f32>();
+        assert!((js - std::f32::consts::LN_2).abs() < 1e-6);
+        assert!(
+            js_divergence(p.clone(), p.clone())
+                .into_scalar::<f32>()
+                .abs()
+                < 1e-6
+        );
+        let student = Tensor::zeros([1, 2], &d).require_grad();
+        let loss = distillation_loss(p, student.clone());
+        let grad = student.grad(&loss.backward()).unwrap().into_data();
+        let g = grad.as_slice::<f32>().unwrap();
+        assert!(g[0] < 0. && g[1] > 0.);
+    }
+
+    #[test]
+    fn adi_trains_a_fresh_cross_family_student() {
+        let d = Device::flex().autodiff();
+        let teacher = Yolov8ClsNConfig.init_with_classes(3, &d).freeze();
+        let student = Yolo11ClsNConfig.init_with_classes(3, &d);
+        let spec = ModelSpec::new(
+            ModelId::Yolo11NCls,
+            vec!["z".into(), "x".into(), "y".into()],
+            Some([32; 2]),
+        )
+        .unwrap();
+        let request = Distill {
+            teacher: PathBuf::new(),
+            student: spec.architecture,
+            output: None,
+            method: Method::Adi,
+            iterations: 2,
+            inversion_steps: 1,
+            batch: 2,
+            imgsz: Some(32),
+            learning_rate: 0.001,
+            seed: 42,
+        };
+        let trained = request.fit(&teacher, student, &spec, &d).unwrap();
+        let x = Tensor::zeros([1, 3, 32, 32], &Device::flex());
+        assert!(
+            trained
+                .valid()
+                .forward_train(x)
+                .into_data()
+                .iter::<f32>()
+                .all(f32::is_finite)
+        );
+    }
+
+    #[test]
+    fn adi_updates_pixels_without_changing_either_frozen_classifier() {
+        let d = Device::flex().autodiff();
+        let teacher = Yolov8ClsNConfig.init_with_classes(3, &d).freeze();
+        let student = Yolo26ClsNConfig.init_with_classes(3, &d).freeze();
+        let x = Tensor::random([2, 3, 32, 32], Distribution::Default, &d);
+        let logits = || {
+            [
+                teacher.forward_train(x.clone()).into_data(),
+                student.forward_train(x.clone()).into_data(),
+            ]
+        };
+        let before = logits();
+        let images = invert(
+            x.clone(),
+            Tensor::from_ints([0, 2], &d),
+            &teacher,
+            Some(&student),
+            2,
+        )
+        .unwrap();
+        assert!(!images.is_require_grad());
+        assert_ne!(images.to_data(), x.to_data());
+        assert!(
+            images
+                .into_data()
+                .iter::<f32>()
+                .all(|v| (0.0..=1.0).contains(&v))
+        );
+        assert_eq!(logits(), before);
+    }
+}

@@ -81,6 +81,9 @@ enum Command {
     /// Train a model with the native Burn/WGPU trainer.
     #[cfg(feature = "training")]
     Train(TrainArgs),
+    /// Distill a classifier from synthetic tensors on WGPU, without a dataset.
+    #[cfg(feature = "training")]
+    Distill(montgomery::training::runtime::distill::Distill),
     /// Validate a Burnpack model and dataset, or inspect a resumable training checkpoint.
     #[cfg(feature = "training")]
     Val(ValArgs),
@@ -731,6 +734,8 @@ fn main() -> montgomery::Result<ExitCode> {
         }
         #[cfg(feature = "onnx")]
         Command::Export(args) => export_command(args),
+        #[cfg(feature = "training")]
+        Command::Distill(args) => args.run(),
         #[cfg(feature = "training")]
         Command::Train(args) => {
             let initialization = match (args.architecture, args.model, args.resume) {

@@ -154,6 +154,8 @@ macro_rules! select_predictions {
 
 mod conv;
 pub(crate) mod decode;
+#[cfg(feature = "training")]
+pub(crate) mod inversion;
 pub mod point;
 pub use decode::FeatureLevelLayout;
 mod resample;

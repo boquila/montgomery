@@ -163,6 +163,10 @@ impl Conv {
             #[cfg(not(all(feature = "pretrained", feature = "gpu")))]
             return prepared_silu(x);
         }
+        #[cfg(feature = "training")]
+        if !self.bn.training.is_enabled() && x.device().is_autodiff() {
+            super::inversion::observe(&self.bn, &x);
+        }
         if self.act {
             batch_norm_silu(&self.bn, x)
         } else {
