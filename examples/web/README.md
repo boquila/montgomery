@@ -3,7 +3,7 @@
 Rust, egui, and Trunk. All inference runs locally in the browser with Burn's Flex CPU backend;
 images never leave the browser. The same app also builds natively.
 
-The selector offers all five experimental YOLO26 nano tasks supported by Montgomery:
+The demo offers five YOLO26 nano tasks.
 
 | Task | Model | Result |
 | --- | --- | --- |

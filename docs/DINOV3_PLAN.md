@@ -1,6 +1,6 @@
 # DINOv3
 
-DINOv3 is an experimental Montgomery family with two tasks. An encoder Burnpack produces image and spatial embeddings. Training that Burnpack on a point dataset adds Montgomery's class-agnostic point decoder. The encoder architecture and point heatmap stride are independent choices.
+A DINOv3 encoder Burnpack produces image and spatial embeddings. Training that Burnpack on a point dataset adds Montgomery's class-agnostic point decoder. The encoder architecture and point heatmap stride are independent choices.
 
 ## Choose a backbone
 

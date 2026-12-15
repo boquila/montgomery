@@ -99,12 +99,13 @@ existing templates. Hard rules:
 ## 4. Wire into the crate
 
 - `src/models/mod.rs`: add the module.
-- `src/lib.rs`:
-  - `ModelId` variant + `as_str` + `FromStr` aliases + unknown-model error text;
-  - `RuntimeModel` variant;
-  - `.bpk`-only `from_checkpoint` arm inside a 64 MB-stack worker thread;
-  - the model preprocessing profile and appropriate shared runtime dispatch trait;
-  - `pack_weights` arm.
+- In `src/lib.rs`, add the `ModelId` variant, canonical name, and aliases to `model_catalog!`.
+  Preserve the order of existing variants for binary checkpoint compatibility. Update the
+  unknown-model message, preprocessing profile, `RuntimeModel`, and task dispatch.
+- For object detection, register each scale in `src/detectors.rs` with its runtime variant,
+  class projection for fine-tuning, and constructor. This supplies the same graph to the
+  loader, weight packer, trainer, validator, and checkpoint exporter.
+- For other tasks, extend the existing task's loader and weight packer in `src/lib.rs`.
 - `tests/integration.rs`: the `ModelId::ALL` count and the model-name, input-size, and
   packer-extension checks that run over it.
 - `src/main.rs`: keep `--architecture` for catalog identifiers and `--model` for `.bpk` paths.

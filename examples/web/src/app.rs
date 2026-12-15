@@ -332,13 +332,7 @@ impl eframe::App for DemoApp {
                             ui.selectable_value(&mut self.selected_model, index, model.label);
                         }
                     });
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} · experimental",
-                        MODELS[self.selected_model].id
-                    ))
-                    .weak(),
-                );
+                ui.weak(MODELS[self.selected_model].id.as_str());
                 ui.add(
                     egui::Hyperlink::from_label_and_url("GitHub", GITHUB_URL).open_in_new_tab(true),
                 )

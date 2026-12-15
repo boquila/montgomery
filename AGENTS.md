@@ -19,14 +19,10 @@ math explicit where the architecture or checkpoint requires it.
 
 ## Repository map
 
-- `src/models/yolox/`: stable YOLOX nano/tiny/s/m/l/x implementation and tensor-state import.
-- `src/models/yolov3_tiny/`, `yolov8/`, `yolov10/`, `yolo11/`, `yolo12/`, `yolo26/`:
-  experimental Ultralytics-family graphs and native Burnpack loaders.
-- YOLOv8, YOLO11, and YOLO26 also provide `-seg` variants; YOLOv8, YOLO11, and YOLO26 provide
-  `-cls` variants. YOLO26 additionally provides inference-only `-sem` semantic-segmentation
-  variants (dense class maps, no boxes; see `src/models/yolo26/semantic.rs`) and `-depth`
-  monocular depth-estimation variants (dense meters, no boxes; see `src/models/yolo26/depth.rs`).
-- `src/models/efficientnetv2/`: experimental TorchVision S/M/L classifiers and SpeciesNet crop/whole-image M graphs. The converter embeds ordered labels and checkpoint provenance.
+- `src/models/`: model graphs, checkpoint import, and native Burnpack loaders by architecture.
+  See [Supported models](README.md#supported-models) for families, scales, and tasks.
+- `src/detectors.rs`: detector constructors shared by inference, packing, training, validation,
+  and checkpoint export.
 - `src/data/letterbox.rs`: inference preprocessing and reversible source-image geometry.
 - `src/data/augmentation/`: feature-gated, traceable detect/segment/classify augmentation pinned
   to Ultralytics `v8.4.117-2-g461196cf0`. Parity lives in the `augmentation` module of
@@ -38,25 +34,17 @@ math explicit where the architecture or checkpoint requires it.
   defined by `tools/pyproject.toml`, `tools/uv.lock`, and `tools/.python-version`.
 
 Keep graph code independent of CLI, filesystems, rendering, and image decoding. Keep `ModelId`, CLI
-names, loaders, and documentation synchronized. Preserve the stable/experimental distinction in
-user-facing text. Add new tasks to the existing model family and use its task dispatch. In the
-README, append only the task name to that family's existing Tasks cell.
+names, loaders, and documentation synchronized. Describe models by architecture, scale, and task.
+Add new tasks to the existing model family and use its task dispatch. In the README, append only
+the task name to that family's existing Tasks cell.
 
 ## Common workflows
 
-Run Python tools from the repository root with the tools project selected:
+Run Python tools from the repository root with the tools project selected. Convert the upstream
+checkpoint to a tensor state, pack it into a native Burnpack, then run inference.
 
 ```console
 uv run --project tools tools/export_checkpoint_state.py target/yolo26n.pt target/yolo26n-state.pt
-```
-
-Stable YOLOX and Ultralytics-family models both run from native Burnpacks:
-
-```console
-uv run --project tools tools/export_checkpoint_state.py target/yolox_nano.pth target/yolox-nano-state.pt
-montgomery pack-weights --architecture yolox-nano --state target/yolox-nano-state.pt
-montgomery predict --model yolox-nano.bpk --source docs/dog_bike_man.jpg
-
 montgomery pack-weights --architecture yolo26n --state target/yolo26n-state.pt
 montgomery predict --model yolo26n.bpk --source docs/dog_bike_man.jpg
 ```
@@ -166,8 +154,9 @@ rescaling. Golden tensor tests are the authority for these quirks.
   traces, not equal seed values.
 - Training is opt-in through `--features training` and WGPU-only; inference graphs and prediction
   output must remain unchanged.
-- Losses consume raw logits. YOLOX uses objectness; modern heads use TAL. YOLOv10/YOLO26 training
-  retains one-to-many plus detached-feature one-to-one branches; YOLO26 remains DFL-free.
+- Losses consume raw logits. YOLOX uses SimOTA and objectness. Other box detectors use TAL.
+  YOLOv10 and YOLO26 train one-to-many and detached-feature one-to-one branches.
+  YOLO26 remains DFL-free.
 - Assignment may synchronize detached values to the host, but loss totals must remain connected to
   the model graph and empty batches must stay finite.
 - Resume checkpoints are full precision and include model, optimizer, EMA, schedules, progress,

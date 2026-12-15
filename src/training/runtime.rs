@@ -20,30 +20,22 @@ use crate::{
         AugSample, AugmentationError, AugmentationPipeline, ByteImage, ClassificationPipeline,
         ColorOrder, FormattedDetectionSample, SeedKey,
     },
+    detectors::{detector_ids, dispatch_detector},
     models::{
         yolo11::{
             Yolo11ClsLConfig, Yolo11ClsMConfig, Yolo11ClsNConfig, Yolo11ClsSConfig,
             Yolo11ClsXConfig,
         },
-        yolo12::{Yolo12LConfig, Yolo12MConfig, Yolo12NConfig, Yolo12SConfig, Yolo12XConfig},
         yolo26::{
             Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig,
-            Yolo26ClsXConfig, Yolo26LConfig, Yolo26LPointConfig, Yolo26MConfig, Yolo26MPointConfig,
-            Yolo26NConfig, Yolo26NPointConfig, Yolo26SConfig, Yolo26SPointConfig, Yolo26XConfig,
-            Yolo26XPointConfig,
+            Yolo26ClsXConfig, Yolo26LPointConfig, Yolo26MPointConfig, Yolo26NPointConfig,
+            Yolo26SPointConfig, Yolo26XPointConfig,
         },
-        yolov3_tiny::Yolov3TinyConfig,
         yolov8::{
             Yolov8ClsLConfig, Yolov8ClsMConfig, Yolov8ClsNConfig, Yolov8ClsSConfig,
-            Yolov8ClsXConfig, Yolov8LConfig, Yolov8MConfig, Yolov8NConfig, Yolov8SConfig,
-            Yolov8SegLConfig, Yolov8SegMConfig, Yolov8SegNConfig, Yolov8SegSConfig,
-            Yolov8SegXConfig, Yolov8XConfig,
+            Yolov8ClsXConfig, Yolov8SegLConfig, Yolov8SegMConfig, Yolov8SegNConfig,
+            Yolov8SegSConfig, Yolov8SegXConfig,
         },
-        yolov10::{
-            Yolov10BConfig, Yolov10LConfig, Yolov10MConfig, Yolov10NConfig, Yolov10SConfig,
-            Yolov10XConfig,
-        },
-        yolox::Yolox,
     },
     training::{
         ModelSpec, Trainer,
@@ -1601,8 +1593,13 @@ fn train_inner(
         }};
     }
     macro_rules! run_detect {
-        ($build:expr, $projection:expr) => {{
-            let model = initialize_training_model($build, class_names, pretrained, $projection)?;
+        ($variant:ident, $projection:ident, $build:expr) => {{
+            let model = initialize_training_model(
+                |nc| $build(nc, &device),
+                class_names,
+                pretrained,
+                ReplacedProjection::$projection,
+            )?;
             let loader = VisionSampleLoader::new(
                 &dataset,
                 &dataset.train_images,
@@ -1765,123 +1762,7 @@ fn train_inner(
         ModelId::Yolo26LPoint => run_point!(Yolo26LPointConfig),
         ModelId::Yolo26XPoint => run_point!(Yolo26XPointConfig),
         classifier_ids!() => dispatch_classifier!(model_id, run),
-        ModelId::YoloxNano
-        | ModelId::YoloxTiny
-        | ModelId::YoloxS
-        | ModelId::YoloxM
-        | ModelId::YoloxL
-        | ModelId::YoloxX => {
-            let build = crate::yolox_constructor(model_id);
-            run_detect!(|nc| build(nc, &device), ReplacedProjection::Yolox)
-        }
-        ModelId::Yolov3TinyU => run_detect!(
-            |nc| Yolov3TinyConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Yolov3
-        ),
-        ModelId::Yolov10N => run_detect!(
-            |nc| Yolov10NConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov10S => run_detect!(
-            |nc| Yolov10SConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov10M => run_detect!(
-            |nc| Yolov10MConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov10B => run_detect!(
-            |nc| Yolov10BConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov10L => run_detect!(
-            |nc| Yolov10LConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov10X => run_detect!(
-            |nc| Yolov10XConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11N => run_detect!(
-            |nc| crate::models::yolo11::Yolo11NConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11S => run_detect!(
-            |nc| crate::models::yolo11::Yolo11SConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11M => run_detect!(
-            |nc| crate::models::yolo11::Yolo11MConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11L => run_detect!(
-            |nc| crate::models::yolo11::Yolo11LConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11X => run_detect!(
-            |nc| crate::models::yolo11::Yolo11XConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo26N => run_detect!(
-            |nc| Yolo26NConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo26S => run_detect!(
-            |nc| Yolo26SConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo26M => run_detect!(
-            |nc| Yolo26MConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo26L => run_detect!(
-            |nc| Yolo26LConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo26X => run_detect!(
-            |nc| Yolo26XConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8N => run_detect!(
-            |nc| Yolov8NConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8S => run_detect!(
-            |nc| Yolov8SConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8M => run_detect!(
-            |nc| Yolov8MConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8L => run_detect!(
-            |nc| Yolov8LConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8X => run_detect!(
-            |nc| Yolov8XConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo12N => run_detect!(
-            |nc| Yolo12NConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo12S => run_detect!(
-            |nc| Yolo12SConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo12M => run_detect!(
-            |nc| Yolo12MConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo12L => run_detect!(
-            |nc| Yolo12LConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo12X => run_detect!(
-            |nc| Yolo12XConfig.init_with_classes(nc, &device),
-            ReplacedProjection::Detector
-        ),
+        detector_ids!() => dispatch_detector!(model_id, run_detect),
         ModelId::Yolo11NSeg => run_segment!(
             crate::models::yolo11::Yolo11SegNConfig,
             ReplacedProjection::Detector
@@ -2736,8 +2617,8 @@ fn validate_resolved(
     if config.model.task == crate::training::TaskKind::Detect {
         let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
         macro_rules! run_detect {
-            ($model:expr) => {{
-                let model = load_validation_model($model, weights, &device)?;
+            ($variant:ident, $projection:ident, $build:expr) => {{
+                let model = load_validation_model($build(classes, &device), weights, &device)?;
                 validate_detection_loaded(
                     model,
                     batches,
@@ -2746,66 +2627,7 @@ fn validate_resolved(
                 )
             }};
         }
-        return match config.model.architecture {
-            ModelId::YoloxNano => run_detect!(Yolox::yolox_nano(classes, &device)),
-            ModelId::YoloxTiny => run_detect!(Yolox::yolox_tiny(classes, &device)),
-            ModelId::YoloxS => run_detect!(Yolox::yolox_s(classes, &device)),
-            ModelId::YoloxM => run_detect!(Yolox::yolox_m(classes, &device)),
-            ModelId::YoloxL => run_detect!(Yolox::yolox_l(classes, &device)),
-            ModelId::YoloxX => run_detect!(Yolox::yolox_x(classes, &device)),
-            ModelId::Yolov3TinyU => {
-                run_detect!(Yolov3TinyConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov10N => {
-                run_detect!(Yolov10NConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov10S => {
-                run_detect!(Yolov10SConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov10M => {
-                run_detect!(Yolov10MConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov10B => {
-                run_detect!(Yolov10BConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov10L => {
-                run_detect!(Yolov10LConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov10X => {
-                run_detect!(Yolov10XConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolo11N => run_detect!(
-                crate::models::yolo11::Yolo11NConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11S => run_detect!(
-                crate::models::yolo11::Yolo11SConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11M => run_detect!(
-                crate::models::yolo11::Yolo11MConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11L => run_detect!(
-                crate::models::yolo11::Yolo11LConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11X => run_detect!(
-                crate::models::yolo11::Yolo11XConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo26N => run_detect!(Yolo26NConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo26S => run_detect!(Yolo26SConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo26M => run_detect!(Yolo26MConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo26L => run_detect!(Yolo26LConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo26X => run_detect!(Yolo26XConfig.init_with_classes(classes, &device)),
-            ModelId::Yolov8N => run_detect!(Yolov8NConfig.init_with_classes(classes, &device)),
-            ModelId::Yolov8S => run_detect!(Yolov8SConfig.init_with_classes(classes, &device)),
-            ModelId::Yolov8M => run_detect!(Yolov8MConfig.init_with_classes(classes, &device)),
-            ModelId::Yolov8L => run_detect!(Yolov8LConfig.init_with_classes(classes, &device)),
-            ModelId::Yolov8X => run_detect!(Yolov8XConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo12N => run_detect!(Yolo12NConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo12S => run_detect!(Yolo12SConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo12M => run_detect!(Yolo12MConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo12L => run_detect!(Yolo12LConfig.init_with_classes(classes, &device)),
-            ModelId::Yolo12X => run_detect!(Yolo12XConfig.init_with_classes(classes, &device)),
-            _ => Err("model is not a supported detector".into()),
-        };
+        return dispatch_detector!(config.model.architecture, run_detect);
     }
     if config.model.task == crate::training::TaskKind::Segment {
         let batches = SegmentationBatchSource::new(
@@ -3364,86 +3186,58 @@ fn export_inner(
             Ok(output)
         }};
     }
-    let exported: Result<PathBuf, Box<dyn Error + Send + Sync>> =
-        match manifest.config.model.architecture {
-            ModelId::YoloxNano => save_model!(Yolox::yolox_nano(classes, &device)),
-            ModelId::YoloxTiny => save_model!(Yolox::yolox_tiny(classes, &device)),
-            ModelId::YoloxS => save_model!(Yolox::yolox_s(classes, &device)),
-            ModelId::YoloxM => save_model!(Yolox::yolox_m(classes, &device)),
-            ModelId::YoloxL => save_model!(Yolox::yolox_l(classes, &device)),
-            ModelId::YoloxX => save_model!(Yolox::yolox_x(classes, &device)),
-            ModelId::Yolov3TinyU => save!(Yolov3TinyConfig),
-            ModelId::Yolov10N => save!(Yolov10NConfig),
-            ModelId::Yolov10S => save!(Yolov10SConfig),
-            ModelId::Yolov10M => save!(Yolov10MConfig),
-            ModelId::Yolov10B => save!(Yolov10BConfig),
-            ModelId::Yolov10L => save!(Yolov10LConfig),
-            ModelId::Yolov10X => save!(Yolov10XConfig),
-            ModelId::Yolo11N => save!(crate::models::yolo11::Yolo11NConfig),
-            ModelId::Yolo11S => save!(crate::models::yolo11::Yolo11SConfig),
-            ModelId::Yolo11M => save!(crate::models::yolo11::Yolo11MConfig),
-            ModelId::Yolo11L => save!(crate::models::yolo11::Yolo11LConfig),
-            ModelId::Yolo11X => save!(crate::models::yolo11::Yolo11XConfig),
-            ModelId::Yolo11NSeg => save!(crate::models::yolo11::Yolo11SegNConfig),
-            ModelId::Yolo11SSeg => save!(crate::models::yolo11::Yolo11SegSConfig),
-            ModelId::Yolo11MSeg => save!(crate::models::yolo11::Yolo11SegMConfig),
-            ModelId::Yolo11LSeg => save!(crate::models::yolo11::Yolo11SegLConfig),
-            ModelId::Yolo11XSeg => save!(crate::models::yolo11::Yolo11SegXConfig),
-            classifier_ids!() => dispatch_classifier!(manifest.config.model.architecture, save),
-            ModelId::Yolov8N => save!(Yolov8NConfig),
-            ModelId::Yolov8S => save!(Yolov8SConfig),
-            ModelId::Yolov8M => save!(Yolov8MConfig),
-            ModelId::Yolov8L => save!(Yolov8LConfig),
-            ModelId::Yolov8X => save!(Yolov8XConfig),
-            ModelId::Yolov8NSeg => save!(Yolov8SegNConfig),
-            ModelId::Yolov8SSeg => save!(Yolov8SegSConfig),
-            ModelId::Yolov8MSeg => save!(Yolov8SegMConfig),
-            ModelId::Yolov8LSeg => save!(Yolov8SegLConfig),
-            ModelId::Yolov8XSeg => save!(Yolov8SegXConfig),
-            ModelId::Yolo12N => save!(Yolo12NConfig),
-            ModelId::Yolo12S => save!(Yolo12SConfig),
-            ModelId::Yolo12M => save!(Yolo12MConfig),
-            ModelId::Yolo12L => save!(Yolo12LConfig),
-            ModelId::Yolo12X => save!(Yolo12XConfig),
-            ModelId::DinoEmbeddings(_) => Err("DINOv3 embeddings are inference-only".into()),
-            ModelId::DinoPoints(scale) => {
-                save!(point crate::models::dinov3::DinoPointConfig(scale))
-            }
-            ModelId::Yolo26NPoint => save!(point Yolo26NPointConfig),
-            ModelId::Yolo26SPoint => save!(point Yolo26SPointConfig),
-            ModelId::Yolo26MPoint => save!(point Yolo26MPointConfig),
-            ModelId::Yolo26LPoint => save!(point Yolo26LPointConfig),
-            ModelId::Yolo26XPoint => save!(point Yolo26XPointConfig),
-            ModelId::Yolo26N => save!(Yolo26NConfig),
-            ModelId::Yolo26S => save!(Yolo26SConfig),
-            ModelId::Yolo26M => save!(Yolo26MConfig),
-            ModelId::Yolo26L => save!(Yolo26LConfig),
-            ModelId::Yolo26X => save!(Yolo26XConfig),
-            ModelId::Yolo26NSeg => save!(crate::models::yolo26::Yolo26SegNConfig),
-            ModelId::Yolo26SSeg => save!(crate::models::yolo26::Yolo26SegSConfig),
-            ModelId::Yolo26MSeg => save!(crate::models::yolo26::Yolo26SegMConfig),
-            ModelId::Yolo26LSeg => save!(crate::models::yolo26::Yolo26SegLConfig),
-            ModelId::Yolo26XSeg => save!(crate::models::yolo26::Yolo26SegXConfig),
-            // Unreachable: semantic checkpoints can never exist because native training
-            // rejects semantic models. Kept explicit so the match fails closed.
-            ModelId::Yolo26NSem
-            | ModelId::Yolo26SSem
-            | ModelId::Yolo26MSem
-            | ModelId::Yolo26LSem
-            | ModelId::Yolo26XSem => Err(
-                "semantic segmentation models are inference-only; native training is not supported"
-                    .into(),
-            ),
-            // Unreachable for the same reason: depth estimation is inference-only.
-            ModelId::Yolo26NDepth
-            | ModelId::Yolo26SDepth
-            | ModelId::Yolo26MDepth
-            | ModelId::Yolo26LDepth
-            | ModelId::Yolo26XDepth => Err(
-                "depth estimation models are inference-only; native training is not supported"
-                    .into(),
-            ),
+    macro_rules! save_detector {
+        ($variant:ident, $projection:ident, $build:expr) => {
+            save_model!($build(classes, &device))
         };
+    }
+    let model_id = manifest.config.model.architecture;
+    let exported: Result<PathBuf, Box<dyn Error + Send + Sync>> = match model_id {
+        detector_ids!() => dispatch_detector!(model_id, save_detector),
+        ModelId::Yolo11NSeg => save!(crate::models::yolo11::Yolo11SegNConfig),
+        ModelId::Yolo11SSeg => save!(crate::models::yolo11::Yolo11SegSConfig),
+        ModelId::Yolo11MSeg => save!(crate::models::yolo11::Yolo11SegMConfig),
+        ModelId::Yolo11LSeg => save!(crate::models::yolo11::Yolo11SegLConfig),
+        ModelId::Yolo11XSeg => save!(crate::models::yolo11::Yolo11SegXConfig),
+        classifier_ids!() => dispatch_classifier!(model_id, save),
+        ModelId::Yolov8NSeg => save!(Yolov8SegNConfig),
+        ModelId::Yolov8SSeg => save!(Yolov8SegSConfig),
+        ModelId::Yolov8MSeg => save!(Yolov8SegMConfig),
+        ModelId::Yolov8LSeg => save!(Yolov8SegLConfig),
+        ModelId::Yolov8XSeg => save!(Yolov8SegXConfig),
+        ModelId::DinoEmbeddings(_) => Err("DINOv3 embeddings are inference-only".into()),
+        ModelId::DinoPoints(scale) => {
+            save!(point crate::models::dinov3::DinoPointConfig(scale))
+        }
+        ModelId::Yolo26NPoint => save!(point Yolo26NPointConfig),
+        ModelId::Yolo26SPoint => save!(point Yolo26SPointConfig),
+        ModelId::Yolo26MPoint => save!(point Yolo26MPointConfig),
+        ModelId::Yolo26LPoint => save!(point Yolo26LPointConfig),
+        ModelId::Yolo26XPoint => save!(point Yolo26XPointConfig),
+        ModelId::Yolo26NSeg => save!(crate::models::yolo26::Yolo26SegNConfig),
+        ModelId::Yolo26SSeg => save!(crate::models::yolo26::Yolo26SegSConfig),
+        ModelId::Yolo26MSeg => save!(crate::models::yolo26::Yolo26SegMConfig),
+        ModelId::Yolo26LSeg => save!(crate::models::yolo26::Yolo26SegLConfig),
+        ModelId::Yolo26XSeg => save!(crate::models::yolo26::Yolo26SegXConfig),
+        // Unreachable: semantic checkpoints can never exist because native training
+        // rejects semantic models. Kept explicit so the match fails closed.
+        ModelId::Yolo26NSem
+        | ModelId::Yolo26SSem
+        | ModelId::Yolo26MSem
+        | ModelId::Yolo26LSem
+        | ModelId::Yolo26XSem => Err(
+            "semantic segmentation models are inference-only; native training is not supported"
+                .into(),
+        ),
+        // Unreachable for the same reason: depth estimation is inference-only.
+        ModelId::Yolo26NDepth
+        | ModelId::Yolo26SDepth
+        | ModelId::Yolo26MDepth
+        | ModelId::Yolo26LDepth
+        | ModelId::Yolo26XDepth => Err(
+            "depth estimation models are inference-only; native training is not supported".into(),
+        ),
+    };
     let exported = exported?;
     let predictor = crate::Predictor::from_trained_artifact_on_device(
         manifest.config.model.architecture,
