@@ -102,6 +102,8 @@ montgomery train --resume path/to/run/checkpoints/last
 ```
 
 Fine-tuning matches output weights by class name and initializes weights for new classes.
+For classifiers, each new class gets its starting weights and bias from `--seed` and its exact
+name. Adding or reordering other classes leaves those starting values unchanged.
 Use `--learning-rate` to set the starting rate and `--save-period` to set the checkpoint interval.
 
 Each run saves metrics in `results.csv`, a plot in `results.svg`, and validation metrics in `validation.jsonl`.

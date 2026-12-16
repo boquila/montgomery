@@ -669,19 +669,32 @@ mod tests {
     #[cfg(feature = "training")]
     #[test]
     fn tiled_predictions_match_convolution_and_its_gradients() {
+        check_tiled_predictions(Device::flex(), 32, 128);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_tiled_predictions_match_convolution_and_its_gradients() {
+        check_tiled_predictions(crate::default_wgpu_device().0, 160, 160);
+    }
+
+    #[cfg(feature = "training")]
+    fn check_tiled_predictions(device: Device, h: usize, w: usize) {
         use burn::{module::Param, tensor::TensorData};
-        let device = Device::flex().autodiff();
+        let device = device.autodiff();
+        // Binary fractions keep the products and sums exact across reduction orders.
         let data = |shape: [usize; 4]| {
             let samples = (0..shape.iter().product())
                 .map(|i: usize| (i % 17) as f32 / 16. - 0.5)
                 .collect();
             Tensor::<4>::from_data(TensorData::new(samples, shape), &device)
         };
-        let mut conv = Conv2dConfig::new([3, 4], [1, 1]).init(&device);
-        conv.weight = Param::from_tensor(data([4, 3, 1, 1]));
+        let mut conv = Conv2dConfig::new([16, 4], [1, 1]).init(&device);
+        conv.weight = Param::from_tensor(data([4, 16, 1, 1]));
         conv.bias = Some(Param::from_tensor(Tensor::zeros([4], &device)));
-        let x = data([2, 3, 32, 128]).require_grad();
-        let dy = data([2, 4, 32, 128]).flatten(2, 3);
+        let x = data([2, 16, h, w]).require_grad();
+        let dy = data([2, 4, h, w]).flatten(2, 3);
         let expected = conv.forward(x.clone()).flatten(2, 3);
         let actual = pointwise_predictions(&conv, x.clone());
         assert_eq!(
