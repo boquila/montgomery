@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use burn::{
     module::{Module, ModuleMapper, Param},
-    optim::{AdaptiveMomentumState, ModuleOptimizer, Optimizer, RecordState},
+    optim::{
+        AdaptiveMomentumState, ModuleOptimizer, Optimizer, RecordState, Sgd, SgdConfig, SgdState,
+        momentum::MomentumConfig,
+    },
     tensor::{Device, Tensor},
 };
 use serde::{Deserialize, Serialize};
@@ -195,6 +198,74 @@ pub(crate) fn training_adamw(weight_decay: f32, gradient_clip: f32) -> ModuleOpt
     ModuleOptimizer::from(adamw_parameters(weight_decay, Some(gradient_clip)))
 }
 
+/// Keep Burn's velocity record so old SGD checkpoints can resume with either path.
+#[derive(Clone)]
+struct ClippedSgd {
+    momentum: f32,
+    limit: f32,
+    fallback: Sgd,
+}
+
+impl ClippedSgd {
+    fn new(momentum: f64, limit: f32) -> Self {
+        let fallback = SgdConfig::new()
+            .with_momentum(Some(
+                MomentumConfig::new()
+                    .with_momentum(momentum)
+                    .with_dampening(0.)
+                    .with_nesterov(true),
+            ))
+            .build();
+        Self {
+            momentum: momentum as f32,
+            limit,
+            fallback,
+        }
+    }
+}
+
+impl Optimizer for ClippedSgd {
+    type State<const D: usize> = SgdState<D>;
+
+    fn step<const D: usize>(
+        &self,
+        lr: f64,
+        weight: Tensor<D>,
+        grad: Tensor<D>,
+        state: Option<Self::State<D>>,
+    ) -> (Tensor<D>, Option<Self::State<D>>) {
+        let velocity = state
+            .as_ref()
+            .and_then(|s| s.momentum.as_ref())
+            .map(|m| &m.velocity);
+        if let Some([weight, velocity]) = clipped::sgd(
+            self.limit,
+            self.momentum,
+            lr as f32,
+            &weight,
+            &grad,
+            velocity,
+        ) {
+            return (
+                weight,
+                Some(SgdState {
+                    momentum: Some(burn::optim::momentum::MomentumState { velocity }),
+                }),
+            );
+        }
+        let grad = burn::grad_clipping::GradientClipping::Norm(self.limit).clip_gradient(grad);
+        self.fallback.step(lr, weight, grad, state)
+    }
+
+    fn to_device<const D: usize>(state: Self::State<D>, device: &Device) -> Self::State<D> {
+        Sgd::to_device(state, device)
+    }
+}
+
+pub(crate) fn training_sgd(momentum: f64, limit: f32) -> ModuleOptimizer {
+    ModuleOptimizer::from(ClippedSgd::new(momentum, limit))
+}
+
 fn adamw_parameters(weight_decay: f32, clip: Option<f32>) -> SelectiveAdamW {
     SelectiveAdamW {
         clip,
@@ -251,6 +322,35 @@ mod tests {
         let after_with_weight = model.forward(ones).into_data();
         assert_eq!(before_bias_only, after_bias_only);
         assert_ne!(before_with_weight, after_with_weight);
+    }
+
+    #[test]
+    fn clipped_sgd_resumes_burn_velocity_in_both_directions() {
+        use burn::{grad_clipping::GradientClipping, nn::Linear, optim::GradientsParams};
+
+        let device = Device::flex().autodiff();
+        let model = LinearConfig::new(2, 1).with_bias(false).init(&device);
+        let stock = || {
+            ModuleOptimizer::from(ClippedSgd::new(0.9, LIMIT).fallback)
+                .with_grad_clipping(GradientClipping::Norm(LIMIT))
+        };
+        let step = |opt: &mut ModuleOptimizer, model: Linear| {
+            let input = Tensor::<2>::from_floats([[3., -4.]], &device);
+            let grad = GradientsParams::from_grads(model.forward(input).sum().backward(), &model);
+            opt.step(0.01, model, grad)
+        };
+
+        let mut reference = stock();
+        let first = step(&mut reference, model);
+        let mut resumed = training_sgd(0.9, LIMIT).load_record(reference.to_record());
+        let second = step(&mut resumed, first.clone());
+        let expected = step(&mut reference, first);
+        assert_close(&second.weight.val(), &expected.weight.val());
+        let mut restored = stock().load_record(resumed.to_record());
+        assert_close(
+            &step(&mut restored, second).weight.val(),
+            &step(&mut reference, expected).weight.val(),
+        );
     }
 
     #[test]
@@ -366,16 +466,45 @@ mod tests {
     #[test]
     #[ignore = "requires a WGPU device"]
     fn wgpu_clipped_adamw_matches_weights_and_resume_state() {
-        use burn::{
-            grad_clipping::GradientClipping,
-            tensor::{TensorData, Tolerance},
-        };
+        check_pytorch_steps(crate::default_wgpu_device().0);
+        check_clipped_steps(
+            adamw_parameters(0.25, Some(LIMIT)),
+            adamw_parameters(0.25, None),
+            |got, want| {
+                assert_eq!(got.momentum.time, want.momentum.time);
+                assert_close(&got.momentum.moment_1, &want.momentum.moment_1);
+                assert_close(&got.momentum.moment_2, &want.momentum.moment_2);
+            },
+        );
+    }
 
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_clipped_sgd_matches_weights_and_resume_state() {
+        let fused = ClippedSgd::new(0.9, LIMIT);
+        let reference = fused.fallback.clone();
+        check_clipped_steps(fused, reference, |got, want| {
+            assert_close(
+                &got.momentum.as_ref().unwrap().velocity,
+                &want.momentum.as_ref().unwrap().velocity,
+            );
+        });
+    }
+
+    const LIMIT: f32 = 0.7;
+
+    fn assert_close(a: &Tensor<2>, b: &Tensor<2>) {
+        a.to_data()
+            .assert_approx_eq::<f32>(&b.to_data(), burn::tensor::Tolerance::rel_abs(2e-5, 2e-6));
+    }
+
+    fn check_clipped_steps<F: Optimizer, R: Optimizer>(
+        fused: F,
+        reference: R,
+        check_state: impl Fn(&F::State<2>, &R::State<2>),
+    ) {
+        use burn::{grad_clipping::GradientClipping, tensor::TensorData};
         let device = crate::default_wgpu_device().0;
-        check_pytorch_steps(device.clone());
-        let limit = 0.7;
-        let fused = adamw_parameters(0.25, Some(limit));
-        let reference = adamw_parameters(0.25, None);
         for rows in [9, 129, 20_173] {
             let shape = [rows, 13];
             let values = (0..rows * 13).map(|i| (i % 19) as f32 - 9.).collect();
@@ -390,22 +519,13 @@ mod tests {
                 (expected, reference_state) = reference.step(
                     0.01,
                     expected,
-                    GradientClipping::Norm(limit)
+                    GradientClipping::Norm(LIMIT)
                         .clip_gradient((reference_samples.clone() * scale).transpose()),
                     reference_state,
                 );
                 (weight, state) = fused.step(0.01, weight, grad, state);
-                let got = &state.as_ref().unwrap().momentum;
-                let want = &reference_state.as_ref().unwrap().momentum;
-                assert_eq!(got.time, want.time);
-                for (a, b) in [
-                    (&weight, &expected),
-                    (&got.moment_1, &want.moment_1),
-                    (&got.moment_2, &want.moment_2),
-                ] {
-                    a.to_data()
-                        .assert_approx_eq::<f32>(&b.to_data(), Tolerance::rel_abs(2e-5, 2e-6));
-                }
+                assert_close(&weight, &expected);
+                check_state(state.as_ref().unwrap(), reference_state.as_ref().unwrap());
             }
         }
     }

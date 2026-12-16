@@ -8,7 +8,6 @@ use std::{
 
 use burn::{
     module::Module,
-    optim::{SgdConfig, momentum::MomentumConfig},
     tensor::{Device, Element, Tensor, TensorData},
 };
 use burn_store::{ApplyError, ModuleSnapshot, PathFilter};
@@ -2119,67 +2118,28 @@ where
     let gradient_clip = trainer.config.gradient_clip as f32;
     let momentum = trainer.config.momentum;
     let weight_decay = trainer.config.weight_decay as f32;
-    match trainer.config.optimizer {
-        OptimizerKind::AdamW => {
-            let optimizer = (
-                crate::training::optimizer::training_adamw(weight_decay, gradient_clip),
-                false,
-            );
-            if options.probe_only {
-                probe_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    optimizer,
-                )
-            } else {
-                run_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    validator,
-                    optimizer,
-                )
-            }
-        }
-        OptimizerKind::Sgd => {
-            let optimizer = (
-                SgdConfig::new()
-                    .with_momentum(Some(
-                        MomentumConfig::new()
-                            .with_momentum(momentum)
-                            .with_dampening(0.0)
-                            .with_nesterov(true),
-                    ))
-                    .init()
-                    .with_grad_clipping(burn::grad_clipping::GradientClipping::Norm(gradient_clip)),
-                true,
-            );
-            if options.probe_only {
-                probe_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    optimizer,
-                )
-            } else {
-                run_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    validator,
-                    optimizer,
-                )
-            }
-        }
+    let optimizer = match trainer.config.optimizer {
+        OptimizerKind::AdamW => (
+            crate::training::optimizer::training_adamw(weight_decay, gradient_clip),
+            false,
+        ),
+        OptimizerKind::Sgd => (
+            crate::training::optimizer::training_sgd(momentum, gradient_clip),
+            true,
+        ),
+    };
+    if options.probe_only {
+        probe_task_with_optimizer(model, trainer, batches, rebuild_batches, options, optimizer)
+    } else {
+        run_task_with_optimizer(
+            model,
+            trainer,
+            batches,
+            rebuild_batches,
+            options,
+            validator,
+            optimizer,
+        )
     }
 }
 
