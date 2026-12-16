@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
 #[cfg(feature = "training")]
 use std::{
     fmt,
@@ -9,7 +8,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use burn::tensor::Device;
 #[cfg(feature = "training")]
 use clap::ArgGroup;
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
@@ -25,18 +23,18 @@ use montgomery::training::runtime::{
     probe_batch as probe_training_batch, train_with_overrides, validate_with_options,
 };
 use montgomery::{
-    BenchmarkOptions, InferenceBenchmark, ModelId, ModelTask, PredictOptions, Prediction,
-    Predictor, annotate, annotate_depth, annotate_segmentation, annotate_semantic,
-    pack_weights_to_with_options,
+    ModelId, ModelTask, PredictOptions, Prediction, Predictor, annotate, annotate_depth,
+    annotate_segmentation, annotate_semantic, pack_weights_to_with_options,
 };
 use serde::Serialize;
 
+mod bench;
 mod check_gpu;
 mod data_cli;
 #[cfg(windows)]
 mod windows_allocator;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 enum DeviceSelection {
     /// Burn Flex backend on the CPU (default).
@@ -71,8 +69,10 @@ enum Command {
     Data(data_cli::DataArgs),
     /// Run the loaded model's task on an image or folder.
     Predict(PredictArgs),
-    /// Measure cold-start and steady-state inference speed without loading an image.
-    Bench(BenchArgs),
+    /// Measure inference or training speed and compare with a saved run.
+    Bench(bench::Args),
+    #[command(hide = true, name = "__bench-case")]
+    BenchCase,
     /// Pack an imported tensor-only state into a versioned native Burnpack artifact.
     PackWeights(PackWeightsArgs),
     /// Export a Burnpack model to another artifact format.
@@ -421,43 +421,6 @@ struct PredictArgs {
     json: bool,
 }
 
-#[derive(Debug, ClapArgs)]
-struct BenchArgs {
-    /// Montgomery .bpk model to benchmark; architecture and task are read from its metadata.
-    #[arg(long, value_name = "MODEL.bpk")]
-    model: PathBuf,
-
-    /// Compute device for inference.
-    #[arg(long, value_enum, default_value = "cpu")]
-    device: DeviceSelection,
-
-    /// Untimed steady-state warmup runs after the first cold inference.
-    #[arg(long, default_value_t = 3)]
-    warmup: usize,
-
-    /// Number of timed steady-state runs.
-    #[arg(long, default_value_t = 20)]
-    runs: usize,
-
-    /// Print the report as JSON.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Serialize)]
-struct BenchReport {
-    model: String,
-    task: ModelTask,
-    device: DeviceSelection,
-    adapter: Option<String>,
-    input_size_px: usize,
-    device_setup_ms: f64,
-    model_load_host_ms: f64,
-    cold_start_ms: f64,
-    #[serde(flatten)]
-    inference: InferenceBenchmark,
-}
-
 fn default_output(input: &std::path::Path, masks: bool) -> PathBuf {
     let stem = input
         .file_stem()
@@ -498,10 +461,10 @@ const AUTO_BATCH_HEADROOM_PERCENT: usize = 80;
 const BATCH_PROBE_SUCCESS: &str = "MONTGOMERY_BATCH_PROBE_OK";
 
 #[cfg(feature = "training")]
-struct AutoBatchWorkspace(PathBuf);
+struct TemporaryWorkspace(PathBuf);
 
 #[cfg(feature = "training")]
-impl Drop for AutoBatchWorkspace {
+impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -602,7 +565,7 @@ fn select_automatic_batch_size(request: &TrainingRequest) -> montgomery::Result<
         .join("auto-batch")
         .join(format!("{}-{timestamp}", std::process::id()));
     std::fs::create_dir_all(&workspace_path)?;
-    let workspace = AutoBatchWorkspace(workspace_path);
+    let workspace = TemporaryWorkspace(workspace_path);
     let request_path = workspace.0.join("request.json");
     let executable = std::env::current_exe()?;
     let mut outcomes = std::collections::HashMap::<usize, bool>::new();
@@ -706,7 +669,8 @@ fn main() -> montgomery::Result<ExitCode> {
         Command::CheckGpu => return Ok(check_gpu::run()),
         Command::Data(args) => data_cli::run(args),
         Command::Predict(args) => predict(args),
-        Command::Bench(args) => bench(args),
+        Command::Bench(args) => return bench::run(args),
+        Command::BenchCase => bench::worker(),
         Command::PackWeights(args) => {
             let output = args
                 .output
@@ -961,106 +925,6 @@ fn predict(args: PredictArgs) -> montgomery::Result<()> {
         ),
     }?;
     run_predict(&args, predictor)
-}
-
-fn bench(args: BenchArgs) -> montgomery::Result<()> {
-    if args.runs == 0 {
-        return Err("--runs must be at least 1".into());
-    }
-    let device_started = Instant::now();
-    match args.device {
-        DeviceSelection::Cpu => {
-            let device = Device::flex();
-            run_bench(
-                &args,
-                || Predictor::new_on_device(&args.model, device),
-                None,
-                device_started.elapsed().as_secs_f64() * 1e3,
-            )
-        }
-        #[cfg(feature = "gpu")]
-        DeviceSelection::Gpu => {
-            let (_, adapter) = montgomery::default_wgpu_device();
-            run_bench(
-                &args,
-                || Predictor::new_on_gpu(&args.model),
-                Some(adapter),
-                device_started.elapsed().as_secs_f64() * 1e3,
-            )
-        }
-        #[cfg(not(feature = "gpu"))]
-        DeviceSelection::Gpu => Err(
-            "GPU inference requires building Montgomery with the gpu feature: \
-             cargo build --release --features gpu"
-                .into(),
-        ),
-    }
-}
-
-fn run_bench(
-    args: &BenchArgs,
-    load: impl FnOnce() -> montgomery::Result<Predictor>,
-    adapter: Option<String>,
-    device_setup_ms: f64,
-) -> montgomery::Result<()> {
-    let load_started = Instant::now();
-    let predictor = load()?;
-    let model_load_host_ms = load_started.elapsed().as_secs_f64() * 1e3;
-    let inference = predictor.benchmark(BenchmarkOptions {
-        warmup_runs: args.warmup,
-        timed_runs: args.runs,
-    })?;
-
-    let report = BenchReport {
-        model: predictor.model_id().to_string(),
-        task: predictor.task(),
-        device: args.device,
-        adapter,
-        input_size_px: predictor.input_size(),
-        device_setup_ms,
-        model_load_host_ms,
-        cold_start_ms: device_setup_ms + model_load_host_ms + inference.first_inference_ms,
-        inference,
-    };
-    print_bench_report(&report, args.json)
-}
-
-fn print_bench_report(report: &BenchReport, json: bool) -> montgomery::Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(report)?);
-        return Ok(());
-    }
-
-    println!(
-        "Model: {} ({:?}, {} px)",
-        report.model, report.task, report.input_size_px
-    );
-    println!("Device: {:?}", report.device);
-    if let Some(adapter) = &report.adapter {
-        println!("Adapter: {adapter}");
-    }
-    println!("Cold start:       {:>9.2} ms", report.cold_start_ms);
-    println!("  Device setup:   {:>9.2} ms", report.device_setup_ms);
-    println!("  Model load host:{:>9.2} ms", report.model_load_host_ms);
-    println!(
-        "  First inference:{:>9.2} ms",
-        report.inference.first_inference_ms
-    );
-    println!(
-        "Steady state:     {:>9.2} ms mean  ({:.2} p50, {:.2} p95, {:.2} min, {:.2} max)",
-        report.inference.mean_ms,
-        report.inference.p50_ms,
-        report.inference.p95_ms,
-        report.inference.min_ms,
-        report.inference.max_ms
-    );
-    println!(
-        "Throughput:       {:>9.2} inferences/s  (timed runs: {}, warmup runs: {})",
-        report.inference.inferences_per_second,
-        report.inference.timed_runs,
-        report.inference.warmup_runs
-    );
-    Ok(())
 }
 
 fn infer_image(
