@@ -320,7 +320,12 @@ mod tests {
         let hwc = Tensor::from_data(TensorData::new(values.clone(), [n, h, width, ic]), &device)
             .permute([0, 3, 1, 2]);
         let chw = Tensor::from_data(TensorData::new(values, [n, ic, h, width]), &device);
-        for input in [hwc, chw] {
+        for input in [
+            hwc.clone(),
+            chw.clone(),
+            hwc.slice_dim(3, 0..6),
+            chw.slice_dim(3, 0..6),
+        ] {
             let native = conv2d(
                 input.clone(),
                 weight.clone(),

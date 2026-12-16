@@ -92,6 +92,7 @@ impl MaskBranchConfig {
 }
 
 /// Segmentation model output: the classic detection decode plus the mask tensors.
+#[derive(Clone)]
 pub struct SegmentOutput {
     /// Center-size `XYWH` model-input pixels, `[batch, anchors, 4]`.
     pub boxes: Tensor<3>,

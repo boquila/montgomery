@@ -16,6 +16,7 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, Wgpu};
 
 pub(in crate::models) mod activation;
+mod columns;
 mod depthwise;
 mod product;
 pub(super) use activation::{batch_norm_silu, silu};
@@ -222,7 +223,7 @@ fn blocked_weight_grad(
     let [batch, outputs, height, width] = grad.dims();
     let inputs = input.dims()[1];
     let rows = batch.checked_mul(height)?.checked_mul(width)?;
-    if rows < 1024 {
+    if rows < 32 {
         return None;
     }
     let stride = options.stride[0];
@@ -288,7 +289,11 @@ fn blocked_weight_grad(
     } else {
         // Each block computes its own [output, tap × input] matrix. Bound the
         // unpacked inputs and partial matrices together before allocating either.
-        let block = (128..=256).rev().find(|&size| rows.is_multiple_of(size))?;
+        let block = if rows < 1024 {
+            rows
+        } else {
+            (128..=256).rev().find(|&size| rows.is_multiple_of(size))?
+        };
         let blocks = rows / block;
         let columns = inputs.checked_mul(kernel * kernel)?;
         let matrix_rows = rows.checked_add(blocks.checked_mul(outputs)?)?;
@@ -299,18 +304,25 @@ fn blocked_weight_grad(
             input
                 .permute([0, 2, 3, 1])
                 .reshape([blocks, block, columns])
+        } else if let Some(data) = columns::matrix(&input, [batch, height, width], stride, pad_y) {
+            data.reshape([blocks, block, columns])
         } else {
             windows(input, stride, pad_y)
                 .permute([0, 1, 2, 4, 5, 3])
                 .reshape([blocks, block, columns])
         };
-        grad.permute([0, 2, 3, 1])
+        let grad = grad
+            .permute([0, 2, 3, 1])
             .reshape([blocks, block, outputs])
-            .transpose()
-            .matmul(input)
-            .sum_dim(0)
-            .reshape([outputs, kernel, kernel, inputs])
-            .permute([0, 3, 1, 2])
+            .transpose();
+        let product = grad.matmul(input);
+        if blocks == 1 {
+            product
+        } else {
+            product.sum_dim(0)
+        }
+        .reshape([outputs, kernel, kernel, inputs])
+        .permute([0, 3, 1, 2])
     };
     Some(weight)
 }
@@ -437,6 +449,8 @@ mod tests {
         for (inputs, outputs, kernel, groups, stride, height, width) in [
             (3, 16, 3, 1, 2, 35, 63),
             (16, 32, 1, 1, 1, 24, 32),
+            (16, 32, 1, 1, 1, 7, 7),
+            (16, 32, 3, 1, 2, 14, 14),
             (16, 32, 3, 1, 2, 32, 64),
             (16, 32, 3, 1, 2, 35, 63),
             (16, 8, 3, 1, 1, 32, 32),

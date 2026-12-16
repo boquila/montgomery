@@ -15,13 +15,12 @@ pretrained = ["dep:burn-store", "dep:burn-pack", "dep:ciborium", "dep:sha2", "de
 # Offline ONNX production is a Rust-to-SafeTensors-to-Python bridge. The feature adds no runtime
 # dependency to ONNX consumers; it only exposes the exporter and its CLI orchestration.
 onnx = ["pretrained"]
-gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/wgpu-msl", "dep:cubecl", "dep:cubek", "dep:burn-fusion"]
+gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/wgpu-msl", "dep:cubecl", "dep:cubek", "dep:burn-fusion", "dep:burn-cubecl"]
 training = [
     "pretrained",
     "gpu",
     "burn/autodiff",
     "dep:burn-autodiff",
-    "dep:burn-cubecl",
     "cubek/reduce",
     "burn/optim",
     # Burn's optimizer requires std.
@@ -81,6 +80,11 @@ required-features = ["pretrained"]
 [[example]]
 name = "bench_dense_predict"
 path = "tools/bench_dense_predict.rs"
+required-features = ["pretrained", "gpu"]
+
+[[example]]
+name = "check_replay"
+path = "tools/check_replay.rs"
 required-features = ["pretrained", "gpu"]
 
 [profile.dev]

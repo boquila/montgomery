@@ -11,6 +11,12 @@ use crate::training::engine::EpochBatchSource;
 pub(crate) trait PrepareBatch<B>: EpochBatchSource<B> + Send {
     type Host: Send;
 
+    /// Number of additional host batches that can wait in the channel while
+    /// the producer formats the next one within the configured prefetch limit.
+    fn queue_capacity(&self) -> usize {
+        0
+    }
+
     fn prepare(&mut self) -> Result<Option<Self::Host>, String>;
     fn upload(batch: Self::Host, device: &Device) -> Result<B, String>;
 }
@@ -45,9 +51,8 @@ pub(crate) fn with_prefetch<B, R, S: PrepareBatch<B>>(
     let total = source.batch_count();
     let count = limit.unwrap_or(total).min(total);
     std::thread::scope(|scope| {
-        // The formatter already owns the configured prefetch window. A rendezvous adds
-        // no extra queue and dropping the receiver releases the producer on early return.
-        let (sender, receiver) = sync_channel(0);
+        // Drop the receiver on early return to release a blocked producer.
+        let (sender, receiver) = sync_channel(source.queue_capacity().min(count));
         scope.spawn(move || {
             // A limited AutoBatch probe stages the next batch just as ordinary training does.
             for _ in 0..total {

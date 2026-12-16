@@ -109,6 +109,7 @@ fn clipped_adam(
     epsilon: f32,
     lr: f32,
     decay: f32,
+    #[comptime] first_step: bool,
     #[comptime] local: bool,
     #[comptime] grouped: bool,
     #[comptime] weight_contiguous: bool,
@@ -139,8 +140,16 @@ fn clipped_adam(
     let end = clamp_max(start + BLOCK, new_weight.len());
     while p < end {
         let g = grad[offset(grad, p, grad_contiguous, rank)] * clip;
-        let first = m[offset(m, p, first_contiguous, rank)] * beta1 + g * (1.0 - beta1);
-        let second = v[offset(v, p, second_contiguous, rank)] * beta2 + (g * g) * (1.0 - beta2);
+        let first = if comptime!(first_step) {
+            g * (1.0 - beta1)
+        } else {
+            m[offset(m, p, first_contiguous, rank)] * beta1 + g * (1.0 - beta1)
+        };
+        let second = if comptime!(first_step) {
+            (g * g) * (1.0 - beta2)
+        } else {
+            v[offset(v, p, second_contiguous, rank)] * beta2 + (g * g) * (1.0 - beta2)
+        };
         new_first[p] = first;
         new_second[p] = second;
         new_weight[p] = w[offset(w, p, weight_contiguous, rank)] * decay
@@ -158,13 +167,19 @@ pub(super) fn step<const D: usize>(
     lr: f64,
     weight: &BurnTensor<D>,
     grad: &BurnTensor<D>,
-    momentum: &AdaptiveMomentumState<D>,
+    momentum: Option<&AdaptiveMomentumState<D>>,
 ) -> Option<(BurnTensor<D>, AdaptiveMomentumState<D>)> {
     let n = weight.shape().num_elements();
     if n == 0 || n > u32::MAX as usize / 4 {
         return None;
     }
-    let inputs = [weight, grad, &momentum.moment_1, &momentum.moment_2];
+    let first_step = momentum.is_none();
+    let inputs = match momentum {
+        Some(m) => [weight, grad, &m.moment_1, &m.moment_2],
+        // The first update specializes out both moment reads. Reuse an existing
+        // binding instead of allocating two zero tensors per parameter.
+        None => [weight, grad, weight, weight],
+    };
     if inputs.iter().any(|t| {
         t.dtype() != DType::F32 || t.dims() != weight.dims() || t.device() != weight.device()
     }) {
@@ -187,7 +202,7 @@ pub(super) fn step<const D: usize>(
     let local = blocks == 1;
     let grouped = blocks > 1 && blocks <= 2 * LANES;
     let op = CustomOpIr::new("montgomery::clipped_adamw", &input, &outputs);
-    let time = momentum.time + 1;
+    let time = momentum.map_or(1, |m| m.time + 1);
     let beta1 = opt.beta_1;
     let beta2 = opt.beta_2;
     let epsilon = opt.epsilon;
@@ -265,6 +280,7 @@ pub(super) fn step<const D: usize>(
             epsilon,
             lr as f32,
             decay,
+            first_step,
             local,
             grouped,
             weight_contiguous,
@@ -289,7 +305,7 @@ pub(super) fn step<const D: usize>(
             time,
             moment_1,
             moment_2,
-            max_moment_2: momentum.max_moment_2.clone(),
+            max_moment_2: momentum.and_then(|m| m.max_moment_2.clone()),
         },
     ))
 }

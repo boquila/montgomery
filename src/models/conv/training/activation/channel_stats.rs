@@ -38,13 +38,15 @@ pub(super) fn forward(
     gamma: &Primitive,
     beta: &Primitive,
     epsilon: f64,
-) -> Option<[Primitive; 4]> {
+    running: [&Primitive; 2],
+    momentum: f64,
+) -> Option<[Primitive; 5]> {
     let [batch, channels, height, width] = x.shape.dims();
     let spatial = height.checked_mul(width)?;
     let samples = batch.checked_mul(spatial)?;
     // Equal-sized tiles let both final reductions take an unweighted mean.
     let tile = moment_tile(spatial)?;
-    if samples < 1024 || channels < 4 {
+    if samples < 32 || channels < 4 {
         return None;
     }
     let tensor = BurnTensor::<4>::from_primitive::<Wgpu>(x.clone());
@@ -67,22 +69,24 @@ pub(super) fn forward(
     if bytes.max(elements.checked_mul(size_of::<f32>())?) as u64 > limit {
         return None;
     }
-    let ids = std::array::from_fn::<_, 4, _>(|_| client.create_empty_handle());
-    let inputs = [x, gamma, beta].map(|t| t.clone().into_ir());
+    let ids = std::array::from_fn::<_, 5, _>(|_| client.create_empty_handle());
+    let inputs = [x, gamma, beta, running[0], running[1]].map(|t| t.clone().into_ir());
     let outputs = [
         TensorIr::uninit(ids[0], [channels].into(), DType::F32),
         TensorIr::uninit(ids[1], [channels].into(), DType::F32),
         TensorIr::uninit(ids[2], [channels].into(), DType::F32),
         TensorIr::uninit(ids[3], x.shape.clone(), DType::F32),
+        TensorIr::uninit(ids[4], [channels].into(), DType::F32),
     ];
     let op = CustomOpIr::new("montgomery::batch_norm_silu", &inputs, &outputs);
     let run = OperationFn(move |handles: &mut HandleContainer<_>| {
-        let [x, gamma, beta] = inputs
+        let [x, gamma, beta, old_mean, old_var] = inputs
             .each_ref()
             .map(|t| burn_cubecl::kernel::untile(handles.get_float_tensor::<CubeBackend>(t)));
         let client = &x.client;
         let partials = partial_moments(&x, tile);
-        let [mean, variance, inv] = std::array::from_fn(|_| empty(&x, [channels], DType::F32));
+        let [mean, updated_var, inv, updated_mean] =
+            std::array::from_fn(|_| empty(&x, [channels], DType::F32));
         let dim = CubeDim::new_1d(LANES as u32);
         let lanes = reduction_lanes(&x);
         let reduce = CubeDim::new_1d(lanes as u32);
@@ -92,9 +96,14 @@ pub(super) fn forward(
             reduce,
             partials.into_tensor_arg(),
             mean.clone().into_tensor_arg(),
-            variance.clone().into_tensor_arg(),
+            updated_var.clone().into_tensor_arg(),
+            updated_mean.clone().into_tensor_arg(),
+            old_mean.into_tensor_arg(),
+            old_var.into_tensor_arg(),
             inv.clone().into_tensor_arg(),
             epsilon as f32,
+            (1. - momentum) as f32,
+            momentum as f32,
             lanes,
         );
         let channels_last = x.meta.strides()[1] == 1;
@@ -139,7 +148,7 @@ pub(super) fn forward(
         } else {
             y
         };
-        for (id, value) in ids.iter().zip([mean, variance, inv, y]) {
+        for (id, value) in ids.iter().zip([mean, updated_var, inv, y, updated_mean]) {
             handles.register_float_tensor::<CubeBackend>(id, value);
         }
         Ok(())
@@ -363,12 +372,18 @@ pub(in crate::models) fn channel_moments(
 }
 
 #[cube(launch)]
+#[allow(clippy::too_many_arguments)]
 fn finish_moments(
     partials: &Tensor<f64>,
     mean: &mut Tensor<f32>,
-    variance: &mut Tensor<f32>,
+    updated_var: &mut Tensor<f32>,
+    updated_mean: &mut Tensor<f32>,
+    old_mean: &Tensor<f32>,
+    old_var: &Tensor<f32>,
     inv: &mut Tensor<f32>,
     epsilon: f32,
+    keep: f32,
+    incoming: f32,
     #[comptime] lanes: usize,
 ) {
     let channel = CUBE_POS;
@@ -379,7 +394,8 @@ fn finish_moments(
     let (center, var) = channel_moments(partials, channel, lanes);
     if UNIT_POS == 0 {
         mean[channel] = center;
-        variance[channel] = var;
+        updated_mean[channel] = old_mean[channel * old_mean.stride(0)] * keep + center * incoming;
+        updated_var[channel] = old_var[channel * old_var.stride(0)] * keep + var * incoming;
         inv[channel] = 1.0 / f32::sqrt(var + epsilon);
     }
 }

@@ -11,6 +11,8 @@ use burn::{
 mod dense_activation;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_conv;
+#[cfg(all(feature = "pretrained", feature = "gpu"))]
+mod fold;
 #[cfg(feature = "training")]
 pub(super) mod training;
 
@@ -279,7 +281,17 @@ impl Conv {
                         .reshape([outputs, h * w * channels])
                         .reshape([outputs, h, w, channels])
                         .permute([0, 3, 1, 2]);
-                    if wide_head && channels != 3 && self.act && self.conv.stride == [1, 1] {
+                    // Bound every transformed filter to 4 MiB, including callers
+                    // that request wide kernels directly. Larger Winograd products
+                    // triggered Vulkan device loss in mixed-shape inference.
+                    if wide_head
+                        && channels != 3
+                        && self.act
+                        && self.conv.stride == [1, 1]
+                        && channels
+                            .checked_mul(outputs)
+                            .is_some_and(|n| n <= 256 * 256)
+                    {
                         self.winograd_weight = Some(dense_conv::winograd_weight(&packed));
                     }
                     self.conv.weight = burn::module::Param::from_tensor(packed);
@@ -311,6 +323,15 @@ impl Conv {
                 .as_ref()
                 .is_some_and(|bias| bias.val().dtype() != DType::F32)
         {
+            return;
+        }
+        #[cfg(all(feature = "pretrained", feature = "gpu"))]
+        if self.conv.bias.is_none()
+            && let Some((weight, bias)) = fold::prepare(&weight, &stats, self.bn.epsilon as f32)
+        {
+            self.conv.weight = Param::from_tensor(weight);
+            self.conv.bias = Some(Param::from_tensor(bias));
+            self.folded = true;
             return;
         }
         let [gamma, beta, mean, var] = stats;
@@ -503,10 +524,7 @@ pub(crate) mod inference {
             #[cfg(feature = "gpu")]
             let wide = policy == KernelPolicy::SpatialWithWinograd && self.act && {
                 let [outputs, inputs, _, _] = self.conv.weight.val().dims();
-                // Both layouts benefit at these widths. Limit each transformed filter to 4 MiB.
-                inputs >= 32
-                    && outputs >= 32
-                    && inputs.checked_mul(outputs).is_some_and(|n| n <= 256 * 256)
+                inputs >= 32 && outputs >= 32
             };
             #[cfg(not(feature = "gpu"))]
             let wide = false;
@@ -690,6 +708,50 @@ mod tests {
 
             assert_eq!(loaded.folded, should_fold);
             assert_eq!(loaded.forward(black.clone()).into_data(), expected);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_wide_projection_after_changing_canvas_sizes() {
+        use burn::{
+            module::Param,
+            tensor::{TensorData, Tolerance},
+        };
+        let device = crate::default_wgpu_device().0;
+        // The large P5 convolution in YOLOv3-Tiny. Each output copies one
+        // channel, so we can check the entire result without a second GEMM.
+        let mut layer = ConvConfig::new(256, 512, 3, 1).init(&device);
+        let mut weights = vec![0.0f32; 512 * 256 * 9];
+        for out in 0..512 {
+            weights[(out * 256 + out % 256) * 9 + 4] = 1.;
+        }
+        layer.conv.weight = Param::from_tensor(Tensor::from_data(
+            TensorData::new(weights, [512, 256, 3, 3]),
+            &device,
+        ));
+        layer.bn.gamma = Param::from_tensor(Tensor::ones([512], &device));
+        layer.bn.beta = Param::from_tensor(Tensor::zeros([512], &device));
+        let scale = (1.0 + layer.bn.epsilon as f32).sqrt().recip();
+        layer.prepare_dense_conv(true);
+        for [h, w] in [[15, 20], [14, 20], [20, 16], [15, 20], [20, 16]] {
+            let values = (0..256 * h * w)
+                .map(|i| (i % 37) as f32 / 16. - 1.)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_data(TensorData::new(values.clone(), [1, 256, h, w]), &device);
+            let expected = values
+                .iter()
+                .chain(&values)
+                .map(|v| {
+                    let z = v * scale;
+                    z / (1. + (-z).exp())
+                })
+                .collect();
+            layer.forward(x).into_data().assert_approx_eq::<f32>(
+                &TensorData::new(expected, [1, 512, h, w]),
+                Tolerance::rel_abs(1e-4, 1e-5),
+            );
         }
     }
 

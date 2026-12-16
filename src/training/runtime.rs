@@ -110,7 +110,6 @@ fn prepare_window<W: Send, P: Default + Clone + Send, T: Send, M: Send>(
         .try_fold(1usize, usize::checked_mul)
         .filter(|&len| len > 0)
         .ok_or("invalid batch image shape")?;
-    let chunk_size = indices.len().div_ceil(workers.len()).max(1);
     let mut buffers: Vec<_> = indices
         .chunks(batch_size)
         .map(|batch| {
@@ -121,39 +120,41 @@ fn prepare_window<W: Send, P: Default + Clone + Send, T: Send, M: Send>(
             Ok(vec![P::default(); len])
         })
         .collect::<Result<_, &'static str>>()?;
-    let mut slots: Vec<_> = buffers
-        .iter_mut()
-        .flat_map(|buffer| buffer.chunks_exact_mut(image_len))
+    // Resize and augmentation costs vary by image. Assign the next available
+    // slot to each free worker without changing the order or the seed key.
+    let mut results: Vec<_> = std::iter::repeat_with(|| None)
+        .take(indices.len())
         .collect();
-    let mut samples = std::thread::scope(|scope| {
+    let slots = buffers
+        .iter_mut()
+        .flat_map(|buffer| buffer.chunks_exact_mut(image_len));
+    let jobs = std::sync::Mutex::new(indices.iter().zip(slots).zip(&mut results).enumerate());
+    std::thread::scope(|scope| {
         let prepare = &prepare;
+        let jobs = &jobs;
         let handles: Vec<_> = workers
-            .zip(indices.chunks(chunk_size).zip(slots.chunks_mut(chunk_size)))
-            .enumerate()
-            .map(|(i, (mut worker, (chunk, slots)))| {
+            .map(|mut worker| {
                 scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .zip(slots)
-                        .enumerate()
-                        .map(|(j, (&index, slot))| {
-                            prepare(&mut worker, start + i * chunk_size + j, index, slot)
-                        })
-                        .collect::<Result<Vec<_>, _>>()
+                    loop {
+                        let Some((pos, ((&index, slot), result))) = jobs.lock().unwrap().next()
+                        else {
+                            break;
+                        };
+                        *result = Some(prepare(&mut worker, start + pos, index, slot));
+                    }
                 })
             })
             .collect();
-        let mut ordered = Vec::with_capacity(indices.len());
-        for handle in handles {
-            ordered.extend(
-                handle
-                    .join()
-                    .map_err(|_| "training data worker panicked")??,
-            );
+        for worker in handles {
+            worker.join().map_err(|_| "training data worker panicked")?;
         }
-        Ok::<_, Box<dyn Error + Send + Sync>>(ordered)
-    })?
-    .into_iter();
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })?;
+    let mut samples = results
+        .into_iter()
+        .map(|r| r.expect("worker finished"))
+        .collect::<crate::Result<Vec<_>>>()?
+        .into_iter();
     Ok(buffers
         .into_iter()
         .map(|pixels| {
@@ -325,7 +326,10 @@ impl<'a> ClassificationBatchSource<'a> {
         if self.next_sample >= self.order.len() {
             return Ok(());
         }
-        let sample_count = prefetch_sample_capacity(self.config.batch_size, self.config.prefetch);
+        let sample_count = prefetch_sample_capacity(
+            self.config.batch_size,
+            self.config.prefetch - self.queue_capacity(),
+        );
         let end = self
             .next_sample
             .saturating_add(sample_count)
@@ -396,6 +400,16 @@ impl EpochBatchSource<ClassificationBatch> for ClassificationBatchSource<'_> {
 
 impl PrepareBatch<ClassificationBatch> for ClassificationBatchSource<'_> {
     type Host = HostClassificationBatch;
+
+    fn queue_capacity(&self) -> usize {
+        // With enough images to occupy the workers, hand off each completed
+        // batch immediately. Small batches share a single parallel window.
+        if self.config.batch_size >= self.config.workers {
+            self.config.prefetch.saturating_sub(1)
+        } else {
+            0
+        }
+    }
 
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         if self.pending.is_empty() {
@@ -2035,6 +2049,7 @@ where
     let mut ema_model = crate::training::ema::init_model(&model);
     let mut ema_state = crate::training::ema::EmaState::new(0.9999)?;
     ema_state.updates = trainer.state.ema_updates;
+    let total_steps = trainer.scheduler.total_steps;
     if let Some(path) = options.resume {
         model = model.load_record(decode_record(
             std::fs::read(path.join("model.bin"))?,
@@ -2068,6 +2083,7 @@ where
                             current,
                             &mut ema_state,
                             &frozen,
+                            total_steps,
                         )?;
                         Ok(())
                     },
@@ -2105,6 +2121,7 @@ where
     let mut ema_model = crate::training::ema::init_model(&model);
     let mut ema_state = crate::training::ema::EmaState::new(0.9999)?;
     ema_state.updates = trainer.state.ema_updates;
+    let total_steps = trainer.scheduler.total_steps;
     if let Some(path) = options.resume {
         let model_bytes = std::fs::read(path.join("model.bin"))?;
         let optimizer_bytes = std::fs::read(path.join("optimizer.bin"))?;
@@ -2141,6 +2158,7 @@ where
                         current,
                         &mut ema_state,
                         &frozen,
+                        total_steps,
                     )?;
                     Ok(())
                 },

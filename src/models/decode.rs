@@ -1,6 +1,34 @@
 use burn::tensor::{Device, Tensor, TensorData, activation::softmax};
 use std::sync::Mutex;
 
+// A recorded head reads its original anchors even after the four-shape eager
+// cache has evicted them. Bind these tensors to the graph for its entire life.
+// The scope is local to the thread running the forward pass, never the GPU worker.
+#[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+#[derive(Clone, Default)]
+pub(crate) struct GraphGrid(Option<DecodeGrid>);
+
+#[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+thread_local! {
+    static ACTIVE_GRID: std::cell::RefCell<Option<GraphGrid>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+impl GraphGrid {
+    pub(crate) fn bind<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<GraphGrid>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE_GRID.set(self.0.take());
+            }
+        }
+        let _reset = Reset(ACTIVE_GRID.replace(Some(std::mem::take(self))));
+        let out = f();
+        *self = ACTIVE_GRID.take().expect("active graph grid");
+        out
+    }
+}
+
 /// Dimensions and pixel stride of one prediction grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FeatureLevelLayout {
@@ -41,6 +69,21 @@ impl<const N: usize, const BINS: usize, const CENTERED: bool> Clone
 
 impl<const N: usize, const BINS: usize, const CENTERED: bool> DecodeCache<N, BINS, CENTERED> {
     pub(super) fn grid(&self, levels: Levels<N>, device: &Device) -> DecodeGrid {
+        #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+        if let Some(grid) = ACTIVE_GRID.with_borrow(|slot| slot.as_ref()?.0.clone()) {
+            return grid;
+        }
+        let grid = self.cached_grid(levels, device);
+        #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+        ACTIVE_GRID.with_borrow_mut(|slot| {
+            if let Some(active) = slot {
+                active.0 = Some(grid.clone());
+            }
+        });
+        grid
+    }
+
+    fn cached_grid(&self, levels: Levels<N>, device: &Device) -> DecodeGrid {
         let total = levels.iter().map(|(h, w, _)| h * w).sum::<usize>();
         let offset = if CENTERED { 0.5 } else { 0.0 };
         // Keep at most four common shapes, each under 1 MiB of FP32 coordinates and strides.
@@ -201,6 +244,29 @@ impl DecodeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    #[test]
+    fn captured_grid_survives_eager_cache_eviction() {
+        let device = Device::flex();
+        let cache = DecodeCache::<1, 16>::default();
+        let mut pinned = GraphGrid::default();
+        let original = pinned.bind(|| cache.grid([(2, 3, 8)], &device));
+        for w in 4..10 {
+            cache.grid([(2, w, 8)], &device);
+        }
+        let reused = pinned.bind(|| cache.grid([(2, 3, 8)], &device));
+        assert_eq!(original.anchors.into_data(), reused.anchors.into_data());
+        assert!(
+            !cache
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(levels, _)| *levels == [(2, 3, 8)])
+        );
+        assert_eq!(cache.grid([(2, 11, 8)], &device).anchors.dims(), [1, 22, 2]);
+    }
 
     #[test]
     fn confidence_filter_preserves_saturation_nan_threshold_and_topk_capacity() {

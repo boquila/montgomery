@@ -132,10 +132,14 @@ impl Optimizer for SelectiveAdamW {
         state: Option<Self::State<D>>,
     ) -> (Tensor<D>, Option<Self::State<D>>) {
         let grad = if let Some(limit) = self.clip {
-            if let Some(state) = state.as_ref()
-                && let Some((weight, momentum)) =
-                    clipped::step(self, limit, learning_rate, &tensor, &grad, &state.momentum)
-            {
+            if let Some((weight, momentum)) = clipped::step(
+                self,
+                limit,
+                learning_rate,
+                &tensor,
+                &grad,
+                state.as_ref().map(|s| &s.momentum),
+            ) {
                 return (weight, Some(SelectiveAdamWState { momentum }));
             }
             burn::grad_clipping::GradientClipping::Norm(limit).clip_gradient(grad)

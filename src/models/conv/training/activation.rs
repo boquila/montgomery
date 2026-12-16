@@ -126,37 +126,59 @@ pub(in crate::models::conv) fn batch_norm_silu(
     }
     let (gamma, gamma_node) = tracked(gamma)?;
     let (beta, beta_node) = tracked(beta)?;
-    let [mean, variance, inv_std, y] = channel_stats::forward(&x, &gamma, &beta, bn.epsilon)
-        .unwrap_or_else(|| {
-            let mean = channel_mean(x.clone());
-            let centered = Wgpu::float_sub(x.clone(), mean.clone());
-            let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
-            let mean = Wgpu::float_reshape(mean, gamma.shape.clone());
-            let variance = Wgpu::float_reshape(variance, gamma.shape.clone());
-            let inv_std = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
-                variance.clone(),
-                bn.epsilon.into(),
-            )));
-            let broadcast = |t| Wgpu::float_reshape(t, [1, x.shape[1], 1, 1].into());
-            let xhat = Wgpu::float_mul(
-                Wgpu::float_sub(x.clone(), broadcast(mean.clone())),
-                broadcast(inv_std.clone()),
-            );
-            let normalized = Wgpu::float_add(
-                Wgpu::float_mul(xhat, broadcast(gamma.clone())),
-                broadcast(beta.clone()),
-            );
-            [mean, variance, inv_std, silu_value(normalized)]
-        });
     let device = input.device();
-    let update = |running: Tensor<1>, observed: Primitive| {
-        let observed = Tensor::<1>::from_primitive::<Wgpu>(observed).autodiff();
-        (running.to_device(&device) * (1.0 - bn.momentum) + observed * bn.momentum).detach()
+    let running_mean = bn.running_mean.value_sync().to_device(&device);
+    let running_var = bn.running_var.value_sync().to_device(&device);
+    let fast = || {
+        if [&running_mean, &running_var]
+            .iter()
+            .any(|t| t.dims() != channels || t.dtype() != input.dtype())
+        {
+            return None;
+        }
+        let [Some(a), Some(b)] = [&running_mean, &running_var].map(|v| {
+            v.clone()
+                .without_autodiff()
+                .try_into_primitive::<Wgpu>()
+                .ok()
+        }) else {
+            return None;
+        };
+        channel_stats::forward(&x, &gamma, &beta, bn.epsilon, [&a, &b], bn.momentum)
     };
-    bn.running_mean
-        .update(update(bn.running_mean.value_sync(), mean.clone()));
-    bn.running_var
-        .update(update(bn.running_var.value_sync(), variance));
+    let [mean, inv_std, y] = if let Some([mean, updated_var, inv_std, y, updated_mean]) = fast() {
+        bn.running_mean
+            .update(Tensor::<1>::from_primitive::<Wgpu>(updated_mean).autodiff());
+        bn.running_var
+            .update(Tensor::<1>::from_primitive::<Wgpu>(updated_var).autodiff());
+        [mean, inv_std, y]
+    } else {
+        let mean = channel_mean(x.clone());
+        let centered = Wgpu::float_sub(x.clone(), mean.clone());
+        let variance = channel_mean(Wgpu::float_mul(centered.clone(), centered));
+        let mean = Wgpu::float_reshape(mean, gamma.shape.clone());
+        let variance = Wgpu::float_reshape(variance, gamma.shape.clone());
+        let inv_std = Wgpu::float_recip(Wgpu::float_sqrt(Wgpu::float_add_scalar(
+            variance.clone(),
+            bn.epsilon.into(),
+        )));
+        let broadcast = |t| Wgpu::float_reshape(t, [1, x.shape[1], 1, 1].into());
+        let xhat = Wgpu::float_mul(
+            Wgpu::float_sub(x.clone(), broadcast(mean.clone())),
+            broadcast(inv_std.clone()),
+        );
+        let normalized = Wgpu::float_add(
+            Wgpu::float_mul(xhat, broadcast(gamma.clone())),
+            broadcast(beta.clone()),
+        );
+        let update = |running: Tensor<1>, observed: Primitive| {
+            let observed = Tensor::<1>::from_primitive::<Wgpu>(observed).autodiff();
+            (running * (1.0 - bn.momentum) + observed * bn.momentum).detach()
+        };
+        bn.running_mean.update(update(running_mean, mean.clone()));
+        bn.running_var.update(update(running_var, variance));
+        [mean, inv_std, silu_value(normalized)]
+    };
 
     let op = BatchNormSilu
         .prepare::<NoCheckpointing>([x_node, gamma_node, beta_node])
@@ -262,6 +284,7 @@ mod tests {
             input.clone().slice_dim(2, 0..28).slice_dim(3, 0..21),
             input.clone().slice_dim(2, 0..26).slice_dim(3, 0..26),
             input.clone().slice_dim(2, 1..6),
+            input.clone().slice_dim(2, 0..2).slice_dim(3, 0..7),
         ] {
             let x = sample.clone().require_grad();
             let x_ref = x.clone().detach().require_grad();
@@ -335,8 +358,15 @@ mod tests {
             let parameter = Tensor::<1>::ones([channels], &device)
                 .try_into_primitive::<Wgpu>()
                 .unwrap();
-            let [mean, variance, _, _] =
-                super::channel_stats::forward(&x, &parameter, &parameter, 1e-3).unwrap();
+            let [mean, variance, _, _, _] = super::channel_stats::forward(
+                &x,
+                &parameter,
+                &parameter,
+                1e-3,
+                [&parameter, &parameter],
+                1.,
+            )
+            .unwrap();
             let read = |t| {
                 Tensor::<1>::from_primitive::<Wgpu>(t)
                     .into_data()

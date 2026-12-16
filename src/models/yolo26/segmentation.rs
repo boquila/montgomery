@@ -166,6 +166,7 @@ impl MaskBranchConfig {
 }
 
 /// YOLO26-seg model output: the shared end-to-end detection decode plus the mask tensors.
+#[derive(Clone)]
 pub struct SegmentOutput {
     /// Decoded end-to-end detection predictions in model-input space.
     pub decoded: DecodedPredictions,
