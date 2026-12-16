@@ -129,11 +129,21 @@ pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3
         let weight = conv.weight.val();
         let [outputs, inputs, kh, kw] = weight.dims();
         debug_assert_eq!([kh, kw], [1, 1]);
-        // A single reduction across a large feature map leaves too few
-        // independent filter gradients for narrow heads. Split the spatial
-        // axis and let autodiff sum the partials over images and tiles.
         let [batch, _, height, width] = input.dims();
         let pixels = height * width;
+        // A one-channel head is a dot product at each pixel. Using a reduction
+        // also avoids degenerate batched GEMMs for the input gradient.
+        if outputs == 1 {
+            let projection = (input * weight.reshape([1, inputs, 1, 1]))
+                .sum_dim(1)
+                .reshape([batch, 1, pixels]);
+            return match &conv.bias {
+                Some(bias) => projection + bias.val().reshape([1, 1, 1]),
+                None => projection,
+            };
+        }
+        // Split the spatial axis so autodiff can sum filter gradients over
+        // images and tiles instead of serializing a large spatial reduction.
         let blocks = if pixels >= 4096
             && pixels.is_multiple_of(256)
             && batch * (pixels / 256) <= (128 << 20) / size_of::<f32>() / inputs / outputs
@@ -669,18 +679,22 @@ mod tests {
     #[cfg(feature = "training")]
     #[test]
     fn tiled_predictions_match_convolution_and_its_gradients() {
-        check_tiled_predictions(Device::flex(), 32, 128);
+        for outputs in [1, 2, 4] {
+            check_tiled_predictions(Device::flex(), 32, 128, outputs);
+        }
     }
 
     #[cfg(feature = "training")]
     #[test]
     #[ignore = "requires a WGPU device"]
     fn wgpu_tiled_predictions_match_convolution_and_its_gradients() {
-        check_tiled_predictions(crate::default_wgpu_device().0, 160, 160);
+        for outputs in [1, 2, 4] {
+            check_tiled_predictions(crate::default_wgpu_device().0, 160, 160, outputs);
+        }
     }
 
     #[cfg(feature = "training")]
-    fn check_tiled_predictions(device: Device, h: usize, w: usize) {
+    fn check_tiled_predictions(device: Device, h: usize, w: usize, outputs: usize) {
         use burn::{module::Param, tensor::TensorData};
         let device = device.autodiff();
         // Binary fractions keep the products and sums exact across reduction orders.
@@ -690,11 +704,11 @@ mod tests {
                 .collect();
             Tensor::<4>::from_data(TensorData::new(samples, shape), &device)
         };
-        let mut conv = Conv2dConfig::new([16, 4], [1, 1]).init(&device);
-        conv.weight = Param::from_tensor(data([4, 16, 1, 1]));
-        conv.bias = Some(Param::from_tensor(Tensor::zeros([4], &device)));
+        let mut conv = Conv2dConfig::new([16, outputs], [1, 1]).init(&device);
+        conv.weight = Param::from_tensor(data([outputs, 16, 1, 1]));
+        conv.bias = Some(Param::from_tensor(Tensor::zeros([outputs], &device)));
         let x = data([2, 16, h, w]).require_grad();
-        let dy = data([2, 4, h, w]).flatten(2, 3);
+        let dy = data([2, outputs, h, w]).flatten(2, 3);
         let expected = conv.forward(x.clone()).flatten(2, 3);
         let actual = pointwise_predictions(&conv, x.clone());
         assert_eq!(
@@ -704,10 +718,20 @@ mod tests {
         let reference = (expected * dy.clone()).sum().backward();
         let grads = (actual * dy).sum().backward();
         for tensor in [x, conv.weight.val()] {
-            assert_eq!(
-                tensor.grad(&grads).unwrap().into_data(),
-                tensor.grad(&reference).unwrap().into_data()
-            );
+            // A single multiplication can produce -0 where a convolution
+            // accumulates into +0. Compare values exactly, including all nonzeros.
+            let actual = tensor.grad(&grads).unwrap().into_data();
+            let expected = tensor.grad(&reference).unwrap().into_data();
+            assert_eq!(actual.shape(), expected.shape());
+            for (index, (a, b)) in actual
+                .as_slice::<f32>()
+                .unwrap()
+                .iter()
+                .zip(expected.as_slice::<f32>().unwrap())
+                .enumerate()
+            {
+                assert_eq!(a, b, "{outputs} outputs, gradient element {index}");
+            }
         }
         let bias = conv.bias.unwrap().val();
         assert_eq!(

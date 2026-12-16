@@ -19,6 +19,16 @@ pub(super) fn resize_bilinear_align_corners(x: Tensor<4>, size: [usize; 2]) -> T
 
 pub(super) fn upsample_nearest(input: Tensor<4>, scale: usize) -> Tensor<4> {
     let [_, _, height, width] = input.dims();
+    // Expanding singleton axes gives each source pixel an explicit scale-by-scale
+    // sum in backward, even for strided gradients from a channel split.
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff() {
+        let [b, c, h, w] = input.dims();
+        return input
+            .reshape([b, c, h, 1, w, 1])
+            .expand([b, c, h, scale, w, scale])
+            .reshape([b, c, h * scale, w * scale]);
+    }
     interpolate(
         input,
         InterpolateOptions::new(InterpolateMode::Nearest)
@@ -68,6 +78,11 @@ mod tests {
         .permute([0, 3, 1, 2])
         .require_grad();
         let direct = upsample_nearest(x.clone(), 4);
+        let expected = interpolate(
+            x.clone(),
+            InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([12, 20]),
+        );
+        assert_eq!(direct.to_data(), expected.to_data());
         let repeated = upsample_nearest_2x(upsample_nearest_2x(x.clone()));
         assert_eq!(direct.to_data(), repeated.to_data());
         let dy = Tensor::<4>::from_data(
@@ -83,5 +98,14 @@ mod tests {
             x.grad(&grad).unwrap().to_data(),
             x.grad(&reference).unwrap().to_data()
         );
+        // Test a split like the P4 skip in a 416 px feature pyramid, with
+        // independent contributions from the lateral and upsampled branches.
+        let input = Tensor::<4>::ones([4, 64, 26, 26], &device).require_grad();
+        let up = upsample_nearest_2x(input.clone());
+        let other = Tensor::<4>::zeros_like(&up);
+        let joined = Tensor::cat(vec![up, other], 1);
+        let loss = joined.sum() + input.clone().sum();
+        let grad = input.grad(&loss.backward()).unwrap().into_data();
+        assert_eq!(grad.as_slice::<f32>().unwrap(), vec![5.0; 4 * 64 * 26 * 26]);
     }
 }

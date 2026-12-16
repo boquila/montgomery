@@ -225,10 +225,6 @@ impl DinoPoint {
         for (conv, r) in self.refine.iter().zip([2, 1]) {
             x = relu(conv.forward(resize_bilinear_align_corners(x, [h / r, w / r])));
         }
-        PointOutput {
-            heatmap: self.heatmap.forward(x.clone()),
-            offsets: self.offsets.forward(x),
-            stride: self.stride,
-        }
+        PointOutput::project(self.stride, &self.heatmap, &self.offsets, x)
     }
 }
