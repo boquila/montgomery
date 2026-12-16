@@ -2,19 +2,106 @@
 
 Measured on 16 December 2026 on a shared Windows workstation with a Ryzen 9 9950X3D, GeForce RTX 5080, NVIDIA 610.88 and Rust 1.100.0. All runs used FP32 and release binaries with the `training` feature. Small differences can reflect other activity on the machine.
 
-**Hold the merge if every workload must match or beat the baseline.** Thirteen of 14 GPU models improved median latency by 14–31% in alternating runs. All four batch tests improved throughput. Warm YOLO26n training throughput rose 31.4% for classification, 1.4% for detection and 2.1% for segmentation. The 21 paired short jobs finished 9.2% faster overall.
+**All four latency retests and both short training jobs improved.** YOLO26n segmentation GPU p95 fell from 5.09 to 4.22 ms. Its median 1280 px training time fell from 7.38 to 6.10 s. The three Flex CPU medians fell by 2.7–5.2%. Classifier top-1 on the original three seeds rose from 95.50% to 96.33%. Across all six seeds, both builds reached 95.75% top-1. Top-5 rose from 99.42% to 99.67%. After three training epochs, six-seed mean mAP was lower by 0.28 points for detector boxes, 0.31 for segmenter boxes and 0.02 for masks. The intervals include zero. Fixed-weight scores agreed within 0.00001 points. See the [follow-up](#follow-up-after-the-regression-fixes) for timings, additional seeds and correctness checks.
 
-The follow-up trials identified three areas to review.
-
-- YOLOv3-Tiny GPU median latency rose from 2.33 to 3.23 ms (+38.6%). The faster large-filter implementation lost the GPU device during mixed-model prediction.
-- YOLO26n segmentation GPU p95 rose from 5.13 to 6.10 ms (+18.7%) despite a 20.1% faster median. Its 1280 px short training jobs also ran slower (+4.1%).
-- Mean classifier top-1 after three epochs with a new head fell from 95.5% to 94.5% across three seeds. With identical fresh heads, top-1 and top-5 matched for all three seeds. Fixed-weight box and mask mAP agreed within 0.00001 percentage points across nine models.
-
-CPU median latency was 0.6–1.4% higher in the longer trials. Differences this small are hard to separate from workstation load.
+YOLOv3-Tiny remains outside this follow-up. Its earlier GPU median rose from 2.33 to 3.23 ms (+38.6%). The experiment with a faster large-filter implementation lost the GPU device during mixed-model prediction and was discarded.
 
 [Trial data and hashes](burn-upgrade.json) · [Comparison data](burn-upgrade.csv) · [Montgomery and Ultralytics comparison](performance-comparison.MD)
 
-## Training
+## Follow-up after the regression fixes
+
+We compared release binaries from `fb0c1a2` and `0a073d3` on the same machine. Later sections preserve the earlier upgrade measurements. The [JSON](burn-upgrade.json) groups these new trials under `regression_fixes`. The [CSV](burn-upgrade.csv) labels them `followup`.
+
+### Latency
+
+We alternated 12 process pairs per workload, reversing the order each time. Each process primed the ordered inputs once, then timed both passes. CPU tests used eight Rayon threads and the first three images (72 timings per build). GPU tests used all eight images (192 timings per build). The table shows pooled medians and nearest-rank p95. The final column gives the median of load time plus the first prediction per process.
+
+| Workload | Old ms | Fixed ms | Change | p95 ms, old / fixed | Load + first ms, old / fixed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cpu-yolov8n` | 25.75 | 25.04 | -2.7% | 27.63 / 27.37 | 42.75 / 36.59 |
+| `cpu-yolo26n` | 26.40 | 25.12 | -4.9% | 29.48 / 28.45 | 47.08 / 37.45 |
+| `cpu-yolo26n-cls` | 4.89 | 4.64 | -5.2% | 5.30 / 4.87 | 16.58 / 13.55 |
+| `gpu-yolo26n-seg` | 4.52 | 3.54 | -21.6% | 5.09 / 4.22 | 612.16 / 572.35 |
+
+The first GPU graph capture could run out of planned memory. The cache then permanently skipped that shape. [Graph capture](../src/dense_graph.rs) now retries once with the same input and grid before falling back to eager execution. On the first photo, median latency after priming was 4.83 / 3.76 ms (old / fixed). On its second pass it was 4.56 / 3.65 ms.
+
+[Flex inference](../src/models/conv/flex.rs) copies padded 3×3 patches in channel order and uses the existing pointwise convolution for the product. This path requires one contiguous FP32 image and at most 16 MiB of patches. Other layouts keep the native convolution. [Prepared SiLU](../src/models/conv.rs) uses a vectorizable polynomial with scalar fallback for tails and outliers. The scalar comparison test covers the range from −80 to 80 in steps of 1/1024, plus nonfinite inputs.
+
+### Training
+
+The shared [prediction head](../src/models/conv.rs) splits large spatial reductions into 256-pixel tiles, capping partial weight gradients at 128 MiB. This exposes parallel work for narrow projections. Flex and WGPU tests compare outputs, input gradients, filter gradients and bias gradients against native convolution on exactly representable inputs.
+
+These are median end-to-end times across four alternating runs per build. All runs include startup and checkpoints. The first fixed-build run took 9.95 s for YOLO11n and 10.23 s for YOLO26n. These executables had different prior workloads. The medians describe repeated jobs and do not establish cold-start parity.
+
+| Workload | Old s | Fixed s | Change |
+| --- | ---: | ---: | ---: |
+| `yolo11n-segment` | 3.91 | 2.89 | -26.3% |
+| `yolo26n-segment-1280px` | 7.38 | 6.10 | -17.3% |
+
+To check sensitivity to startup, we made a byte-identical copy at a fresh executable path for each job and reversed the order for the second pair. We left the driver and system caches intact. Both jobs completed faster on the update in both orders. Each cell gives baseline / fixed in seconds.
+
+| Workload | Pair 1 | Pair 2 |
+| --- | ---: | ---: |
+| `yolo11n-segment` | 23.32 / 11.27 | 23.13 / 11.32 |
+| `yolo26n-segment-1280px` | 23.33 / 15.35 | 23.02 / 15.29 |
+
+We also repeated the 640 px training workloads with 2,048 images at batch 32 for detection and 512 at batch 16 for segmentation. Throughput is the median of the three runs after priming. Scores are mean mAP50–95 percentages on 192 held-out images, using the baseline evaluator for both builds.
+
+| Model | Old img/s | Fixed img/s | Change | Box, old / fixed | Mask, old / fixed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `yolo26n` | 222.93 | 230.22 | +3.3% | 28.87 / 28.63 | — |
+| `yolo26n-seg` | 118.48 | 128.99 | +8.9% | 18.18 / 18.00 | 14.38 / 14.30 |
+
+All three mean scores above were lower, by 0.08–0.24 percentage points. For a second comparison, we kept the first measured run with seed zero and added seeds one and two, then three through five. The same baseline evaluator scored each pair.
+
+| mAP50–95, old / fixed | Seed 0 | Seed 1 | Seed 2 |
+| --- | ---: | ---: | ---: |
+| Detector boxes | 30.10 / 27.91 | 27.76 / 29.14 | 29.38 / 27.82 |
+| Segmenter boxes | 18.31 / 17.14 | 19.57 / 18.78 | 19.07 / 19.61 |
+| Masks | 13.86 / 13.53 | 15.35 / 14.64 | 14.99 / 15.43 |
+
+| mAP50–95, old / fixed | Seed 3 | Seed 4 | Seed 5 |
+| --- | ---: | ---: | ---: |
+| Detector boxes | 27.16 / 28.27 | 30.33 / 29.72 | 27.80 / 27.96 |
+| Segmenter boxes | 17.72 / 18.35 | 18.17 / 18.90 | 19.81 / 18.01 |
+| Masks | 13.61 / 14.31 | 14.13 / 14.98 | 15.47 / 14.38 |
+
+| Six-seed mean | Old | Fixed | Change in points | 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Detector boxes | 28.75 | 28.47 | -0.28 | -1.79 to +1.22 |
+| Segmenter boxes | 18.78 | 18.47 | -0.31 | -1.44 to +0.83 |
+| Masks | 14.57 | 14.54 | -0.02 | -0.87 to +0.82 |
+
+Changes use unrounded scores. The intervals estimate the uncertainty in the mean change across training seeds on this split. We used the paired Student t interval with five degrees of freedom on the six differences. The sample is small, and a three-epoch run can vary even at a fixed seed. This comparison cannot establish equivalent accuracy after full training.
+
+### Classifier transfer
+
+For a missing class, [transfer](../src/training/runtime.rs) now draws the weight column and bias from separate ChaCha20 streams keyed by the training seed, parameter name and exact class name. It retains the linear layer’s uniform bound. Matching classes keep their checkpoint values. Reordering or adding classes preserves each new class’s initialization. This changes the initial weights for previously unseen classes. Resume uses the saved weights.
+
+The same three seeds and 200-image split were used during development, including trials with other initialization schemes. These scores describe the measured runs. They cannot establish a general accuracy improvement. Each cell gives baseline / fixed in percent. Both validators agreed on every checkpoint. The shared-projection control uses the identical [starting weights](#matching-the-initial-classifier-weights) on both builds.
+
+| Initialization and score | Seed 0 | Seed 1 | Seed 2 | Mean |
+| --- | ---: | ---: | ---: | ---: |
+| Transfer Top-1 | 94.50 / 96.50 | 95.00 / 95.50 | 97.00 / 97.00 | 95.50 / 96.33 |
+| Transfer Top-5 | 100.00 / 99.50 | 99.50 / 100.00 | 99.00 / 99.50 | 99.50 / 99.67 |
+| Shared Top-1 | 94.50 / 94.50 | 96.50 / 96.50 | 96.00 / 96.00 | 95.67 / 95.67 |
+| Shared Top-5 | 99.50 / 99.50 | 100.00 / 100.00 | 99.50 / 99.50 | 99.67 / 99.67 |
+
+After fixing the implementation we tested three additional seeds on the same split. Across all six seeds, mean top-1 was 95.75% / 95.75%.
+
+| Transfer | Seed 3 | Seed 4 | Seed 5 | Mean |
+| --- | ---: | ---: | ---: | ---: |
+| Top-1 | 96.50 / 95.50 | 94.50 / 93.50 | 97.00 / 96.50 | 96.00 / 95.17 |
+| Top-5 | 99.00 / 100.00 | 99.50 / 99.50 | 99.50 / 99.50 | 99.33 / 99.67 |
+
+### Prediction checks
+
+- All 29 ignored WGPU tests passed in release mode with one test thread at `0cbd6d7`, which adds the GPU gradient check to the timed code.
+- Automatic GPU predictions matched eager execution exactly for 641 comparisons in each of three fresh processes across 13 models. YOLOv3-Tiny was excluded.
+- Across eight fixed-weight detectors and segmenters, the largest change in box or mask mAP50–95 was 0.000009 percentage points on 192 images.
+- On the eight photos for each of the three CPU models, all 82 detections and classification results retained class IDs and ordering. The largest coordinate change was 0.000140 px and the largest confidence change was 0.00000310. On the reference image, YOLO26n CPU and GPU box edges differed by at most 0.000150 px.
+
+## Original training comparison
 
 The baseline was Montgomery `fb0c1a2` on Burn 0.23.0-pre.1, CubeCL 0.12.0-pre.1 and CubeK 0.4.0-pre.1. The updated build pins [Burn e967b0b](https://github.com/tracel-ai/burn/commit/e967b0bb097c920e22d2a2a9f3bcbddff43b655c), [CubeCL 831ada8](https://github.com/tracel-ai/cubecl/commit/831ada82cdb14650934fccc1e68db8edf2fe51e3) and [CubeK 0efb609](https://github.com/tracel-ai/cubek/commit/0efb609a06eb1928bc171ce1d7708935e5db9077). In paired columns the baseline comes first. The training binary predates the final inference changes to replay and the Winograd filter limit. Training and validation use the standard device. The JSON records both executable hashes. The timing builds predate a subsequent fix that restores the standard allocator for distillation. None of the timed workloads uses distillation.
 
@@ -286,13 +373,9 @@ We repeated both slower paired jobs four more times per build in alternating ord
 | `yolo11n-segment` | 3.91 | 2.83 | -27.7% |
 | `yolo26n-segment-1280px` | 7.25 | 7.55 | +4.1% |
 
-## Merge decision
-
-Keep the upgrade on its branch until the slower workloads are resolved. When evaluating the next change, run the mixed-model check before timing YOLOv3-Tiny. Compare both the first prediction after priming and the second pass for YOLO26n segmentation. Include the 1280 px training job and all three CPU workloads in alternating trials.
-
-For classifier transfer, compare the ten-class projection immediately after each backend initializes it. Use both the normal transfer path and identical starting weights to distinguish changes in initialization from differences in training.
-
 ## Reproduction
+
+For the follow-up, exclude YOLOv3-Tiny from the weights directory. Run the four latency workloads in 12 alternating pairs and the two short training jobs in four alternating pairs. Keep all timed samples, including the first after priming. For the startup check, copy the binaries to fresh paths before every run and use two alternating pairs per training workload. Use seeds zero through five for classifier transfer, detection and segmentation. Use zero through two for the shared-projection control. Run the mixed-model check three times with the 13 remaining Burnpacks.
 
 Build the baseline first and retain its binaries and lockfile before applying the upgrade. Use the same input files on both builds. The [JSON](burn-upgrade.json) records SHA-256 hashes, dataset fingerprints, model settings and individual measurements. The workloads follow the [existing report](performance-comparison.MD#reproduce-the-comparison). Both builds used the same local Burnpacks. Some of their hashes differ from the earlier report. Use the hashes here to identify these inputs.
 
