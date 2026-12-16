@@ -387,6 +387,14 @@ struct Report {
     version: String,
     platform: String,
     rows: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failures: Vec<Failure>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Failure {
+    case: Case,
+    error: String,
 }
 
 fn measure(case: Case) -> Result<Row> {
@@ -435,16 +443,22 @@ fn isolated(case: &Case) -> Result<Row> {
         .arg("__bench-case")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     serde_json::to_writer(child.stdin.take().ok_or("missing worker input")?, case)?;
     let output = child.wait_with_output()?;
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(
-            "{} batch {} failed ({})",
-            case.model, case.batch, output.status
+            "{} batch {} failed ({}) {}",
+            case.model,
+            case.batch,
+            output.status,
+            diagnostics.trim()
         )
         .into());
     }
+    eprint!("{diagnostics}");
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
@@ -535,9 +549,13 @@ pub(super) fn run(args: Args) -> Result<ExitCode> {
         version: env!("CARGO_PKG_VERSION").into(),
         platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         rows: Vec::new(),
+        failures: Vec::new(),
     };
     let baseline = if let Some(path) = &args.compare {
         let old: Report = serde_json::from_slice(&fs::read(path)?)?;
+        if !old.failures.is_empty() {
+            return Err("baseline has failed cases. Save a complete run before comparing".into());
+        }
         if old.schema != report.schema || old.release != release || old.rows.is_empty() {
             return Err(
                 "comparison requires a nonempty report of the same format and build profile".into(),
@@ -580,13 +598,27 @@ pub(super) fn run(args: Args) -> Result<ExitCode> {
                 c.runs
             );
         }
-        let mut row = isolated(c)?;
         let old = baseline.as_ref().map(|b| &b.rows[i]);
-        if let Some(b) = old {
-            row.compare(b)?;
-        }
+        let result = isolated(c).and_then(|mut row| {
+            if let Some(b) = old {
+                row.compare(b)?;
+            }
+            Ok(row)
+        });
+        let row = match result {
+            Ok(row) => row,
+            Err(error) => {
+                eprintln!("{error}");
+                report.failures.push(Failure {
+                    case: c.clone(),
+                    error: error.to_string(),
+                });
+                failed = true;
+                continue;
+            }
+        };
         if !args.json {
-            if i == 0 {
+            if report.rows.is_empty() {
                 let adapter = match &row.measurement {
                     Measurement::Train(t) => &t.adapter,
                     Measurement::Predict(p) => p.adapter.as_deref().unwrap_or("CPU"),
