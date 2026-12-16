@@ -850,7 +850,7 @@ impl Default for BenchmarkOptions {
 }
 
 /// Synchronized latency and throughput measurements from [`Predictor::benchmark`].
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InferenceBenchmark {
     pub warmup_runs: usize,
     pub timed_runs: usize,
@@ -2453,24 +2453,54 @@ impl Predictor {
     /// host result. Call this immediately after constructing the predictor when
     /// `first_inference_ms` should represent a cold inference.
     pub fn benchmark(&self, options: BenchmarkOptions) -> Result<InferenceBenchmark> {
-        if options.timed_runs == 0 {
-            return Err("timed benchmark runs must be at least 1".into());
+        self.benchmark_batch(options, 1)
+    }
+
+    /// Time one prediction batch per sample, including preprocessing and host readback.
+    /// Latencies are per batch. Throughput counts individual images.
+    pub fn benchmark_batch(
+        &self,
+        options: BenchmarkOptions,
+        batch: usize,
+    ) -> Result<InferenceBenchmark> {
+        if options.timed_runs == 0 || batch == 0 {
+            return Err("timed benchmark runs and batch must be at least 1".into());
         }
         let size = self.input_size as u32;
-        let image = DynamicImage::new_rgb8(size, size);
+        let images = vec![DynamicImage::new_rgb8(size, size); batch];
+        let predict = || -> Result<()> {
+            if batch == 1 {
+                self.inference(&images[0])?;
+            } else {
+                match self.task() {
+                    ModelTask::Detection => {
+                        self.predict_batch(&images);
+                    }
+                    ModelTask::Segmentation => {
+                        self.predict_segmentation_batch(&images)?;
+                    }
+                    _ => {
+                        return Err(
+                            "batch inference requires a detector or instance segmenter".into()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        };
 
         let first_started = std::time::Instant::now();
-        self.inference(&image)?;
+        predict()?;
         let first_inference_ms = first_started.elapsed().as_secs_f64() * 1e3;
         for _ in 0..options.warmup_runs {
-            self.inference(&image)?;
+            predict()?;
         }
 
         let timed_started = std::time::Instant::now();
         let mut samples = Vec::with_capacity(options.timed_runs);
         for _ in 0..options.timed_runs {
             let started = std::time::Instant::now();
-            self.inference(&image)?;
+            predict()?;
             samples.push(started.elapsed().as_secs_f64() * 1e3);
         }
         let timed_seconds = timed_started.elapsed().as_secs_f64();
@@ -2485,7 +2515,7 @@ impl Predictor {
             p95_ms: benchmark_percentile(&samples, 0.95),
             min_ms: samples[0],
             max_ms: samples[samples.len() - 1],
-            inferences_per_second: options.timed_runs as f64 / timed_seconds,
+            inferences_per_second: options.timed_runs as f64 * batch as f64 / timed_seconds,
         })
     }
 

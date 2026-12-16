@@ -1326,10 +1326,100 @@ fn spawn_training(
     validation_enabled: Option<bool>,
     checkpoint_interval: Option<usize>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    on_training_thread(move || {
+        train_inner(
+            request,
+            probe_only,
+            validation_enabled,
+            checkpoint_interval,
+            None,
+        )
+    })
+}
+
+/// Timing data for the CLI's bounded, checkpoint-free training benchmark.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TrainingBenchmark {
+    pub model: ModelId,
+    pub adapter: String,
+    pub dataset_fingerprint: String,
+    pub images: usize,
+    pub input_size: usize,
+    pub epoch_ms: Vec<f64>,
+    pub losses: Vec<f32>,
+}
+
+// Hash only the measured split. Relative names allow a replay from a different checkout.
+fn benchmark_dataset_hash(
+    dataset: &crate::training::data::ResolvedDataset,
+) -> crate::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(dataset.format.to_string());
+    hash.update(serde_json::to_vec(&dataset.class_names)?);
+    let mut add_file = |path: &std::path::Path| -> crate::Result<()> {
+        let name = path
+            .strip_prefix(&dataset.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        hash.update(name.as_bytes());
+        let mut file = std::fs::File::open(path)?;
+        hash.update(file.metadata()?.len().to_le_bytes());
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(())
+    };
+    for path in &dataset.train_images {
+        add_file(path)?;
+        if matches!(
+            dataset.format,
+            DatasetFormat::Yolo | DatasetFormat::PointDetect
+        ) {
+            let label = crate::training::data::manifest::yolo_label_path(path);
+            if label.try_exists()? {
+                add_file(&label)?;
+            }
+        }
+    }
+    if let Some(path) = &dataset.train_annotations {
+        add_file(path)?;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Runs the normal optimizer, data pipeline and EMA, without publishing checkpoints.
+#[doc(hidden)]
+pub fn benchmark_training(
+    request: TrainingRequest,
+    steps: usize,
+) -> crate::Result<TrainingBenchmark> {
+    if steps == 0
+        || request.dry_run
+        || matches!(request.initialization, TrainingInitialization::Resume(_))
+    {
+        return Err("benchmark requires a fresh run and a positive step count".into());
+    }
+    on_training_thread(move || {
+        let mut result = TrainingBenchmark::default();
+        train_inner(
+            request,
+            false,
+            Some(false),
+            None,
+            Some((steps, &mut result)),
+        )?;
+        Ok(result)
+    })
+}
+
+fn on_training_thread<T: Send + 'static>(
+    work: impl FnOnce() -> crate::Result<T> + Send + 'static,
+) -> crate::Result<T> {
     let worker = std::thread::Builder::new()
         .name("montgomery-training".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || train_inner(request, probe_only, validation_enabled, checkpoint_interval))?;
+        .spawn(work)?;
     worker.join().map_err(|_| {
         Box::<dyn Error + Send + Sync>::from("native training worker thread panicked")
     })?
@@ -1362,6 +1452,7 @@ fn train_inner(
     probe_only: bool,
     validation_enabled: Option<bool>,
     checkpoint_interval: Option<usize>,
+    benchmark: Option<(usize, &mut TrainingBenchmark)>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let resume = match &request.initialization {
         TrainingInitialization::Resume(path) => Some(path),
@@ -1404,7 +1495,7 @@ fn train_inner(
         .map(|manifest| manifest.config.data.clone())
         .or_else(|| request.data.clone())
         .ok_or("scratch and pretrained training require --data")?;
-    let dataset = DatasetManifest::load(&dataset_path)?;
+    let mut dataset = DatasetManifest::load(&dataset_path)?;
     let point_variant = if resume.is_none() && dataset.format == DatasetFormat::PointDetect {
         match model_id {
             ModelId::DinoEmbeddings(scale) => Some(ModelId::DinoPoints(scale)),
@@ -1511,10 +1602,27 @@ fn train_inner(
     let validation_device = device.clone();
     let device = device.autodiff();
     device.seed(config.seed);
-    eprintln!("Training adapter: {adapter}");
+    if benchmark.is_none() {
+        eprintln!("Training adapter: {adapter}");
+    }
     let epoch = resume_manifest
         .as_ref()
         .map_or(0, |value| value.state.epoch as u64);
+    let benchmark = if let Some((steps, stats)) = benchmark {
+        let limit = steps
+            .checked_mul(config.batch_size)
+            .ok_or("benchmark image count overflow")?;
+        dataset.train_images.truncate(limit);
+        stats.model = config.model.architecture;
+        stats.adapter = adapter.clone();
+        stats.images = dataset.train_images.len();
+        stats.input_size = config.model.input_size[0];
+        stats.dataset_fingerprint = benchmark_dataset_hash(&dataset)?;
+        Some(stats)
+    } else {
+        None
+    };
+    let benchmarking = benchmark.is_some();
     let batch_count = dataset.train_images.len().div_ceil(config.batch_size);
     if batch_count == 0 {
         return Err("training split produces no batches".into());
@@ -1586,6 +1694,7 @@ fn train_inner(
                 RunTaskOptions {
                     dry_run: request.dry_run,
                     probe_only,
+                    benchmark,
                     resume,
                     device: &device,
                 },
@@ -1637,6 +1746,7 @@ fn train_inner(
                 RunTaskOptions {
                     dry_run: request.dry_run,
                     probe_only,
+                    benchmark,
                     resume,
                     device: &device,
                 },
@@ -1710,6 +1820,7 @@ fn train_inner(
                 RunTaskOptions {
                     dry_run: request.dry_run,
                     probe_only,
+                    benchmark,
                     resume,
                     device: &device,
                 },
@@ -1742,6 +1853,7 @@ fn train_inner(
                 RunTaskOptions {
                     dry_run: request.dry_run,
                     probe_only,
+                    benchmark,
                     resume,
                     device: &device,
                 },
@@ -1832,10 +1944,10 @@ fn train_inner(
             );
         }
     }?;
-    if !request.dry_run && !probe_only && request.export_artifacts {
+    if !benchmarking && !request.dry_run && !probe_only && request.export_artifacts {
         export_run_artifacts(&run)?;
     }
-    if !request.dry_run && !probe_only {
+    if !benchmarking && !request.dry_run && !probe_only {
         write_run_summary(&run)?;
     }
     Ok(run)
@@ -1905,8 +2017,8 @@ fn export_run_artifacts(run: &std::path::Path) -> Result<(), Box<dyn Error + Sen
     Ok(())
 }
 
-#[derive(Clone, Copy)]
 struct RunTaskOptions<'a> {
+    benchmark: Option<&'a mut TrainingBenchmark>,
     dry_run: bool,
     probe_only: bool,
     resume: Option<&'a PathBuf>,
@@ -2091,7 +2203,7 @@ fn run_task_with_optimizer<M, B, F, S, V>(
     mut trainer: Trainer,
     mut batches: S,
     mut rebuild_batches: F,
-    options: RunTaskOptions<'_>,
+    mut options: RunTaskOptions<'_>,
     mut validator: V,
     optimizer: (burn::optim::ModuleOptimizer, bool),
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>>
@@ -2117,7 +2229,14 @@ where
     }
     let frozen = model.frozen_parameters().into_iter().collect();
     let mut pending_checkpoint: Option<PendingCheckpoint> = None;
+    let first_epoch = trainer.state.epoch;
     while trainer.state.epoch < trainer.config.epochs {
+        if trainer.state.epoch != first_epoch {
+            batches = rebuild_batches(trainer.state.epoch as u64)?;
+            if batches.batch_count() == 0 {
+                return Err("rebuilt epoch contains no batches".into());
+            }
+        }
         if matches!(trainer.config.model.architecture, ModelId::EfficientNet(_)) {
             // Restart the dropout/stochastic-depth stream at each resumable epoch boundary.
             let seed = crate::training::data::loader::derived_seed(
@@ -2131,6 +2250,12 @@ where
                 .device
                 .seed(u64::from_le_bytes(seed[..8].try_into().unwrap()));
         }
+        let started = if options.benchmark.is_some() {
+            options.device.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
         let result = with_prefetch(&mut batches, options.device, None, |prefetched| {
             trainer.train_batches(
                 model,
@@ -2155,6 +2280,12 @@ where
         model = result.0;
         optimizer = result.1;
         trainer.state.ema_updates = ema_state.updates;
+        if let (Some(stats), Some(started)) = (options.benchmark.as_deref_mut(), started) {
+            options.device.sync()?;
+            stats.epoch_ms.push(started.elapsed().as_secs_f64() * 1000.);
+            stats.losses.push(result.2.mean_loss);
+            continue;
+        }
         let validation_due = trainer.config.validation_enabled
             && (trainer
                 .state
@@ -2289,12 +2420,6 @@ where
                 trainer.state.patience_counter
             );
             break;
-        }
-        if trainer.state.epoch < trainer.config.epochs {
-            batches = rebuild_batches(trainer.state.epoch as u64)?;
-            if batches.batch_count() == 0 {
-                return Err("rebuilt epoch contains no batches".into());
-            }
         }
     }
     if let Some(pending) = pending_checkpoint {
