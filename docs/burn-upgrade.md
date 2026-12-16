@@ -8,6 +8,54 @@ YOLOv3-Tiny remains outside this follow-up. Its earlier GPU median rose from 2.3
 
 [Trial data and hashes](burn-upgrade.json) · [Comparison data](burn-upgrade.csv) · [Montgomery and Ultralytics comparison](performance-comparison.MD)
 
+## Native CLI comparison
+
+The batch-4 training suite found five throughput losses above 5% on the RTX 5080.
+This measures steady-state training from scratch on generated images. The short
+jobs below include setup and checkpointing and use different datasets.
+
+The [baseline report](bench-main-train.json) uses `fb0c1a2` with the CLI from
+`39aa95b`. The [upgrade report](bench-upgrade-train.json) uses the runtime in
+`5fc587a`, including the GPU setup,
+point prediction and nearest-neighbor gradient changes. Each case used 64 images per
+epoch, two warmup epochs and five measured epochs. Throughput uses the median
+time over the five measured epochs. Each build ran the suite once. Differences
+of a few percent need repeated runs before drawing conclusions.
+
+| Model | Main images/s | Upgrade images/s | Change |
+|---|---:|---:|---:|
+| yolox-nano | 105.82 | 77.82 | −26.46% |
+| yolov8n | 179.56 | 180.38 | +0.46% |
+| yolov10n | 106.79 | 100.80 | −5.61% |
+| yolo11n | 140.33 | 134.43 | −4.20% |
+| yolo12n | 85.34 | 69.23 | −18.87% |
+| yolo26n | 91.76 | 78.98 | −13.92% |
+| yolov8n-seg | 126.10 | 135.55 | +7.49% |
+| yolo11n-seg | 112.85 | 108.65 | −3.72% |
+| yolo26n-seg | 66.11 | 55.52 | −16.02% |
+| yolov8n-cls | 516.95 | 557.06 | +7.76% |
+| yolo11n-cls | 319.18 | 365.28 | +14.44% |
+| yolo26n-cls | 321.60 | 369.87 | +15.01% |
+| yolo26n-point | 182.13 | 173.07 | −4.97% |
+
+Use the first command on the baseline and the second on the candidate build.
+Use a shared results directory if the builds are in different checkouts.
+
+```console
+cargo run --release --features training -- bench train --suite --save main.json
+cargo run --release --features training -- bench --compare main.json --save branch.json --fail-on-regression 5
+```
+
+Batch-1 inference used black images at native resolution for 13 Burnpacks covering
+YOLOv8n, YOLOv10n, YOLO11n, YOLO12n and YOLO26n, including segmentation,
+classification, depth and semantic segmentation where supported. GPU throughput
+improved by 9.35% to 64.82% over 100 timed calls after 15 warmups.
+CPU throughput improved for 12 of 13 models over 30 calls after five warmups.
+YOLOv8n classification fell by 3.63% on that pass. In four alternating pairs
+with 100 timed calls after ten warmups, its median throughput rose from 136.98
+to 139.56 images/s. Two pairs favored each build. These measurements exclude
+the first prediction. Startup varied across replays and shader cache histories.
+
 ## Follow-up after the regression fixes
 
 We compared release binaries from `fb0c1a2` and `0a073d3` on the same machine. Later sections preserve the earlier upgrade measurements. The [JSON](burn-upgrade.json) groups these new trials under `regression_fixes`. The [CSV](burn-upgrade.csv) labels them `followup`.
