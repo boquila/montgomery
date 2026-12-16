@@ -41,6 +41,10 @@ impl Runtime {
 
 static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
 
+pub(super) fn prepare_adapter(model: ModelId) -> Option<String> {
+    runtime(model).map(|runtime| crate::adapter_description(&runtime.device))
+}
+
 fn runtime(model: ModelId) -> Option<&'static Runtime> {
     if !matches!(
         model,

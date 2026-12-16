@@ -116,6 +116,8 @@ support batches larger than one. Adjust either benchmark with `--warmup` and `--
 `--save` creates a new JSON file with settings, hardware, measurements and input hashes.
 `--compare` reuses the saved settings and checks the inputs. A negative change means lower
 throughput. The optional threshold above returns exit code 1 if any case loses more than 5%.
+If a model fails during a sweep, the remaining cases still run. The report lists failures
+and the command exits unsuccessfully. Only a complete report can serve as a baseline.
 If timings vary widely, increase warmup and timed runs before judging a change.
 
 ## Datasets

@@ -2197,6 +2197,30 @@ impl Predictor {
         Self::with_gpu_options(checkpoint, PredictOptions::default())
     }
 
+    /// Initialize the same adapter and queue as [Self::new_on_gpu] without loading weights.
+    /// This lets the CLI measure device setup separately without opening a second device.
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    pub fn prepare_gpu(checkpoint: impl AsRef<Path>) -> Result<String> {
+        let metadata = Self::model_metadata(checkpoint.as_ref())?;
+        if let Some(model) = Self::graph_model(&metadata)
+            && let Some(adapter) = dense_graph::prepare_adapter(model)
+        {
+            return Ok(adapter);
+        }
+        Ok(default_wgpu_device().1)
+    }
+
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    fn graph_model(metadata: &ArtifactMetadata) -> Option<ModelId> {
+        // Recording uses several forwards. Bound its temporary allocations to the
+        // model's native resolution when an artifact requests a larger canvas.
+        let model = metadata.model_id?;
+        metadata
+            .input_size
+            .is_none_or(|size| size <= model.default_input_size())
+            .then_some(model)
+    }
+
     /// Load on the default GPU with explicit prediction thresholds.
     #[cfg(all(feature = "gpu", feature = "pretrained"))]
     pub fn with_gpu_options(
@@ -2212,20 +2236,14 @@ impl Predictor {
             let checkpoint = checkpoint.into();
             let options = options.validate()?;
             let metadata = Self::model_metadata(&checkpoint)?;
-            let model = metadata.model_id.expect("verified artifact architecture");
-            // Recording uses several forwards. Bound its temporary allocations to the
-            // model's native resolution when an artifact requests a larger canvas.
-            if metadata
-                .input_size
-                .is_some_and(|size| size > model.default_input_size())
-            {
+            let Some(model) = Self::graph_model(&metadata) else {
                 return Self::load_from_metadata(
                     checkpoint,
                     default_wgpu_device().0,
                     options,
                     metadata,
                 );
-            }
+            };
             let (mut predictor, graphs) = dense_graph::Session::load(model, |device| {
                 Self::load_from_metadata(checkpoint, device, options, metadata)
             })?;
@@ -3416,17 +3434,22 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
                 not(target_family = "wasm")
             )))]
             let device = Device::wgpu(DeviceKind::DefaultDevice);
-            let description = match device.as_dispatch() {
-                burn::backend::DispatchDevice::Cube(cube) => {
-                    let client = cube.client();
-                    let identity = &client.properties().identity;
-                    format!("{} ({})", identity.name, identity.fingerprint)
-                }
-                _ => format!("{device:?}"),
-            };
+            let description = adapter_description(&device);
             (device, description)
         })
         .clone()
+}
+
+#[cfg(feature = "gpu")]
+fn adapter_description(device: &burn::tensor::Device) -> String {
+    match device.as_dispatch() {
+        burn::backend::DispatchDevice::Cube(cube) => {
+            let client = cube.client();
+            let identity = &client.properties().identity;
+            format!("{} ({})", identity.name, identity.fingerprint)
+        }
+        _ => format!("{device:?}"),
+    }
 }
 
 #[cfg(all(
