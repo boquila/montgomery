@@ -85,6 +85,10 @@ The default trains YOLO26n at batch 4. To compare two builds, save a baseline on
 and replay it on the second. Both builds need the benchmark command. Run from the same
 working directory when using relative paths.
 
+Local release builds use thin LTO. This increases link time, particularly on the first
+build. To isolate runtime changes across revisions, set `CARGO_PROFILE_RELEASE_LTO=thin`
+for **both** builds. Published binaries use full LTO.
+
 ```console
 montgomery bench train --suite --save main.json
 montgomery bench --compare main.json --save branch.json --fail-on-regression 5

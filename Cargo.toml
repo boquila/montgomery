@@ -87,6 +87,10 @@ name = "check_replay"
 path = "tools/check_replay.rs"
 required-features = ["pretrained", "gpu"]
 
+[profile.release]
+# Inline across the Burn backend and optimizer boundaries in local release builds.
+lto = "thin"
+
 [profile.dev]
 # File and line numbers in panics without full debug info; cuts link time and target/ size.
 debug = "line-tables-only"
