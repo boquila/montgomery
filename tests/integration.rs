@@ -371,6 +371,51 @@ fn benchmarks_without_a_source() {
 }
 
 #[test]
+fn benchmark_replays_saved_cases_and_checks_regressions() {
+    let path =
+        std::env::temp_dir().join(format!("montgomery-{}-benchmark.json", std::process::id()));
+    let file = path.to_str().unwrap();
+    let first = montgomery(&[
+        "bench",
+        "--model",
+        "tests/assets/hot-dog-classifier.bpk",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        file,
+        "--json",
+    ]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let mut baseline: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(
+        baseline,
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()
+    );
+    assert_eq!(baseline["rows"][0]["case"]["batch"], 1);
+    let conflict = montgomery(&["bench", "--compare", file, "--runs", "3"]);
+    assert!(!conflict.status.success());
+    // Use an unreachable baseline so this tests exit status independently of host load.
+    baseline["rows"][0]["images_per_second"] = serde_json::json!(1e20);
+    std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+    let second = montgomery(&[
+        "bench",
+        "--compare",
+        file,
+        "--fail-on-regression",
+        "5",
+        "--json",
+    ]);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(second.status.code(), Some(1), "{}", stderr(&second));
+    let report: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    let row = &report["rows"][0];
+    assert_eq!(row["case"], baseline["rows"][0]["case"]);
+    assert!(row["change_percent"].as_f64().unwrap() < -5.0);
+}
+
+#[test]
 fn folder_prediction_writes_one_json_record_per_image() {
     let output = montgomery(&[
         "predict",

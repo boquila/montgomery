@@ -73,6 +73,51 @@ Benchmark cold-start and steady-state inference without loading an image:
 montgomery bench --device gpu --model best.bpk
 ```
 
+## Benchmark a machine or compare revisions
+
+For a quick GPU training measurement, run this from a checkout. It needs no dataset or weights.
+
+```console
+cargo run --release --features training -- bench train
+```
+
+The default trains YOLO26n at batch 4. To compare two builds, save a baseline on the first
+and replay it on the second. Both builds need the benchmark command. Run from the same
+working directory when using relative paths.
+
+```console
+montgomery bench train --suite --save main.json
+montgomery bench --compare main.json --save branch.json --fail-on-regression 5
+```
+
+`--suite` runs YOLOX-Nano, YOLOv8n, YOLOv10n, YOLO11n, YOLO12n and YOLO26n detection,
+YOLOv8n, YOLO11n and YOLO26n segmentation and classification, and YOLO26n point detection.
+Select specific tasks and batch sizes, measure fine-tuning on your own data, or benchmark
+inference for a directory of Burnpacks with these commands.
+
+```console
+montgomery bench train --architecture yolo26n,yolo26n-seg,yolo26n-cls --batch 4,8
+montgomery bench train --model best.bpk --data dataset.yaml --batch 16 --steps 50
+montgomery bench predict --model weights/ --device gpu --save inference.json
+```
+
+Each case runs separately. Training uses generated JPEGs and labels by default. It measures
+data loading and augmentation, forward and backward passes, optimizer steps and EMA updates.
+It excludes setup, validation, checkpoints and exports. Each epoch uses up to 16 batches
+from the start of the training split, including any partial last batch. After two warmup
+epochs, the table reports images/s from the median of five timed epochs and their range.
+Use `--data` for realistic image sizes and label counts. For a rough estimate of training time,
+divide the number of images per epoch by images/s and multiply by the number of epochs.
+
+Inference uses black images at the model input size. It reports mean batch time and p50/p95
+latency over 20 batches after a cold call and three warmups. Detectors and instance segmenters
+support batches larger than one. Adjust either benchmark with `--warmup` and `--runs`.
+
+`--save` creates a new JSON file with settings, hardware, measurements and input hashes.
+`--compare` reuses the saved settings and checks the inputs. A negative change means lower
+throughput. The optional threshold above returns exit code 1 if any case loses more than 5%.
+If timings vary widely, increase warmup and timed runs before judging a change.
+
 ## Datasets
 
 Inspect and prepare dataset
