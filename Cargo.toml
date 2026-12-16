@@ -15,7 +15,7 @@ pretrained = ["dep:burn-store", "dep:burn-pack", "dep:ciborium", "dep:sha2", "de
 # Offline ONNX production is a Rust-to-SafeTensors-to-Python bridge. The feature adds no runtime
 # dependency to ONNX consumers; it only exposes the exporter and its CLI orchestration.
 onnx = ["pretrained"]
-gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/metal", "dep:cubecl", "dep:cubek", "dep:burn-fusion"]
+gpu = ["burn/wgpu", "dep:burn-wgpu", "burn-wgpu/webgpu", "burn-wgpu/wgpu-msl", "dep:cubecl", "dep:cubek", "dep:burn-fusion"]
 training = [
     "pretrained",
     "gpu",
@@ -36,17 +36,18 @@ training = [
 cpu-simd = ["burn-flex/simd", "burn-flex/x86-v4"]
 
 [dependencies]
-# Flex provides Montgomery's default CPU device.
-burn = { version = "=0.23.0-pre.1", default-features = false, features = ["flex"] }
-burn-flex = "=0.23.0-pre.1"
-burn-autodiff = { version = "=0.23.0-pre.1", default-features = false, optional = true }
-burn-cubecl = { version = "=0.23.0-pre.1", default-features = false, optional = true }
-burn-store = { version = "=0.23.0-pre.1", default-features = false, features = ["std", "pytorch", "memmap"], optional = true }
-burn-pack = { version = "=0.23.0-pre.1", default-features = false, features = ["std"], optional = true }
-burn-wgpu = { version = "=0.23.0-pre.1", optional = true }
-burn-fusion = { version = "=0.23.0-pre.1", default-features = false, optional = true }
-cubecl = { version = "=0.12.0-pre.1", default-features = false, optional = true }
-cubek = { version = "=0.4.0-pre.1", default-features = false, features = ["convolution", "matmul"], optional = true }
+# Burn's reduction workspace fix (tracel-ai/burn#6840) keeps graph capture free of
+# host writes. Keep CubeCL and CubeK at the revisions in Burn's workspace.
+burn = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", default-features = false, features = ["flex", "extension"] }
+burn-flex = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c" }
+burn-autodiff = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", default-features = false, optional = true }
+burn-cubecl = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", default-features = false, optional = true }
+burn-store = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", default-features = false, features = ["std", "pytorch", "memmap"], optional = true }
+burn-pack = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", default-features = false, features = ["std"], optional = true }
+burn-wgpu = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", optional = true }
+burn-fusion = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", default-features = false, optional = true }
+cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "831ada82cdb14650934fccc1e68db8edf2fe51e3", default-features = false, optional = true }
+cubek = { git = "https://github.com/tracel-ai/cubek", rev = "0efb609a06eb1928bc171ce1d7708935e5db9077", default-features = false, features = ["convolution", "matmul"], optional = true }
 ciborium = { version = "0.2", optional = true }
 clap = { version = "4", features = ["derive"] }
 fast_image_resize = { version = "=6.0.0", features = ["image"] }
@@ -66,7 +67,7 @@ mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 # Vulkan is native-only and needs the Vulkan SDK on macOS, which uses Metal instead.
 [target.'cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
-burn-wgpu = { version = "=0.23.0-pre.1", optional = true, features = ["vulkan"] }
+burn-wgpu = { git = "https://github.com/tracel-ai/burn", rev = "e967b0bb097c920e22d2a2a9f3bcbddff43b655c", optional = true, features = ["vulkan"] }
 
 [lib]
 # The library has no doc-comment examples, so skip the empty doc-test pass on every `cargo test`.

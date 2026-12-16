@@ -1,14 +1,15 @@
-//! Fused FP32 1x1 convolution, bias, and SiLU for compact detection feature maps.
+//! Fused FP32 1x1 convolution, bias and optional SiLU for prepared inference.
 use burn::tensor::DType;
 use burn_wgpu::CubeTensor;
 use cubecl::prelude::*;
 
 #[cube(launch)]
-fn pointwise_silu(
+fn pointwise(
     input: &Tensor<f32>,
     weight: &Tensor<f32>,
     bias: &Tensor<f32>,
     output: &mut Tensor<f32>,
+    #[comptime] activate: bool,
 ) {
     let index = ABSOLUTE_POS;
     if index >= output.len() {
@@ -31,7 +32,11 @@ fn pointwise_silu(
         }
     }
     let value = sum + bias[channel * bias.stride(0)];
-    output[index] = value / (1.0 + f32::exp(-value));
+    output[index] = if comptime!(activate) {
+        value / (1.0 + f32::exp(-value))
+    } else {
+        value
+    };
 }
 
 pub(super) fn launch(
@@ -39,6 +44,7 @@ pub(super) fn launch(
     weight: &CubeTensor,
     bias: &CubeTensor,
     [batch, channels, height, width]: [usize; 4],
+    activate: bool,
 ) -> Option<CubeTensor> {
     let elements = [batch, channels, height, width]
         .into_iter()
@@ -61,7 +67,7 @@ pub(super) fn launch(
         DType::F32,
     );
     let dim = CubeDim::new_1d(64);
-    pointwise_silu::launch(
+    pointwise::launch(
         client,
         cubecl::calculate_cube_count_elemwise(client, elements, dim),
         dim,
@@ -69,6 +75,7 @@ pub(super) fn launch(
         weight.clone().into_tensor_arg(),
         bias.clone().into_tensor_arg(),
         output.clone().into_tensor_arg(),
+        activate,
     );
     output.meta.permute(&[0, 3, 1, 2]).ok()?;
     Some(output)

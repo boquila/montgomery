@@ -3,6 +3,7 @@
 //! Training is an opt-in capability using Burn autodiff on WGPU.
 
 pub mod assign;
+pub(crate) mod autodiff;
 #[cfg(test)]
 mod capability;
 pub mod checkpoint;

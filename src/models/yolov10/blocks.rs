@@ -6,7 +6,7 @@ use burn::{
         PaddingConfig2d,
         pool::{MaxPool2d, MaxPool2dConfig},
     },
-    tensor::{Device, Tensor, activation::softmax},
+    tensor::{Device, Tensor},
 };
 
 pub use crate::models::conv::Conv;
@@ -34,9 +34,12 @@ impl RepVggDw {
 
 #[cfg(feature = "pretrained")]
 impl crate::models::PrepareForInference for RepVggDw {
-    fn prepare_for_inference(&mut self, _: crate::models::KernelPolicy) {
+    fn prepare_for_inference(&mut self, policy: crate::models::KernelPolicy) {
         if !self.fused {
             self.fused = self.conv.fuse_repvgg_depthwise(&mut self.conv1);
+        }
+        if self.fused {
+            self.conv.prepare_for_inference(policy);
         }
     }
 }
@@ -472,11 +475,7 @@ impl Attention {
             .slice([0..batch, 0..self.num_heads, kd..kd * 2, 0..tokens]);
         let v = qkv.slice([0..batch, 0..self.num_heads, kd * 2..kd * 2 + hd, 0..tokens]);
 
-        let attn = (q * self.scale).swap_dims(2, 3).matmul(k);
-        let attn = softmax(attn, 3);
-        let attended = v
-            .clone()
-            .matmul(attn.swap_dims(2, 3))
+        let attended = crate::models::attend(q, k, v.clone(), self.scale)
             .reshape([batch, channels, height, width]);
         let pe = self.pe.forward(v.reshape([batch, channels, height, width]));
         self.proj.forward(attended + pe)

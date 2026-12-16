@@ -50,14 +50,6 @@ fn runtime(model: ModelId) -> Option<&'static Runtime> {
 #[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
 pub(crate) fn private_device() -> Option<Device> {
     use burn::tensor::wgpu::{WgpuSetup, wgpu};
-    use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig, profiling::ProfilingLogLevel};
-    // Per-dispatch timing inserts GPU queries that cannot be recorded in a dispatch-only graph.
-    if !matches!(
-        CubeClRuntimeConfig::get().profiling.logger.level,
-        ProfilingLogLevel::Disabled | ProfilingLogLevel::Minimal
-    ) {
-        return None;
-    }
     let setup = crate::default_gpu_setup()?;
     if setup.backend != wgpu::Backend::Vulkan {
         return None;
@@ -87,7 +79,8 @@ fn create_runtime() -> Option<Runtime> {
     let device = private_device()?;
     Some(Runtime {
         budget: device
-            .memory_capacity()
+            .description()
+            .and_then(|d| d.max_memory)
             .map_or(MAX_RESERVED, |n| MAX_RESERVED.min(n / 8)),
         device,
         stream: StreamId::allocate(),
@@ -260,7 +253,7 @@ impl Cache {
         {
             return Ok(forward(input));
         }
-        let Some((graph, output)) = capture(device, || forward(input.clone()), |_| Ok(()))? else {
+        let Some((graph, output)) = capture(device, || forward(input.clone())) else {
             // An unsupported capture stays eager while this shape is in the bounded history.
             self.seen.back_mut().unwrap().1 = u64::MAX;
             return Ok(forward(input));
@@ -289,8 +282,8 @@ impl Cache {
 impl Runtime {
     fn over_budget(&self) -> bool {
         self.device
-            .memory_pool_usage()
-            .is_none_or(|m| m.bytes_reserved > self.budget)
+            .measure_memory()
+            .is_none_or(|m| m.usage.bytes_reserved > self.budget)
     }
 }
 
@@ -306,36 +299,30 @@ pub(crate) fn resolve(input: BurnTensor<4>) -> Result<Option<CubeTensor>> {
 pub(crate) fn capture(
     device: &Device,
     forward: impl Fn() -> BurnTensor<4>,
-    mut warmup: impl FnMut(&BurnTensor<4>) -> Result<()>,
-) -> Result<Option<(BackendGraph<Dispatch>, BurnTensor<4>)>> {
+) -> Option<(BackendGraph<Dispatch>, BurnTensor<4>)> {
     let d = device.as_dispatch();
-    if Dispatch::graph_prepare(d).is_err() {
-        return Ok(None);
-    }
+    Dispatch::graph_prepare(d).ok()?;
     struct Close<'a>(Option<&'a Device>);
     impl Drop for Close<'_> {
         fn drop(&mut self) {
             if let Some(d) = self.0.take() {
-                // Closing an unsealed recording also releases the stream's prepare state.
                 let _ = Dispatch::graph_stop_capture(d.as_dispatch());
             }
         }
     }
     let mut close = Close(Some(device));
-    // As in Burn's capture API, warm the steady-state fused kernels and allocator before
-    // the recording. Keep each output live through the drain or fusion can elide it.
-    for _ in 0..3 {
-        let warm = forward();
-        warmup(&warm)?;
-        device.sync()?;
-        drop(warm);
+    // Burn plans allocations without executing the computation. Keep the output
+    // live through the drain so fusion cannot elide it. WGPU settles in one run.
+    let planned = forward();
+    let settled = Dispatch::graph_end_run(d).ok()?;
+    drop(planned);
+    if !settled {
+        return None;
     }
-    if Dispatch::graph_start_capture(d).is_err() {
-        return Ok(None);
-    }
+    Dispatch::graph_start_capture(d).ok()?;
     let output = forward();
     close.0 = None;
-    Ok(Dispatch::graph_stop_capture(d).ok().map(|g| (g, output)))
+    Dispatch::graph_stop_capture(d).ok().map(|g| (g, output))
 }
 
 #[cube(launch)]
@@ -428,13 +415,13 @@ mod tests {
             assert!(cache.entries.iter().any(|e| e.key == (b.owner, [11, 11])));
         });
         let (old_a, old_b) = (a.owner, b.owner);
-        let before = runtime.device.memory_pool_usage().unwrap();
+        let before = runtime.device.measure_memory().unwrap().usage;
         drop(a);
         assert_eq!(live(old_a), 0);
         check(&b, 11, 27., 2.);
         drop(b);
         assert_eq!(live(old_b), 0);
-        assert!(runtime.device.memory_pool_usage().unwrap().bytes_in_use < before.bytes_in_use);
+        assert!(runtime.device.measure_memory().unwrap().usage.bytes_in_use < before.bytes_in_use);
         let (_, Some(again)) = Session::load(ModelId::Yolo26NSem, |_| Ok(())).unwrap() else {
             unreachable!()
         };

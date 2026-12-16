@@ -1989,10 +1989,8 @@ where
                             .with_dampening(0.0)
                             .with_nesterov(true),
                     ))
-                    .with_gradient_clipping(Some(
-                        burn::grad_clipping::GradientClippingConfig::Norm(gradient_clip),
-                    ))
-                    .init(),
+                    .init()
+                    .with_grad_clipping(burn::grad_clipping::GradientClipping::Norm(gradient_clip)),
                 true,
             );
             if options.probe_only {

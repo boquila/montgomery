@@ -26,11 +26,7 @@
 use burn::{
     module::{Module, Param},
     nn::conv::{Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig},
-    tensor::{
-        Device, Tensor,
-        module::interpolate,
-        ops::{InterpolateMode, InterpolateOptions},
-    },
+    tensor::{Device, Tensor},
 };
 
 #[cfg(feature = "pretrained")]
@@ -56,12 +52,7 @@ pub const DECODER_WIDTH: usize = 256;
 /// the official `Depth` forward (whose released weights bake `align_corners = true`).
 fn bilinear_upsample_align_corners_2x(input: Tensor<4>) -> Tensor<4> {
     let [_, _, height, width] = input.dims();
-    interpolate(
-        input,
-        InterpolateOptions::new(InterpolateMode::Bilinear)
-            .with_align_corners(true)
-            .with_output_size([height * 2, width * 2]),
-    )
+    crate::models::resample::resize_bilinear_align_corners(input, [height * 2, width * 2])
 }
 
 /// YOLO26 depth-estimation model output: calibrated per-pixel depth in meters at stride 4.

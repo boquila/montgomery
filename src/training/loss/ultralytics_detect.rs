@@ -685,7 +685,11 @@ mod tests {
             ),
             &device,
         );
-        let full = activation::sigmoid(raw_scores.clone().swap_dims(1, 2)).into_data();
+        // Apply sigmoid in the same class-major layout as the full readback before
+        // converting to TAL's anchor-major reference layout.
+        let full = activation::sigmoid(raw_scores.clone())
+            .swap_dims(1, 2)
+            .into_data();
         let full = full.as_slice::<f32>().unwrap();
         let levels = [FeatureLevelLayout {
             height: 1,

@@ -1,8 +1,21 @@
 use burn::tensor::{
     Tensor,
     module::interpolate,
-    ops::{InterpolateMode, InterpolateOptions},
+    ops::{CoordinateTransformMode, InterpolateMode, InterpolateOptions},
 };
+
+pub(super) fn resize_bilinear_align_corners(x: Tensor<4>, size: [usize; 2]) -> Tensor<4> {
+    if x.dims()[2..] == size {
+        return x;
+    }
+    interpolate(
+        x,
+        InterpolateOptions::new(InterpolateMode::Bilinear {
+            coordinate_transform: CoordinateTransformMode::AlignCorners,
+        })
+        .with_output_size(size),
+    )
+}
 
 pub(super) fn upsample_nearest(input: Tensor<4>, scale: usize) -> Tensor<4> {
     let [_, _, height, width] = input.dims();
@@ -18,22 +31,35 @@ pub fn upsample_nearest_2x(input: Tensor<4>) -> Tensor<4> {
     upsample_nearest(input, 2)
 }
 
-#[cfg(all(test, feature = "training"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::{Device, TensorData};
 
     #[test]
+    fn bilinear_resize_interpolates_between_corner_centers() {
+        let x = Tensor::<4>::from_data([[[[0., 3.], [6., 9.]]]], &Device::flex());
+        let resized = resize_bilinear_align_corners(x, [3, 4]);
+        assert_eq!(
+            resized.to_data(),
+            TensorData::from([[[[0_f32, 1., 2., 3.], [3., 4., 5., 6.], [6., 7., 8., 9.]]]])
+        );
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
     fn fourfold_resize_matches_two_doublings_and_their_gradients() {
         check_fourfold_resize(Device::flex().autodiff());
     }
 
+    #[cfg(feature = "training")]
     #[test]
     #[ignore = "requires a WGPU device"]
     fn wgpu_fourfold_resize_matches_two_doublings_and_their_gradients() {
         check_fourfold_resize(crate::default_wgpu_device().0.autodiff());
     }
 
+    #[cfg(feature = "training")]
     fn check_fourfold_resize(device: Device) {
         let x = Tensor::<4>::from_data(
             TensorData::new((0..30).map(|i| i as f32 - 7.).collect(), [1, 3, 5, 2]),

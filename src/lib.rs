@@ -3337,10 +3337,14 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
                 not(target_family = "wasm")
             )))]
             let device = Device::wgpu(DeviceKind::DefaultDevice);
-            let description = device.identity().map_or_else(
-                || format!("{device:?}"),
-                |identity| format!("{} ({})", identity.name, identity.fingerprint),
-            );
+            let description = match device.as_dispatch() {
+                burn::backend::DispatchDevice::Cube(cube) => {
+                    let client = cube.client();
+                    let identity = &client.properties().identity;
+                    format!("{} ({})", identity.name, identity.fingerprint)
+                }
+                _ => format!("{device:?}"),
+            };
             (device, description)
         })
         .clone()

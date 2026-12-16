@@ -1,5 +1,6 @@
+use crate::training::autodiff::{Primitive, dispatch, gradient, tracked};
 use burn::{
-    backend::{BackendTypes, ops::FloatTensorOps},
+    backend::{Dispatch, ops::FloatTensorOps},
     tensor::{DType, Tensor as BurnTensor},
 };
 use burn_autodiff::{
@@ -135,8 +136,6 @@ fn ciou_boxes(
     slope[p * 4 + 3] = bottom;
 }
 
-type Primitive = <Wgpu as BackendTypes>::FloatTensorPrimitive;
-
 pub(super) fn matched(pred: &BurnTensor<3>, truth: &BurnTensor<3>) -> Option<BurnTensor<3>> {
     let [b, n, coords] = pred.dims();
     if b == 0
@@ -150,11 +149,7 @@ pub(super) fn matched(pred: &BurnTensor<3>, truth: &BurnTensor<3>) -> Option<Bur
     {
         return None;
     }
-    let (x, node) = pred
-        .clone()
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (x, node) = tracked(pred.clone())?;
     let t = truth.clone().inner().try_into_primitive::<Wgpu>().ok()?;
     let client = x.client.clone();
     if x.shape.num_elements() as u64
@@ -211,21 +206,22 @@ pub(super) fn matched(pred: &BurnTensor<3>, truth: &BurnTensor<3>) -> Option<Bur
         .prepare::<NoCheckpointing>([node])
         .compute_bound()
         .stateful();
+    let value = dispatch(value);
     let value = match op {
         OpsKind::Tracked(op) => op.finish(slope, value),
         OpsKind::UnTracked(op) => op.finish(value),
     };
-    Some(BurnTensor::from_primitive::<Autodiff<Wgpu>>(value))
+    Some(BurnTensor::from_primitive::<Autodiff<Dispatch>>(value))
 }
 
 #[derive(Debug)]
 struct MatchedCiou;
-impl Backward<Wgpu, 1> for MatchedCiou {
+impl Backward<Dispatch, 1> for MatchedCiou {
     type State = Primitive;
     fn backward(self, ops: Ops<Primitive, 1>, grads: &mut Gradients, _: &mut Checkpointer) {
         if let [Some(parent)] = ops.parents {
-            let upstream = grads.consume::<Wgpu>(&ops.node);
-            grads.register::<Wgpu>(parent.id, Wgpu::float_mul(ops.state, upstream));
+            let upstream = gradient(grads.consume::<Dispatch>(&ops.node));
+            grads.register::<Dispatch>(parent.id, dispatch(Wgpu::float_mul(ops.state, upstream)));
         }
     }
 }

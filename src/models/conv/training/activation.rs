@@ -1,5 +1,10 @@
 use super::Primitive;
-use burn::{backend::ops::FloatTensorOps, nn::BatchNorm, tensor::Tensor};
+use crate::training::autodiff::{dispatch, gradient, tracked};
+use burn::{
+    backend::{Dispatch, ops::FloatTensorOps},
+    nn::BatchNorm,
+    tensor::Tensor,
+};
 use burn_autodiff::{
     Autodiff,
     checkpoint::{base::Checkpointer, strategy::NoCheckpointing},
@@ -11,7 +16,7 @@ use burn_fusion::custom::{
     CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
 };
 use burn_wgpu::{CubeBackend, Wgpu};
-use cubek::reduce::components::instructions::ReduceOperationConfig;
+use cubek::reduce::ReduceOperation;
 mod channel_grad;
 pub(in crate::models) mod channel_stats;
 pub(in crate::models) mod frozen;
@@ -34,34 +39,31 @@ fn silu_grad(x: Primitive, upstream: Primitive) -> Primitive {
 }
 
 pub(in crate::models::conv) fn silu(input: &Tensor<4>) -> Option<Tensor<4>> {
-    let (x, node) = input
-        .clone()
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (x, node) = tracked(input.clone())?;
     let y = silu_value(x.clone());
     let op = Silu
         .prepare::<NoCheckpointing>([node])
         .compute_bound()
         .stateful();
+    let y = dispatch(y);
     let y = match op {
         OpsKind::Tracked(op) => op.finish(x, y),
         OpsKind::UnTracked(op) => op.finish(y),
     };
-    Some(Tensor::from_primitive::<Autodiff<Wgpu>>(y))
+    Some(Tensor::from_primitive::<Autodiff<Dispatch>>(y))
 }
 
 #[derive(Debug)]
 struct Silu;
 
-impl Backward<Wgpu, 1> for Silu {
+impl Backward<Dispatch, 1> for Silu {
     type State = Primitive;
 
     fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _: &mut Checkpointer) {
         if let [Some(parent)] = ops.parents {
             // Recompute the sigmoid from x so backward retains only one activation tensor.
-            let grad = grads.consume::<Wgpu>(&ops.node);
-            grads.register::<Wgpu>(parent.id, silu_grad(ops.state, grad));
+            let grad = gradient(grads.consume::<Dispatch>(&ops.node));
+            grads.register::<Dispatch>(parent.id, dispatch(silu_grad(ops.state, grad)));
         }
     }
 }
@@ -89,7 +91,7 @@ fn channel_mean(x: Primitive) -> Primitive {
             None,
             &[0, 2, 3],
             Default::default(),
-            ReduceOperationConfig::Mean,
+            ReduceOperation::Mean,
         )
         .expect("channel mean reduction");
         handles.register_float_tensor::<CubeBackend>(&id, mean);
@@ -111,11 +113,7 @@ pub(in crate::models::conv) fn batch_norm_silu(
     {
         return None;
     }
-    let (x, x_node) = input
-        .clone()
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (x, x_node) = tracked(input.clone())?;
     let gamma = bn.gamma.val();
     let beta = bn.beta.val();
     let channels = [x.shape[1]];
@@ -126,14 +124,8 @@ pub(in crate::models::conv) fn batch_norm_silu(
     {
         return None;
     }
-    let (gamma, gamma_node) = gamma
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
-    let (beta, beta_node) = beta
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (gamma, gamma_node) = tracked(gamma)?;
+    let (beta, beta_node) = tracked(beta)?;
     let [mean, variance, inv_std, y] = channel_stats::forward(&x, &gamma, &beta, bn.epsilon)
         .unwrap_or_else(|| {
             let mean = channel_mean(x.clone());
@@ -170,6 +162,7 @@ pub(in crate::models::conv) fn batch_norm_silu(
         .prepare::<NoCheckpointing>([x_node, gamma_node, beta_node])
         .compute_bound()
         .stateful();
+    let y = dispatch(y);
     let y = match op {
         OpsKind::Tracked(op) => op.finish(
             BatchStats {
@@ -183,17 +176,17 @@ pub(in crate::models::conv) fn batch_norm_silu(
         ),
         OpsKind::UnTracked(op) => op.finish(y),
     };
-    Some(Tensor::from_primitive::<Autodiff<Wgpu>>(y))
+    Some(Tensor::from_primitive::<Autodiff<Dispatch>>(y))
 }
 
 #[derive(Debug)]
 struct BatchNormSilu;
 
-impl Backward<Wgpu, 3> for BatchNormSilu {
+impl Backward<Dispatch, 3> for BatchNormSilu {
     type State = BatchStats;
 
     fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _: &mut Checkpointer) {
-        let upstream = grads.consume::<Wgpu>(&ops.node);
+        let upstream = gradient(grads.consume::<Dispatch>(&ops.node));
         let gradients = channel_grad::backward(&ops.state, &upstream).unwrap_or_else(|| {
             let stats = ops.state;
             let channels = stats.gamma.shape.clone();
@@ -225,7 +218,7 @@ impl Backward<Wgpu, 3> for BatchNormSilu {
         });
         for (parent, grad) in ops.parents.into_iter().zip(gradients) {
             if let Some(node) = parent {
-                grads.register::<Wgpu>(node.id, grad);
+                grads.register::<Dispatch>(node.id, dispatch(grad));
             }
         }
     }

@@ -3,7 +3,7 @@ use burn::{
     module::Module,
     nn::{
         BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
+        conv::{Conv2d, Conv2dConfig, ConvTranspose2d},
     },
     tensor::{Device, Tensor},
 };
@@ -89,6 +89,15 @@ pub(super) fn batch_norm_silu(bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
 
 /// Apply an unpadded, stride-one 1x1 prediction layer to every spatial position.
 pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3> {
+    #[cfg(all(feature = "pretrained", feature = "gpu"))]
+    if !input.device().is_autodiff()
+        && let Some(bias) = &conv.bias
+        && dense_conv::supported(&input)
+        && let Some(y) =
+            dense_conv::prepared_conv(&input, conv.weight.val(), bias.val(), 1, false, None)
+    {
+        return y.flatten(2, 3);
+    }
     #[cfg(feature = "training")]
     if input.device().is_autodiff() && input.dtype() == burn::tensor::DType::F32 {
         let weight = conv.weight.val();
@@ -104,6 +113,46 @@ pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3
         };
     }
     conv.forward(input).flatten(2, 3)
+}
+
+/// The prototype heads use a 2x2 transposed convolution with stride two.
+/// Each input pixel therefore writes four independent output pixels.
+pub(super) fn upsample_prototypes(conv: &ConvTranspose2d, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff() && input.dtype() == burn::tensor::DType::F32 {
+        let [batch, channels, height, width] = input.dims();
+        let weight = conv.weight.val();
+        let outputs = weight.dims()[1];
+        debug_assert_eq!(weight.dims(), [channels, outputs, 2, 2]);
+        debug_assert_eq!(conv.stride, [2, 2]);
+        // Bound the partial filter gradients to 128 MiB. A single product over
+        // all pixels leaves too little parallel work for its backward pass.
+        let rows = batch * height * width;
+        let max_blocks = (128 << 20) / (4 * channels * outputs * size_of::<f32>());
+        let blocks = if rows.is_multiple_of(256) && rows / 256 <= max_blocks {
+            rows / 256
+        } else if batch <= max_blocks {
+            batch
+        } else {
+            return conv.forward(input);
+        };
+        let pixels = input
+            .permute([0, 2, 3, 1])
+            .reshape([blocks, rows / blocks, channels]);
+        let filters = weight
+            .permute([0, 2, 3, 1])
+            .reshape([1, channels, 4 * outputs]);
+        let mut y = pixels
+            .matmul(filters)
+            .reshape([batch, height, width, 2, 2, outputs])
+            .swap_dims(2, 3)
+            .reshape([batch, 2 * height, 2 * width, outputs]);
+        if let Some(bias) = &conv.bias {
+            y = y + bias.val().reshape([1, 1, 1, outputs]);
+        }
+        return y.permute([0, 3, 1, 2]);
+    }
+    conv.forward(input)
 }
 
 pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
@@ -192,9 +241,8 @@ impl Conv {
         if self.folded && !self.use_prepared_conv && self.conv.dilation == [1, 1] {
             let weight = self.conv.weight.val();
             let [outputs, channels, h, w] = weight.dims();
-            let pointwise = policy == inference::KernelPolicy::SpatialWithPointwise
-                && self.act
-                && self.conv.groups == 1
+            let spatial = policy != inference::KernelPolicy::Standard;
+            let pointwise = self.conv.groups == 1
                 && self.conv.stride == [1, 1]
                 && [h, w] == [1, 1]
                 && matches!(self.conv.padding, PaddingConfig2d::Explicit(0, 0, 0, 0))
@@ -202,15 +250,24 @@ impl Conv {
             let padded = [h, w] == [3, 3]
                 && matches!(self.conv.padding, PaddingConfig2d::Explicit(1, 1, 1, 1))
                 && matches!(self.conv.stride, [1, 1] | [2, 2]);
-            let depthwise = policy != inference::KernelPolicy::Standard
-                && padded
+            let padded_seven = [h, w] == [7, 7]
+                && matches!(self.conv.padding, PaddingConfig2d::Explicit(3, 3, 3, 3))
+                && self.conv.stride == [1, 1];
+            let depthwise = spatial
+                && (padded || padded_seven)
                 && self.conv.groups > 1
                 && self.conv.groups == outputs
                 && channels == 1;
+            // The native tile search is expensive for narrow 3x3 layers, including
+            // the eight-channel bottlenecks and the box regression towers.
             let unit = padded
                 && self.conv.groups == 1
-                && ((wide_head && self.conv.stride == [1, 1])
-                    || (self.conv.stride == [2, 2] && channels >= 16));
+                && (channels == 3
+                    || match self.conv.stride {
+                        [1, 1] => wide_head || (spatial && channels >= 8 && outputs >= 8),
+                        [2, 2] => channels >= 16,
+                        _ => false,
+                    });
             if (pointwise || depthwise || unit) && dense_conv::supported(&weight) {
                 if pointwise {
                     self.conv.weight =
@@ -222,7 +279,7 @@ impl Conv {
                         .reshape([outputs, h * w * channels])
                         .reshape([outputs, h, w, channels])
                         .permute([0, 3, 1, 2]);
-                    if wide_head && self.act && self.conv.stride == [1, 1] {
+                    if wide_head && channels != 3 && self.act && self.conv.stride == [1, 1] {
                         self.winograd_weight = Some(dense_conv::winograd_weight(&packed));
                     }
                     self.conv.weight = burn::module::Param::from_tensor(packed);
@@ -423,19 +480,16 @@ pub(crate) mod inference {
     pub(crate) enum KernelPolicy {
         Standard,
         Spatial,
-        SpatialWithPointwise,
+        SpatialWithWinograd,
     }
 
     impl From<crate::ModelId> for KernelPolicy {
         fn from(model: crate::ModelId) -> Self {
-            // Only YOLO26n detection benefited consistently from packed 1×1 filters
-            // across rectangular inputs. Other spatial models keep Burn's 1×1 path.
-            if model == crate::ModelId::Yolo26N {
-                return Self::SpatialWithPointwise;
-            }
             match model.task() {
-                crate::ModelTask::Detection | crate::ModelTask::Segmentation => Self::Spatial,
-                _ => Self::Standard,
+                crate::ModelTask::Detection | crate::ModelTask::Segmentation => {
+                    Self::SpatialWithWinograd
+                }
+                _ => Self::Spatial,
             }
         }
     }
@@ -447,7 +501,7 @@ pub(crate) mod inference {
     impl PrepareForInference for Conv {
         fn prepare_for_inference(&mut self, policy: KernelPolicy) {
             #[cfg(feature = "gpu")]
-            let wide = policy != KernelPolicy::Standard && self.act && {
+            let wide = policy == KernelPolicy::SpatialWithWinograd && self.act && {
                 let [outputs, inputs, _, _] = self.conv.weight.val().dims();
                 // Both layouts benefit at these widths. Limit each transformed filter to 4 MiB.
                 inputs >= 32
@@ -504,6 +558,54 @@ pub(crate) mod inference {
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn prototype_projection_matches_transposed_convolution_and_its_gradients() {
+        use burn::{
+            nn::conv::ConvTranspose2dConfig,
+            tensor::{TensorData, Tolerance},
+        };
+
+        let device = Device::flex().autodiff();
+        let conv = ConvTranspose2dConfig::new([2, 3], [2, 2])
+            .with_stride([2, 2])
+            .init(&device);
+        let samples = |shape: [usize; 4]| {
+            let values = (0..shape.iter().product())
+                .map(|i: usize| (i % 23) as f32 / 16. - 0.5)
+                .collect();
+            Tensor::<4>::from_data(TensorData::new(values, shape), &device)
+        };
+        for [h, w] in [[3, 5], [16, 24]] {
+            let x = samples([2, 2, h, w]).require_grad();
+            let dy = samples([2, 3, 2 * h, 2 * w]);
+            let expected = conv.forward(x.clone());
+            let actual = upsample_prototypes(&conv, x.clone());
+            let reference = (expected.clone() * dy.clone()).sum().backward();
+            let grads = (actual.clone() * dy).sum().backward();
+            let weight = conv.weight.val();
+            let bias = conv.bias.as_ref().unwrap().val();
+            for (a, b) in [
+                (actual.inner().into_data(), expected.inner().into_data()),
+                (
+                    x.grad(&grads).unwrap().into_data(),
+                    x.grad(&reference).unwrap().into_data(),
+                ),
+                (
+                    weight.grad(&grads).unwrap().into_data(),
+                    weight.grad(&reference).unwrap().into_data(),
+                ),
+                (
+                    bias.grad(&grads).unwrap().into_data(),
+                    bias.grad(&reference).unwrap().into_data(),
+                ),
+            ] {
+                a.assert_approx_eq::<f32>(&b, Tolerance::rel_abs(1e-4, 1e-4));
+            }
+        }
+    }
+
     #[cfg(feature = "training")]
     #[test]
     fn pointwise_predictions_accumulate_filter_and_bias_gradients_across_images() {

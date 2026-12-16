@@ -2,7 +2,6 @@ pub use crate::models::conv::Conv as BaseConv;
 use crate::models::conv::ConvConfig as SharedConvConfig;
 use alloc::vec;
 use burn::{
-    config::Config,
     module::Module,
     tensor::{Device, Tensor},
 };
@@ -33,7 +32,6 @@ impl Conv {
     }
 }
 
-#[derive(Config, Debug)]
 pub struct ConvConfig {
     in_channels: usize,
     out_channels: usize,
@@ -43,6 +41,22 @@ pub struct ConvConfig {
 }
 
 impl ConvConfig {
+    pub fn new(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        stride: usize,
+        depthwise: bool,
+    ) -> Self {
+        Self {
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride,
+            depthwise,
+        }
+    }
+
     /// Initialize a new [convolution block](Conv) module.
     pub fn init(&self, device: &Device) -> Conv {
         if self.depthwise {
