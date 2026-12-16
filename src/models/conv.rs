@@ -11,6 +11,7 @@ use burn::{
 mod dense_activation;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_conv;
+mod flex;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod fold;
 #[cfg(feature = "training")]
@@ -20,7 +21,7 @@ pub(super) mod training;
 // one elementwise pass. Shared views retain Flex's copy-on-write semantics.
 fn flex_activation(
     input: Tensor<4>,
-    activate: impl Fn(f32) -> f32 + Sync,
+    apply: impl Fn(&mut [f32]) + Sync + Send,
     fallback: impl FnOnce(Tensor<4>) -> Tensor<4>,
 ) -> Tensor<4> {
     use burn_flex::Flex;
@@ -37,11 +38,6 @@ fn flex_activation(
     };
     drop(input);
     let values = &mut x.storage_mut::<f32>()[start..end];
-    let apply = |chunk: &mut [f32]| {
-        for value in chunk {
-            *value = activate(*value);
-        }
-    };
     if values.len() < 32_768 {
         apply(values);
     } else {
@@ -50,12 +46,38 @@ fn flex_activation(
     Tensor::from_primitive::<Flex>(x)
 }
 
+// Reduce -x to n*ln(2) + r with |r| <= ln(2)/2. The split logarithm
+// keeps the subtraction accurate and the fixed-size loop can vectorize.
+fn apply_prepared_silu(values: &mut [f32]) {
+    const SHIFT: f32 = 12_582_912.;
+    let scalar = |x: &mut f32| *x /= 1. + (-*x).exp();
+    let (blocks, tail) = values.as_chunks_mut::<16>();
+    for block in blocks {
+        if !block.iter().fold(true, |valid, x| valid & (x.abs() <= 80.)) {
+            block.iter_mut().for_each(scalar);
+            continue;
+        }
+        for x in block {
+            let biased = SHIFT - *x * std::f32::consts::LOG2_E;
+            let n = biased - SHIFT;
+            let r = (-*x - n * 0.6933594) + n * 0.00021219444;
+            let scale = f32::from_bits((biased.to_bits().wrapping_add(127)) << 23);
+            let mut p = 1. / 5040.;
+            p = 1. / 720. + r * p;
+            p = 1. / 120. + r * p;
+            p = 1. / 24. + r * p;
+            p = 1. / 6. + r * p;
+            p = 0.5 + r * p;
+            *x /= 1. + scale * (1. + (r + r * r * p));
+        }
+    }
+    tail.iter_mut().for_each(scalar);
+}
+
 fn prepared_silu(input: Tensor<4>) -> Tensor<4> {
-    flex_activation(
-        input,
-        |x| x / (1. + (-x).exp()),
-        |x| x.clone() / ((-x).exp() + 1.),
-    )
+    flex_activation(input, apply_prepared_silu, |x| {
+        x.clone() / ((-x).exp() + 1.)
+    })
 }
 
 pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
@@ -68,14 +90,16 @@ pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
     }
     flex_activation(
         input,
-        |x| {
-            let sigmoid = if x >= 0. {
-                1. / (1. + (-x).exp())
-            } else {
-                let e = x.exp();
-                e / (1. + e)
-            };
-            x * sigmoid
+        |values| {
+            for x in values {
+                let sigmoid = if *x >= 0. {
+                    1. / (1. + (-*x).exp())
+                } else {
+                    let e = x.exp();
+                    e / (1. + e)
+                };
+                *x *= sigmoid;
+            }
         },
         burn::tensor::activation::silu,
     )
@@ -105,10 +129,28 @@ pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3
         let weight = conv.weight.val();
         let [outputs, inputs, kh, kw] = weight.dims();
         debug_assert_eq!([kh, kw], [1, 1]);
-        // Each image contributes its own filter gradient before autodiff sums across the batch.
+        // A single reduction across a large feature map leaves too few
+        // independent filter gradients for narrow heads. Split the spatial
+        // axis and let autodiff sum the partials over images and tiles.
+        let [batch, _, height, width] = input.dims();
+        let pixels = height * width;
+        let blocks = if pixels >= 4096
+            && pixels.is_multiple_of(256)
+            && batch * (pixels / 256) <= (128 << 20) / size_of::<f32>() / inputs / outputs
+        {
+            pixels / 256
+        } else {
+            1
+        };
         let output = weight
-            .reshape([1, outputs, inputs])
-            .matmul(input.flatten(2, 3));
+            .reshape([1, 1, outputs, inputs])
+            .matmul(
+                input
+                    .reshape([batch, inputs, blocks, pixels / blocks])
+                    .swap_dims(1, 2),
+            )
+            .swap_dims(1, 2)
+            .reshape([batch, outputs, pixels]);
         return match &conv.bias {
             Some(bias) => output + bias.val().reshape([1, outputs, 1]),
             None => output,
@@ -202,7 +244,13 @@ impl Conv {
         {
             return output;
         }
-        let x = spatial_conv(&self.conv, input);
+        let x = if self.folded
+            && let Some(y) = flex::convolution(&self.conv, &input)
+        {
+            y
+        } else {
+            spatial_conv(&self.conv, input)
+        };
         if self.folded {
             // The prepared FP32 inference graph can express SiLU directly, avoiding
             // the extra log and exp used by Burn's general sigmoid implementation.
@@ -576,6 +624,84 @@ pub(crate) mod inference {
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_silu_matches_scalar_across_range_reductions_and_outliers() {
+        let mut values: Vec<_> = (-81920..81920).map(|i| i as f32 / 1024.).collect();
+        values.extend([
+            f32::MIN_POSITIVE,
+            -0.,
+            0.,
+            1e-8,
+            -1e-8,
+            -0.5,
+            0.5,
+            1.,
+            2.,
+            4.,
+            8.,
+            16.,
+            32.,
+            64.,
+            -80.,
+            80.,
+        ]);
+        values.extend([90., -100., f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        values.extend([1.; 14]);
+        let original = values.clone();
+        apply_prepared_silu(&mut values);
+        for (x, actual) in original.into_iter().zip(values) {
+            let expected = x / (1. + (-x).exp());
+            if !expected.is_normal() {
+                assert!(
+                    expected.to_bits() == actual.to_bits()
+                        || (expected.is_nan() && actual.is_nan())
+                );
+            } else {
+                assert!(
+                    (actual - expected).abs() <= 4. * f32::EPSILON * expected.abs(),
+                    "{x}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn tiled_predictions_match_convolution_and_its_gradients() {
+        use burn::{module::Param, tensor::TensorData};
+        let device = Device::flex().autodiff();
+        let data = |shape: [usize; 4]| {
+            let samples = (0..shape.iter().product())
+                .map(|i: usize| (i % 17) as f32 / 16. - 0.5)
+                .collect();
+            Tensor::<4>::from_data(TensorData::new(samples, shape), &device)
+        };
+        let mut conv = Conv2dConfig::new([3, 4], [1, 1]).init(&device);
+        conv.weight = Param::from_tensor(data([4, 3, 1, 1]));
+        conv.bias = Some(Param::from_tensor(Tensor::zeros([4], &device)));
+        let x = data([2, 3, 32, 128]).require_grad();
+        let dy = data([2, 4, 32, 128]).flatten(2, 3);
+        let expected = conv.forward(x.clone()).flatten(2, 3);
+        let actual = pointwise_predictions(&conv, x.clone());
+        assert_eq!(
+            expected.clone().inner().into_data(),
+            actual.clone().inner().into_data()
+        );
+        let reference = (expected * dy.clone()).sum().backward();
+        let grads = (actual * dy).sum().backward();
+        for tensor in [x, conv.weight.val()] {
+            assert_eq!(
+                tensor.grad(&grads).unwrap().into_data(),
+                tensor.grad(&reference).unwrap().into_data()
+            );
+        }
+        let bias = conv.bias.unwrap().val();
+        assert_eq!(
+            bias.grad(&grads).unwrap().into_data(),
+            bias.grad(&reference).unwrap().into_data()
+        );
+    }
 
     #[cfg(feature = "training")]
     #[test]

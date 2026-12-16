@@ -362,7 +362,12 @@ impl Cache {
         let mut grid = GraphGrid::default();
         let first = grid.bind(|| forward(input.clone()));
         device.sync()?;
-        let captured = grid.bind(|| capture(device, || forward(input.clone())));
+        let captured = grid.bind(|| {
+            let record = || capture(device, || forward(input.clone()));
+            // The first capture can encounter one-time setup on the device.
+            // Retry once while this shape and its grid are still live.
+            record().or_else(record)
+        });
         if let Some((graph, output)) = captured {
             if !runtime.over_budget() {
                 self.entries.push_back(Entry {

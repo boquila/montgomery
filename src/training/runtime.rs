@@ -1020,7 +1020,7 @@ impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
 
 #[derive(Debug, Clone, Copy)]
 enum ReplacedProjection {
-    Classifier,
+    Classifier { seed: u64 },
     Detector,
     Yolox,
     Yolov3,
@@ -1030,7 +1030,7 @@ enum ReplacedProjection {
 impl ReplacedProjection {
     fn is_class_output(self, path: &str) -> bool {
         match self {
-            Self::Classifier => path.starts_with("head.linear."),
+            Self::Classifier { .. } => path.starts_with("head.linear."),
             Self::Yolox => path.starts_with("head.cls_preds."),
             Self::Yolov3 => {
                 path.starts_with("head.p4.cls_2.") || path.starts_with("head.p5.cls_2.")
@@ -1209,6 +1209,41 @@ fn remap_class_output(
     Ok(bridge::from_data(dst_data, fresh.name, fresh.param_id))
 }
 
+// A transferred classifier needs fresh columns for classes missing from the
+// checkpoint. Match Linear's Kaiming-uniform bound, using a per-class stream
+// so GPU kernel selection and changes to other classes cannot affect a column.
+fn initialize_classifier_projection(
+    fresh: &mut HashMap<String, burn_pack::Tensor>,
+    classes: &[String],
+    seed: u64,
+) -> crate::Result<()> {
+    use burn_store::bridge;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
+
+    let features = fresh
+        .get("head.linear.weight")
+        .and_then(|w| w.shape.first().copied())
+        .filter(|&n| n > 0)
+        .ok_or("missing classifier input width")?;
+    let bound = 1.0 / (features as f32).sqrt();
+    for (name, tensor) in fresh {
+        let mut data = bridge::to_data(tensor)?;
+        let values = data.as_mut_slice::<f32>()?;
+        for (index, class) in classes.iter().enumerate() {
+            let stage = format!("{name}:{class}");
+            let mut rng = ChaCha20Rng::from_seed(crate::training::data::loader::derived_seed(
+                seed, 0, &stage, 0, 0,
+            ));
+            for value in values.iter_mut().skip(index).step_by(classes.len()) {
+                *value = rng.random_range(-bound..bound);
+            }
+        }
+        *tensor = bridge::from_data(data, name.clone(), tensor.param_id);
+    }
+    Ok(())
+}
+
 fn transfer_pretrained<M: Module>(
     mut target: M,
     mut tensors: Vec<burn_pack::Tensor>,
@@ -1230,6 +1265,11 @@ fn transfer_pretrained<M: Module>(
         .collect();
     if fresh.is_empty() {
         return Err("pretrained model has no matching class projection tensors".into());
+    }
+    if let ReplacedProjection::Classifier { seed } = projection
+        && matches.len() < target_names.len()
+    {
+        initialize_classifier_projection(&mut fresh, target_names, seed)?;
     }
     for tensor in &mut tensors {
         if let Some(initial) = fresh.remove(&tensor.name) {
@@ -1560,7 +1600,7 @@ fn train_inner(
                 |nc| $config.init_with_classes(nc, &device),
                 class_names,
                 pretrained,
-                ReplacedProjection::Classifier,
+                ReplacedProjection::Classifier { seed: config.seed },
             )?;
             run_task(
                 model,
@@ -3536,49 +3576,66 @@ mod tests {
         let mut store =
             BurnpackStore::from_bytes(None).with_to_adapter(HalfPrecisionAdapter::new());
         source.save_into(&mut store).unwrap();
-        let build = |count| {
-            let mut model = transfer_model(count, &device);
-            model.head.linear.weight = Param::from_tensor(Tensor::full([3, count], -1., &device));
-            model.head.linear.bias = Some(Param::from_tensor(Tensor::full([count], -2., &device)));
-            model
-        };
-
-        let cases: &[(&[&str], &[f32], &[f32])] = &[
-            (&["dog", "cat"], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
-            (&["  DoG", "CAT "], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
-            (
-                &["owl", "dog", "bee"],
-                &[-1., 2., -1., -1., 4., -1., -1., 6., -1.],
-                &[-2., 8., -2.],
-            ),
-            (&["owl", "bee"], &[-1.; 6], &[-2.; 2]),
-        ];
-        for &(names, weights, biases) in cases {
+        let build = |count| transfer_model(count, &device);
+        let transfer = |names: &[&str], seed| {
             let names: Vec<_> = names.iter().map(|name| String::from(*name)).collect();
-            let transferred = initialize_training_model(
+            initialize_training_model(
                 build,
                 &names,
                 Some((
                     BurnpackStore::from_bytes(Some(store.get_bytes().unwrap())),
                     source_names.to_vec(),
                 )),
-                ReplacedProjection::Classifier,
+                ReplacedProjection::Classifier { seed },
             )
-            .unwrap();
-            let linear = transferred.head.linear;
-            assert_eq!(
-                linear.weight.val().into_data().as_slice::<f32>().unwrap(),
-                weights
-            );
-            assert_eq!(
+            .unwrap()
+        };
+        let projection = |module: &TransferModel| {
+            let linear = &module.head.linear;
+            (
+                linear
+                    .weight
+                    .val()
+                    .into_data()
+                    .try_into_vec::<f32>()
+                    .unwrap(),
                 linear
                     .bias
+                    .as_ref()
                     .unwrap()
                     .val()
                     .into_data()
-                    .as_slice::<f32>()
+                    .try_into_vec::<f32>()
                     .unwrap(),
-                biases
+            )
+        };
+        let fresh = projection(&transfer(&["owl", "fox", "bee"], 42));
+        assert_eq!(fresh, projection(&transfer(&["owl", "fox", "bee"], 42)));
+        assert_ne!(fresh, projection(&transfer(&["owl", "fox", "bee"], 43)));
+        assert!(
+            fresh
+                .0
+                .iter()
+                .chain(&fresh.1)
+                .all(|x| x.abs() <= 1.0 / 3.0f32.sqrt())
+        );
+        let reordered = projection(&transfer(&["bee", "owl"], 42));
+        for row in 0..3 {
+            assert_eq!(reordered.0[2 * row], fresh.0[3 * row + 2]);
+            assert_eq!(reordered.0[2 * row + 1], fresh.0[3 * row]);
+        }
+        assert_eq!(reordered.1, [fresh.1[2], fresh.1[0]]);
+        let mut partial = fresh;
+        for i in 0..3 {
+            partial.0[3 * i + 1] = 2.0 * (i + 1) as f32;
+        }
+        partial.1[1] = 8.;
+        assert_eq!(projection(&transfer(&["owl", "dog", "bee"], 42)), partial);
+        for names in [["dog", "cat"], ["  DoG", "CAT "]] {
+            let transferred = transfer(&names, 42);
+            assert_eq!(
+                projection(&transferred),
+                (vec![2., 1., 4., 3., 6., 5.], vec![8., 7.])
             );
             assert_eq!(
                 transferred.body.weight.val().into_data(),
