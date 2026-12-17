@@ -1,6 +1,14 @@
 # Burn upgrade benchmarks
 
-Measured on 16 December 2026 on a shared Windows workstation with a Ryzen 9 9950X3D, GeForce RTX 5080, NVIDIA 610.88 and Rust 1.100.0. All runs used FP32 and release binaries with the `training` feature. Small differences can reflect other activity on the machine.
+Measured on 16–17 December 2026 on a shared Windows workstation with a Ryzen 9 9950X3D, GeForce RTX 5080, NVIDIA 610.88 and Rust 1.100.0. All runs used FP32 and release binaries with the `training` feature. Small differences can reflect other activity on the machine.
+
+**The matched release builds improved training throughput by 5.9% across
+13 batch-4 cases.** At larger batches, pretrained YOLO26n detection was
+effectively tied, segmentation improved 10.2% and classification improved
+35.5%. The main uncertainties are YOLO12n training variability, a 1% CPU
+slowdown on YOLOv8n detection in repeat tests, and small differences in
+held-out accuracy. See the [CLI comparison](#native-cli-comparison) and
+[matched measurements](bench-thin.csv).
 
 **All four latency retests and both short training jobs improved.** YOLO26n segmentation GPU p95 fell from 5.09 to 4.22 ms. Its median 1280 px training time fell from 7.38 to 6.10 s. The three Flex CPU medians fell by 2.7–5.2%. Classifier top-1 on the original three seeds rose from 95.50% to 96.33%. Across all six seeds, both builds reached 95.75% top-1. Top-5 rose from 99.42% to 99.67%. After three training epochs, six-seed mean mAP was lower by 0.28 points for detector boxes, 0.31 for segmenter boxes and 0.02 for masks. The intervals include zero. Fixed-weight scores agreed within 0.00001 points. See the [follow-up](#follow-up-after-the-regression-fixes) for timings, additional seeds and correctness checks.
 
@@ -10,51 +18,135 @@ YOLOv3-Tiny remains outside this follow-up. Its earlier GPU median rose from 2.3
 
 ## Native CLI comparison
 
-The batch-4 training suite found five throughput losses above 5% on the RTX 5080.
-This measures steady-state training from scratch on generated images. The short
-jobs below include setup and checkpointing and use different datasets.
+On 17 December we compared 13 training cases on the RTX 5080.
+The first pair used each checkout’s local release defaults. The second pair
+used thin link-time optimization (LTO) on both sides. Each pair compares
+`main` at `8d3d224` against the runtime in `1e83430`. The candidate binary
+was built before the final test and formatting edits, with thin LTO set
+through Cargo’s environment variable.
 
-The [baseline report](bench-main-train.json) uses `fb0c1a2` with the CLI from
-`39aa95b`. The [upgrade report](bench-upgrade-train.json) uses the runtime in
-`5fc587a`, including the GPU setup,
-point prediction and nearest-neighbor gradient changes. Each case used 64 images per
-epoch, two warmup epochs and five measured epochs. Throughput uses the median
-time over the five measured epochs. Each build ran the suite once. Differences
-of a few percent need repeated runs before drawing conclusions.
+The [default baseline](bench-main-train.json) and [candidate](bench-upgrade-train.json)
+show gains on all 13 cases, with a **14.1% geometric mean gain** in images/s.
+Before the SGD and build changes, the same suite on `551e5ac` was 7.8% slower
+than the baseline. The new SGD kernel shares the per-parameter norm reduction
+with AdamW, keeps Burn’s momentum record and leaves selective decay unchanged.
 
-| Model | Main images/s | Upgrade images/s | Change |
-|---|---:|---:|---:|
-| yolox-nano | 105.82 | 77.82 | −26.46% |
-| yolov8n | 179.56 | 180.38 | +0.46% |
-| yolov10n | 106.79 | 100.80 | −5.61% |
-| yolo11n | 140.33 | 134.43 | −4.20% |
-| yolo12n | 85.34 | 69.23 | −18.87% |
-| yolo26n | 91.76 | 78.98 | −13.92% |
-| yolov8n-seg | 126.10 | 135.55 | +7.49% |
-| yolo11n-seg | 112.85 | 108.65 | −3.72% |
-| yolo26n-seg | 66.11 | 55.52 | −16.02% |
-| yolov8n-cls | 516.95 | 557.06 | +7.76% |
-| yolo11n-cls | 319.18 | 365.28 | +14.44% |
-| yolo26n-cls | 321.60 | 369.87 | +15.01% |
-| yolo26n-point | 182.13 | 173.07 | −4.97% |
+**With thin LTO on both builds, the geometric mean gain was 5.9%.**
+Ten cases improved and three slowed down. Each cell below shows images/s
+or the change relative to the corresponding baseline. The candidate ran
+separately in each pair. The two candidate columns show the variation between runs.
 
-Use the first command on the baseline and the second on the candidate build.
-Use a shared results directory if the builds are in different checkouts.
+| Model | Main default | Upgrade | Change | Main thin | Upgrade thin | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| yolox-nano | 110.26 | 149.06 | +35.19% | 121.17 | 150.35 | +24.08% |
+| yolov8n | 178.72 | 180.97 | +1.26% | 181.40 | 180.71 | -0.38% |
+| yolov10n | 108.58 | 124.32 | +14.49% | 118.92 | 113.39 | -4.65% |
+| yolo11n | 139.45 | 151.19 | +8.42% | 150.36 | 155.05 | +3.12% |
+| yolo12n | 85.67 | 88.44 | +3.23% | 93.89 | 88.17 | -6.10% |
+| yolo26n | 90.85 | 105.65 | +16.28% | 101.89 | 105.28 | +3.33% |
+| yolov8n-seg | 127.05 | 136.37 | +7.33% | 127.40 | 136.00 | +6.75% |
+| yolo11n-seg | 113.12 | 126.72 | +12.02% | 119.53 | 126.71 | +6.00% |
+| yolo26n-seg | 66.97 | 78.06 | +16.57% | 71.26 | 73.02 | +2.48% |
+| yolov8n-cls | 523.17 | 584.08 | +11.64% | 536.18 | 572.57 | +6.79% |
+| yolo11n-cls | 324.45 | 418.51 | +28.99% | 349.07 | 414.87 | +18.85% |
+| yolo26n-cls | 325.70 | 423.74 | +30.10% | 348.32 | 412.79 | +18.51% |
+| yolo26n-point | 179.97 | 186.09 | +3.40% | 185.41 | 189.86 | +2.40% |
+
+We repeated the three slower cases in three additional pairs, alternating
+which build ran first. Median throughput across the repeats changed by
+−0.21% for YOLOv8n (181.00 to 180.62 images/s), +4.77% for YOLOv10n
+(117.40 to 123.00) and +1.17% for YOLO12n (92.52 to 93.60). YOLO12n
+was slower in one repeat by 5.46% and faster in the other two by 2.73%
+and 1.17%. The suite results above retain the initial observations.
+
+Each case trained from scratch at batch 4 on 64 generated images per epoch
+at its native input size. The CLI reports throughput from the median of
+five measured epochs after two warmup epochs. Small changes can reflect
+machine load. Losses must stay finite, but these synthetic runs do not
+measure accuracy. See the [held-out scores](#follow-up-after-the-regression-fixes).
+
+For the default comparison, run the first command on the baseline and the
+second on the candidate. Keep both reports in a shared directory if using
+two worktrees. To match build settings, set `CARGO_PROFILE_RELEASE_LTO=thin`
+for both commands and use fresh output paths.
 
 ```console
 cargo run --release --features training -- bench train --suite --save main.json
 cargo run --release --features training -- bench --compare main.json --save branch.json --fail-on-regression 5
 ```
 
-Batch-1 inference used black images at native resolution for 13 Burnpacks covering
-YOLOv8n, YOLOv10n, YOLO11n, YOLO12n and YOLO26n, including segmentation,
-classification, depth and semantic segmentation where supported. GPU throughput
-improved by 9.35% to 64.82% over 100 timed calls after 15 warmups.
-CPU throughput improved for 12 of 13 models over 30 calls after five warmups.
-YOLOv8n classification fell by 3.63% on that pass. In four alternating pairs
-with 100 timed calls after ten warmups, its median throughput rose from 136.98
-to 139.56 images/s. Two pairs favored each build. These measurements exclude
-the first prediction. Startup varied across replays and shader cache histories.
+Thin LTO increases build time. The first candidate build took 12 min 49 s
+including dependencies. Published releases already use full LTO with one
+codegen unit. These measurements cover local release builds only.
+
+### Pretrained training at larger batches
+
+We replayed the same weights and dataset on each build with thin LTO. The
+detector used COCO-2048, the segmenter used COCO-512 and the classifier used
+the 9,440-image photo dataset from the scaling tests. Each epoch covered
+32 batches with four workers. The timing includes data loading, backward,
+optimizer and EMA updates. Validation, checkpoint writes and startup are
+excluded. As above, each value is the median throughput in images/s after
+two warmups and five measured epochs.
+
+| Model | Batch | Main thin | Upgrade thin | Change |
+|---|---:|---:|---:|---:|
+| yolo26n | 32 | 221.20 | 223.19 | +0.90% |
+| yolo26n-seg | 16 | 123.74 | 136.39 | +10.22% |
+| yolo26n-cls | 128 | 2310.27 | 3131.21 | +35.53% |
+
+Detection was effectively tied. Both thin-LTO segmentation runs had stable
+epoch times. In a separate default-build check, main delivered 122.26 and
+103.06 images/s across two runs, with one epoch taking 7.38 s instead of
+the usual 4.2 s. The table uses the same matched-build protocol for all tasks.
+
+For example, to benchmark detection on a local dataset and replay it,
+use the same working directory for both binaries.
+
+```console
+montgomery bench train --model yolo26n.bpk --data data.yaml --batch 32 --steps 32 --save main-det.json
+montgomery bench --compare main-det.json --save branch-det.json
+```
+
+### Inference
+
+We compared the same 13 Burnpacks on the two thin-LTO builds. Each
+batch-one case used a black image at native resolution, 15 warmup calls
+and 100 timed calls on WGPU or 30 on Flex. The geometric mean change in
+images/s was +29.5% on GPU and +5.2% on CPU. This excludes loading and
+the first prediction.
+
+| Model | GPU main | GPU upgrade | Change | CPU main | CPU upgrade | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| yolo11n-cls | 688.7 | 977.7 | +41.96% | 123.93 | 148.91 | +20.15% |
+| yolo11n-seg | 194.8 | 305.9 | +57.07% | 15.67 | 16.30 | +4.00% |
+| yolo11n | 321.0 | 391.3 | +21.90% | 20.26 | 21.44 | +5.83% |
+| yolo12n | 236.5 | 299.9 | +26.81% | 15.54 | 15.99 | +2.88% |
+| yolo26n-cls | 727.7 | 987.2 | +35.67% | 123.74 | 147.02 | +18.82% |
+| yolo26n-depth | 175.2 | 191.5 | +9.29% | 8.16 | 8.47 | +3.77% |
+| yolo26n-seg | 233.7 | 301.7 | +29.12% | 14.81 | 15.38 | +3.86% |
+| yolo26n-sem | 243.0 | 286.1 | +17.74% | 14.94 | 15.18 | +1.65% |
+| yolo26n | 304.7 | 367.7 | +20.69% | 19.76 | 20.51 | +3.84% |
+| yolov10n | 364.3 | 440.8 | +20.98% | 20.23 | 20.24 | +0.04% |
+| yolov8n-cls | 727.9 | 1012.8 | +39.13% | 129.08 | 131.49 | +1.87% |
+| yolov8n-seg | 296.2 | 343.2 | +15.87% | 15.03 | 16.03 | +6.66% |
+| yolov8n | 257.3 | 405.2 | +57.49% | 20.58 | 19.97 | -2.95% |
+
+In four alternating CPU pairs with ten warmups and 100 timed calls per
+build, median YOLOv8n throughput fell from 20.20 to 20.00 images/s
+(−1.01%). Main won three pairs. The [CSV](bench-thin.csv) records the
+initial comparisons as repeat zero and numbers the follow-ups separately.
+Epoch columns contain the five measured training epochs. Inference times
+are per call.
+
+### Verification
+
+The default test suite and training library tests passed. All 30 WGPU
+tests passed in release mode with LTO disabled for the test executable.
+The new checks compare clipped Nesterov weights and velocity to Burn on
+Flex and resume from a stock SGD record in both directions. The CLI
+benchmarks exercised the optimized binaries. The six-seed accuracy
+measurements below predate the final SGD and release profile changes.
 
 ## Follow-up after the regression fixes
 
