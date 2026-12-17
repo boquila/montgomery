@@ -17,11 +17,12 @@ import plot_training_comparison
 class PerformanceReportTests(unittest.TestCase):
     def test_pr_throughput_matches_epoch_times_in_the_archive(self):
         raw = json.loads((benchmark.ROOT / "docs/performance-comparison.json").read_bytes())
-        scaling = raw["scaling"]
-        pr = benchmark.pr_performance(scaling)
-        for task, model, images, batch in benchmark.benchmark_scaling.FEATURED:
+        pr = benchmark.pr_performance(raw["scaling"])
+        scaling = raw["scaling"].get("paired_training", raw["scaling"])
+        for task, model, images, batch in benchmark.benchmark_scaling.BATCH_COMPARISON:
             trials = [t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
-                      and t["comparison"] == "larger-datasets" and t["model"] == model]
+                      and t["comparison"] == "larger-datasets" and t["model"] == model and t["batch"] == batch]
+            self.assertEqual(len(trials), 6)
             native, ultra = (statistics.median(images / statistics.mean(t["epoch_2_3_seconds"])
                                               for t in trials if t["framework"] == engine)
                              for engine in ("montgomery", "ultralytics"))
@@ -38,7 +39,10 @@ class PerformanceReportTests(unittest.TestCase):
             rate = 1000 * row["source_images"] / statistics.median(row["pass_ms"])
             self.assertAlmostEqual(row["images_per_second"], rate)
             self.assertGreater(row["peak_rss_bytes"], 0)
-            self.assertGreater(row["peak_vram_bytes"], 0)
+            if row["peak_vram_bytes"] is None:
+                self.assertTrue(scaling["batch_inference"]["vram_unavailable"])
+            else:
+                self.assertGreater(row["peak_vram_bytes"], 0)
 
     def test_larger_dataset_table_uses_separate_memory_runs(self):
         workload = dict(model="yolo26n", dataset="COCO", training_images=2048, input_px=640, batch=32, task="detect")
@@ -58,8 +62,9 @@ class PerformanceReportTests(unittest.TestCase):
                                                   warm_epoch_seconds=70, wall_seconds=220,
                                                   peak_rss_bytes=2**32, peak_dedicated_vram_bytes=2**33))
         section = benchmark.larger_training_section(measurements)
-        self.assertIn("| Montgomery | 15.00 s | 136.5 | 51.00 s | 0.50 GiB | 4.00 GiB |", section)
-        self.assertIn("| Ultralytics | 10.00 s | 204.8 | 42.00 s | 6.00 GiB | 8.00 GiB |", section)
+        self.assertIn("| 32 | Detection · `yolo26n` | 640 px | COCO | 2,048 | 136.5 | 204.8 | -33.3% |", section)
+        self.assertIn("| Montgomery | 15.00 s | 51.00 s | 0.50 GiB | 4.00 GiB |", section)
+        self.assertIn("| Ultralytics | 10.00 s | 42.00 s | 6.00 GiB | 8.00 GiB |", section)
         # A fresh comparison can use the same Ultralytics revision as the archived runs.
         measurements["featured_training_series"] = "latest"
         for trial in measurements["training_trials"]:
@@ -75,7 +80,8 @@ class PerformanceReportTests(unittest.TestCase):
         raw = json.loads((docs / "performance-comparison.json").read_bytes())
         scaling = raw["scaling"]
         self.assertEqual({w["task"] for w in scaling["featured_workloads"]}, {"classify", "detect", "segment"})
-        for trial in scaling["training_trials"]:
+        paired = scaling.get("paired_training", scaling)
+        for trial in paired["training_trials"]:
             times = trial.get("epoch_2_3_seconds")
             if times is not None:
                 self.assertEqual(len(times), 2)
@@ -85,10 +91,11 @@ class PerformanceReportTests(unittest.TestCase):
         report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
         self.assertIn(benchmark.larger_training_section(scaling), report)
         self.assertIn(benchmark.classifier_accuracy_section(scaling), report)
-        classifier = next(w for w in scaling["featured_workloads"] if w["task"] == "classify")
+        classifier = next(w for w in paired["featured_workloads"] if w["task"] == "classify")
         self.assertEqual(classifier["model"], "yolo26n-cls")
-        validation = next(t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
-                          and t["model"] == classifier["model"] and t["comparison"] == "larger-datasets")
+        validation = next(t for t in paired["training_trials"] if t.get("series") == paired["featured_training_series"]
+                          and t["model"] == classifier["model"] and t["batch"] == classifier["batch"]
+                          and t["comparison"] == "larger-datasets")
         with patch.dict(validation, heldout_images=199), self.assertRaisesRegex(ValueError, "held-out classification"):
             benchmark.classifier_accuracy_section(scaling)
         extended = [t for t in scaling["training_trials"] if t["comparison"] == "twelve-epochs"
@@ -123,13 +130,27 @@ class PerformanceReportTests(unittest.TestCase):
         docs = benchmark.ROOT / "docs"
         report = (docs / "performance-comparison.MD").read_text(encoding="utf-8")
         linked = set(re.findall(r"!\[[^\]]*\]\(assets/([^)]*\.png)\)", report))
-        self.assertTrue({"larger-training-time.png", "larger-training-memory.png"} <= linked)
+        self.assertTrue({"yolo26-training-time.png", "yolo26-training-memory.png"} <= linked)
         with tempfile.TemporaryDirectory() as output:
             argv = ["plot_performance_comparison", str(docs / "performance-comparison.json"), output]
             with patch.object(sys, "argv", argv):
                 plot_performance_comparison.main()
             self.assertEqual({p.name for p in Path(output).glob("*.png")}, linked)
         self.assertTrue(all((docs / "assets" / name).is_file() for name in linked))
+
+    def test_published_report_matches_archive(self):
+        docs = benchmark.ROOT / "docs"
+        data = json.loads((docs / "performance-comparison.json").read_bytes())
+        with tempfile.TemporaryDirectory() as output:
+            report = benchmark.render_report(data["training"], data["inference"], data["scaling"],
+                                             data["correctness"], Path(output))
+        self.assertEqual(report, (docs / "performance-comparison.MD").read_text(encoding="utf-8"))
+        self.assertNotRegex(report.lower(), r"\b(?:small|large|larger|big) datasets?\b")
+        self.assertEqual(len(re.findall(r"^\| 2 \| `", report, re.MULTILINE)), 21)
+        if paired := data["scaling"].get("paired_training"):
+            trial = paired["training_trials"][0]
+            with patch.dict(trial, warm_epoch_seconds=0), self.assertRaisesRegex(ValueError, "unmatched"):
+                benchmark.validate_paired_training(paired, data["scaling"])
 
     def test_csv_reproduces_the_published_data(self):
         docs = benchmark.ROOT / "docs"

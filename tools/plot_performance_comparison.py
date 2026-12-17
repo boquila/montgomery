@@ -25,7 +25,7 @@ FRAMEWORKS = {
 TASKS = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation",
          "semantic": "Semantic segmentation", "depth": "Depth estimation"}
 MEMORY = [("ram", "Peak RAM · GiB"), ("vram", "Peak dedicated VRAM · GiB")]
-TRAINING_SUBTITLE = "Montgomery vs Ultralytics (1:1) · Same model, dataset, input size, batch size, epoch count and GPU"
+TRAINING_SUBTITLE = "Same model, dataset, input resolution, batch size and epoch count for both frameworks"
 
 
 def gib(value):
@@ -33,7 +33,7 @@ def gib(value):
 
 
 def chart_rows(entries):
-    ordered = sorted(entries, key=lambda e: (e["imgsz"], list(TASKS).index(e["task"])))
+    ordered = sorted(entries, key=lambda e: (e["imgsz"], list(TASKS).index(e["task"]), e.get("batch", 1)))
     rows = []
     groups = []
     y = 0
@@ -135,10 +135,12 @@ def training_charts(training, output):
         train_rows.append(row)
         if any(row[key][metric] is not None for key in FRAMEWORKS for metric, _ in MEMORY):
             memory_rows.append(row)
+    batches = {row["batch"] for row in train_rows}
+    label = f" · batch {next(iter(batches))}" if len(batches) == 1 else ""
     paired_metrics(train_rows, [("seconds", "Median wall time · seconds (whiskers show min–max)")], output / "trial-repeatability.png",
-                   "Training time", TRAINING_SUBTITLE, show_range=True)
+                   "Training time" + label, TRAINING_SUBTITLE, show_range=True)
     if memory_rows:
-        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory", TRAINING_SUBTITLE)
+        paired_metrics(memory_rows, MEMORY, output / "training-memory.png", "Training memory" + label, TRAINING_SUBTITLE)
 
 
 def larger_training_charts(scaling, output):
@@ -146,8 +148,9 @@ def larger_training_charts(scaling, output):
                  model=f'{row["model"]} · {row["input_px"]} px · batch {row["batch"]}')
             for row in larger_training_rows(scaling)]
     timing = [("warm_epoch_seconds", "Warm epoch · seconds"), ("wall_seconds", "Three epochs · seconds")]
-    paired_metrics(rows, timing, output / "larger-training-time.png", "Training time on larger datasets", TRAINING_SUBTITLE)
-    paired_metrics(rows, MEMORY, output / "larger-training-memory.png", "Training memory on larger datasets", TRAINING_SUBTITLE)
+    paired_metrics(rows, timing, output / "yolo26-training-time.png", "YOLO26 training time", TRAINING_SUBTITLE)
+    memory = [column for column in MEMORY if any(row[key][column[0]] is not None for row in rows for key in FRAMEWORKS)]
+    paired_metrics(rows, memory, output / "yolo26-training-memory.png", "YOLO26 training memory", TRAINING_SUBTITLE)
 
 
 def comparison_charts(training, inference, output, *, scaling=None):
