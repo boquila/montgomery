@@ -19,6 +19,10 @@ class PerformanceReportTests(unittest.TestCase):
         raw = json.loads((benchmark.ROOT / "docs/performance-comparison.json").read_bytes())
         pr = benchmark.pr_performance(raw["scaling"])
         scaling = raw["scaling"].get("paired_training", raw["scaling"])
+        expected = {"classify": [16, 32, 128], "detect": [8, 16, 32], "segment": [2, 4, 16]}
+        for task, batches in expected.items():
+            measured = sorted(w["batch"] for w in scaling["featured_workloads"] if w["task"] == task)
+            self.assertEqual(measured, batches)
         for task, model, images, batch in benchmark.benchmark_scaling.BATCH_COMPARISON:
             trials = [t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
                       and t["comparison"] == "larger-datasets" and t["model"] == model and t["batch"] == batch]
@@ -146,7 +150,8 @@ class PerformanceReportTests(unittest.TestCase):
                                              data["correctness"], Path(output))
         self.assertEqual(report, (docs / "performance-comparison.MD").read_text(encoding="utf-8"))
         self.assertNotRegex(report.lower(), r"\b(?:small|large|larger|big) datasets?\b")
-        self.assertEqual(len(re.findall(r"^\| 2 \| `", report, re.MULTILINE)), 21)
+        matrix = report.split("### Batch 2 · three-epoch wall time by model", 1)[1].split("## Inference", 1)[0]
+        self.assertEqual(len(re.findall(r"^\| 2 \| `", matrix, re.MULTILINE)), 21)
         if paired := data["scaling"].get("paired_training"):
             trial = paired["training_trials"][0]
             with patch.dict(trial, warm_epoch_seconds=0), self.assertRaisesRegex(ValueError, "unmatched"):

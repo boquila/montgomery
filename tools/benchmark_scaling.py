@@ -16,11 +16,11 @@ CLASSIFIER = "yolo26n-cls"
 FEATURED = (("classify", CLASSIFIER, 9440, 128), ("detect", "yolo26n", 2048, 32),
             ("segment", "yolo26n-seg", 512, 16))
 # Only the three-epoch comparison varies batch size. Accuracy runs keep the original schedule.
-SECOND_BATCH = {"classify": 32, "detect": 16, "segment": 4}
+BATCH_SIZES = {"classify": (16, 32, 128), "detect": (8, 16, 32), "segment": (2, 4, 16)}
 BATCH_COMPARISON = tuple(
     (task, model, images, batch)
-    for task, model, images, original in FEATURED
-    for batch in (SECOND_BATCH[task], original)
+    for task, model, images, _ in FEATURED
+    for batch in BATCH_SIZES[task]
 )
 SCALING = (("classify", CLASSIFIER, 320, 32), ("classify", CLASSIFIER, 9440, 32),
            ("classify", CLASSIFIER, 9440, 2), ("detect", "yolo26n", 512, 4), ("segment", "yolo26n-seg", 512, 4),

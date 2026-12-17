@@ -14,10 +14,13 @@ Throughput uses the image count divided by the mean duration of epochs 2 and 3. 
 
 | Batch | Task · model | Input | Dataset | Images/epoch | Montgomery img/s | Ultralytics img/s | Change |
 | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | Classification · `yolo26n-cls` | 224 px | Imagenette | 9,440 | 1,431.8<br>(1,428.7–1,441.5) | 895.1<br>(886.9–898.6) | +60.0% |
 | 32 | Classification · `yolo26n-cls` | 224 px | Imagenette | 9,440 | 2,375.4<br>(2,104.1–2,384.7) | 1,501.0<br>(1,445.8–1,524.4) | +58.3% |
 | 128 | Classification · `yolo26n-cls` | 224 px | Imagenette | 9,440 | 3,092.7<br>(3,092.2–3,190.6) | 1,841.4<br>(1,837.1–1,842.6) | +68.0% |
+| 8 | Detection · `yolo26n` | 640 px | COCO val2017 | 2,048 | 125.4<br>(121.2–146.3) | 95.9<br>(94.0–108.2) | +30.7% |
 | 16 | Detection · `yolo26n` | 640 px | COCO val2017 | 2,048 | 211.5<br>(204.2–213.8) | 175.9<br>(137.7–176.6) | +20.3% |
 | 32 | Detection · `yolo26n` | 640 px | COCO val2017 | 2,048 | 225.3<br>(224.7–225.7) | 198.0<br>(195.6–198.6) | +13.8% |
+| 2 | Instance segmentation · `yolo26n-seg` | 640 px | COCO val2017 | 512 | 33.8<br>(33.6–33.8) | 23.0<br>(23.0–23.1) | +46.6% |
 | 4 | Instance segmentation · `yolo26n-seg` | 640 px | COCO val2017 | 512 | 64.0<br>(42.9–65.2) | 33.8<br>(23.8–35.0) | +89.2% |
 | 16 | Instance segmentation · `yolo26n-seg` | 640 px | COCO val2017 | 512 | 129.8<br>(121.6–130.7) | 85.6<br>(65.4–90.0) | +51.6% |
 
@@ -27,14 +30,20 @@ Warm epoch is the mean of epochs 2 and 3. Total time includes startup and resuma
 
 | Batch | Model | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |
 | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 16 | `yolo26n-cls` | Montgomery | 6.59 s | 20.96 s | 0.42 GiB | — |
+| 16 | `yolo26n-cls` | Ultralytics | 10.55 s | 53.43 s | 7.25 GiB | — |
 | 32 | `yolo26n-cls` | Montgomery | 3.97 s | 14.26 s | 0.41 GiB | — |
 | 32 | `yolo26n-cls` | Ultralytics | 6.29 s | 40.80 s | 7.95 GiB | — |
 | 128 | `yolo26n-cls` | Montgomery | 3.05 s | 10.42 s | 0.47 GiB | — |
 | 128 | `yolo26n-cls` | Ultralytics | 5.13 s | 28.60 s | 6.05 GiB | — |
+| 8 | `yolo26n` | Montgomery | 16.33 s | 47.61 s | 0.58 GiB | — |
+| 8 | `yolo26n` | Ultralytics | 21.35 s | 73.99 s | 5.83 GiB | — |
 | 16 | `yolo26n` | Montgomery | 9.68 s | 30.85 s | 0.62 GiB | — |
 | 16 | `yolo26n` | Ultralytics | 11.64 s | 45.47 s | 6.48 GiB | — |
 | 32 | `yolo26n` | Montgomery | 9.09 s | 28.76 s | 0.70 GiB | — |
 | 32 | `yolo26n` | Ultralytics | 10.35 s | 40.79 s | 7.53 GiB | — |
+| 2 | `yolo26n-seg` | Montgomery | 15.16 s | 48.00 s | 0.59 GiB | — |
+| 2 | `yolo26n-seg` | Ultralytics | 22.22 s | 76.53 s | 6.84 GiB | — |
 | 4 | `yolo26n-seg` | Montgomery | 8.00 s | 26.24 s | 0.62 GiB | — |
 | 4 | `yolo26n-seg` | Ultralytics | 15.15 s | 66.40 s | 6.00 GiB | — |
 | 16 | `yolo26n-seg` | Montgomery | 3.94 s | 14.60 s | 0.65 GiB | — |
@@ -50,6 +59,7 @@ Each framework scored its final `yolo26n-cls` EMA checkpoint on the same 200 hel
 
 | Batch | Montgomery top-1 | Ultralytics top-1 | Montgomery top-5 | Ultralytics top-5 |
 | ---: | ---: | ---: | ---: | ---: |
+| 16 | 94.5% | 93.0% | 99.5% | 99.5% |
 | 32 | 94.5% | 95.5% | 99.5% | 99.5% |
 | 128 | 96.5% | 96.5% | 99.5% | 100.0% |
 
