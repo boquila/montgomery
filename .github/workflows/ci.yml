@@ -125,6 +125,12 @@ jobs:
     # Mesa on Ubuntu 26.04 can hang during convolution gradient parity.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Keep release semantics without spending minutes optimizing each test binary.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      # Use the first viable kernel. Timing alternatives on software Vulkan is expensive.
+      CUBECL_AUTOTUNE_RACE: "false"
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -140,14 +146,14 @@ jobs:
       - name: Install software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
 
+      - name: Build WGPU tests and training CLI
+        run: cargo test --locked --release --features training --lib --test dataset_cli --no-run
+
       - name: WGPU training and inference parity
-        run: cargo test --release --features training --lib wgpu_ -- --ignored --test-threads 1
+        run: cargo test --locked --release --features training --lib wgpu_ -- --ignored --test-threads 1
 
       - name: Train and reload exported artifacts
-        run: |
-          cargo test --release --features training --test dataset_cli exported_yolo26n_starts_a_new_training_run -- --ignored --exact
-          cargo test --release --features training --test dataset_cli native_xy_selects_point_training_and_exports_a_usable_artifact -- --ignored --exact
-          cargo test --release --features training --test dataset_cli dinov3_embeddings_finetune_on_native_xy_and_reload -- --ignored --exact
+        run: cargo test --locked --release --features training --test dataset_cli -- --ignored --test-threads 1
         env:
           # Exercise the exported models on Chrome's SwiftShader as well as Mesa above.
           VK_DRIVER_FILES: /opt/google/chrome/vk_swiftshader_icd.json
