@@ -15,12 +15,20 @@ ENGINES = ("montgomery", "ultralytics")
 CLASSIFIER = "yolo26n-cls"
 FEATURED = (("classify", CLASSIFIER, 9440, 128), ("detect", "yolo26n", 2048, 32),
             ("segment", "yolo26n-seg", 512, 16))
+# Only the three-epoch comparison varies batch size. Accuracy runs keep the original schedule.
+BATCH_SIZES = {"classify": (16, 32, 128), "detect": (8, 16, 32), "segment": (2, 4, 16)}
+BATCH_COMPARISON = tuple(
+    (task, model, images, batch)
+    for task, model, images, _ in FEATURED
+    for batch in BATCH_SIZES[task]
+)
 SCALING = (("classify", CLASSIFIER, 320, 32), ("classify", CLASSIFIER, 9440, 32),
            ("classify", CLASSIFIER, 9440, 2), ("detect", "yolo26n", 512, 4), ("segment", "yolo26n-seg", 512, 4),
            ("detect", "yolo26n", 64, 4), ("segment", "yolo26n-seg", 64, 4))
 CPU_MODELS = ("yolov8n", "yolo26n", "yolo26n-cls")
 BASE_LEARNING_RATE = 0.001
 FINE_TUNING_RATE = 0.0001
+VRAM_UNAVAILABLE = "Per-process GPU memory counters were unavailable. A dash indicates missing VRAM data."
 
 
 def read(path):
@@ -192,6 +200,7 @@ def inference_tables(directory, example, data, scaling, inference):
                 "ultralytics": dict(scaling["featured_software"]["ultralytics"])}
     batch = scaling["batch_inference"]
     cpu = scaling["cpu_inference"]
+    batch.pop("vram_unavailable", None)
     if check := batch.pop("batch1_vs_4_output_check", None):
         batch["historical_output_check"] = dict(revision=batch["software"]["montgomery"]["revision"], associations=check)
     for profile in (cpu, batch):
@@ -235,9 +244,16 @@ def inference_tables(directory, example, data, scaling, inference):
                              "classify" if size == 224 else "detect", size, env={"RAYON_NUM_THREADS": "8"})
             cpu["models"][model][engine] = dict(input_px=size, weights_sha256=sha256(weights),
                                                 measured_ms=sample["measured_ms"], output_counts=sample["output_counts"])
+    if all(r["peak_vram_bytes"] is None for r in batch["rows"]):
+        batch["vram_unavailable"] = VRAM_UNAVAILABLE
 
 
 def measure(directory, binary, example, data, scaling):
+    # Keep prior trials in the archive when replacing the three-epoch comparison.
+    if previous := scaling.pop("paired_training", None):
+        for trial in previous["training_trials"]:
+            scaling["training_trials"].append(dict(trial, gpu=previous["hardware"]["gpu"]))
+    scaling.pop("vram_unavailable", None)
     inference = read(directory / "inference.json")
     train = read(directory / "training.json")
     source = inference["source"]
@@ -256,8 +272,9 @@ def measure(directory, binary, example, data, scaling):
     scaling.update(featured_software=software, featured_training_series=series)
     scaling["pretrained_accuracy"] = pretrained_accuracy(binary, directory / "weights", data / "coco-192/data.yaml", directory)
     trials = []
-    for group, workloads, repeats in (("larger-datasets", FEATURED, 3), ("twelve-epochs", FEATURED[1:], 1),
-                                      ("pr-scaling", SCALING, 1), ("accuracy-seeds", FEATURED[1:], 2)):
+    other = [work for work in SCALING if work not in BATCH_COMPARISON]
+    for group, workloads, repeats in (("larger-datasets", BATCH_COMPARISON, 3), ("twelve-epochs", FEATURED[1:], 1),
+                                      ("pr-scaling", other, 1), ("accuracy-seeds", FEATURED[1:], 2)):
         for workload in workloads:
             if group == "larger-datasets":
                 for engine in ENGINES:
@@ -267,7 +284,7 @@ def measure(directory, binary, example, data, scaling):
                     trials.append(training_trial(directory, binary, data, software, series, workload, group, engine, repeat,
                                                  seed=repeat if group == "accuracy-seeds" else 0))
     scaling["featured_workloads"] = []
-    for task, model, images, batch in FEATURED:
+    for task, model, images, batch in BATCH_COMPARISON:
         pair = [r for r in trials if r["comparison"] == "larger-datasets"
                 and (r["model"], r["images"], r["batch"]) == (model, images, batch)]
         native = next(r for r in pair if r["framework"] == "montgomery")
@@ -275,6 +292,8 @@ def measure(directory, binary, example, data, scaling):
             dataset=native["dataset"], input_px=native["input_px"], dataset_fingerprint=native["dataset_fingerprint"],
             weights_sha256={r["framework"]: r["weights_sha256"] for r in pair}))
     scaling["training_trials"].extend(trials)
+    if all(t["peak_dedicated_vram_bytes"] is None for t in trials if t["comparison"] == "larger-datasets"):
+        scaling["vram_unavailable"] = VRAM_UNAVAILABLE
     controls = {(t["model"], t["framework"]): directory / "scaling-runs" / t["run_id"].split("/")[-1] / "ema.bpk"
                 for t in trials if t["comparison"] == "twelve-epochs"}
     scaling["fine_tuning"] = fine_tuning_experiment(directory, binary, data, software, series, controls)

@@ -36,7 +36,7 @@ pub struct Proto {
 impl Proto {
     pub fn forward(&self, input: Tensor<4>) -> Tensor<4> {
         let x = self.cv1.forward(input);
-        let x = self.upsample.forward(x);
+        let x = crate::models::conv::upsample_prototypes(&self.upsample, x);
         self.cv3.forward(self.cv2.forward(x))
     }
 }

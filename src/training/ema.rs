@@ -1,3 +1,4 @@
+mod blend;
 use serde::{Deserialize, Serialize};
 
 use burn::{
@@ -65,7 +66,7 @@ pub fn update_model<M>(ema: M, current: &M, state: &mut EmaState) -> Result<M, &
 where
     M: Module,
 {
-    update_except(ema, current, state, &Default::default())
+    update_except(ema, current, state, &Default::default(), u64::MAX)
 }
 
 pub(crate) fn update_except<M: Module>(
@@ -73,6 +74,7 @@ pub(crate) fn update_except<M: Module>(
     current: &M,
     state: &mut EmaState,
     frozen: &std::collections::HashSet<burn::module::ParamId>,
+    total_steps: u64,
 ) -> Result<M, &'static str> {
     struct Collector<'a> {
         frozen: &'a std::collections::HashSet<burn::module::ParamId>,
@@ -98,6 +100,7 @@ pub(crate) fn update_except<M: Module>(
         frozen: &'a std::collections::HashSet<burn::module::ParamId>,
         current: GradientsParams,
         decay: f32,
+        direct: bool,
         error: Option<&'static str>,
     }
     impl ModuleMapper for EmaMapper<'_> {
@@ -115,7 +118,14 @@ pub(crate) fn update_except<M: Module>(
                 return Param::from_mapped_value(id, tensor, mapper);
             }
             // Both inputs to the blend must be outside autodiff, including a freshly initialized EMA.
-            let tensor = tensor.without_autodiff() * self.decay + current * (1.0 - self.decay);
+            let tensor = tensor.without_autodiff();
+            let tensor = if self.direct
+                && let Some(result) = blend::apply(&tensor, &current, self.decay)
+            {
+                result
+            } else {
+                tensor * self.decay + current * (1.0 - self.decay)
+            };
             Param::from_mapped_value(id, tensor, mapper)
         }
     }
@@ -123,6 +133,9 @@ pub(crate) fn update_except<M: Module>(
         frozen,
         current: collector.values,
         decay,
+        // A direct kernel avoids per-shape fusion setup on short runs. Over
+        // many updates Burn's grouped execution has lower steady-state cost.
+        direct: total_steps <= 64,
         error: None,
     };
     let ema = ema.map(&mut mapper);

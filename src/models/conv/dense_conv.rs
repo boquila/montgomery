@@ -23,7 +23,7 @@ use cubek::{
     std::InputBinding,
 };
 
-mod depthwise;
+mod direct;
 mod pointwise;
 mod winograd;
 
@@ -32,10 +32,10 @@ pub(super) fn winograd_weight(weight: &Tensor<4>) -> Tensor<3> {
 }
 
 pub(super) fn pointwise_widths(inputs: usize, outputs: usize) -> bool {
-    (64..=1024).contains(&inputs)
+    (8..=2048).contains(&inputs)
         && inputs.is_multiple_of(8)
-        && (64..=256).contains(&outputs)
-        && outputs.is_multiple_of(16)
+        && (4..=2048).contains(&outputs)
+        && outputs.is_multiple_of(4)
 }
 
 /// Pack [input, output] contiguously so neighboring GPU lanes read neighboring weights.
@@ -81,21 +81,21 @@ pub(super) fn prepared_conv(
     let [outputs, weight_channels, kh, kw] = weight.dims();
     let pointwise = [kh, kw] == [1, 1];
     if pointwise
-        && (!activate
-            || stride != 1
+        && (stride != 1
             || channels != weight_channels
             || !pointwise_widths(channels, outputs)
             || [batch, height, width, channels, outputs]
                 .into_iter()
                 .try_fold(1usize, usize::checked_mul)
-                .is_none_or(|macs| macs > 80_000_000))
+                .is_none_or(|macs| macs > 800_000_000))
     {
         return None;
     }
     let depthwise = !pointwise && channels > 1 && channels == outputs && weight_channels == 1;
+    let valid_kernel = pointwise || [kh, kw] == [3, 3] || (depthwise && [kh, kw] == [7, 7]);
     if [batch, channels, height, width, outputs].contains(&0)
         || !matches!(stride, 1 | 2)
-        || (!pointwise && [kh, kw] != [3, 3])
+        || !valid_kernel
         || (!depthwise && channels != weight_channels)
         || bias.dims() != [outputs]
         || [input.dtype(), weight.dtype(), bias.dtype()] != [DType::F32; 3]
@@ -136,8 +136,16 @@ pub(super) fn prepared_conv(
     let name = if let Some(packed) = packed {
         inputs.push(packed.into_ir());
         "montgomery::winograd_conv3x3_silu"
-    } else if pointwise {
+    } else if pointwise && activate {
         "montgomery::pointwise_conv_silu"
+    } else if pointwise {
+        "montgomery::pointwise_conv"
+    } else if depthwise && kh == 7 {
+        if activate {
+            "montgomery::depthwise_conv7x7_silu"
+        } else {
+            "montgomery::depthwise_conv7x7"
+        }
     } else if depthwise && activate {
         "montgomery::depthwise_conv3x3_silu"
     } else if depthwise {
@@ -151,9 +159,9 @@ pub(super) fn prepared_conv(
     let run = OperationFn(move |handles: &mut HandleContainer<_>| {
         let [x, w, b] = [0, 1, 2].map(|i| handles.get_float_tensor::<CubeBackend>(&inputs[i]));
         let fused = if pointwise {
-            pointwise::launch(&x, &w, &b, shape)
-        } else if depthwise {
-            depthwise::launch(&x, &w, &b, shape, stride, activate)
+            pointwise::launch(&x, &w, &b, shape, activate)
+        } else if depthwise || (channels == 3 && inputs.len() == 3) {
+            direct::launch(&x, &w, &b, shape, stride, activate)
         } else {
             inputs.get(3).and_then(|packed| {
                 winograd::launch(
@@ -177,7 +185,7 @@ pub(super) fn prepared_conv(
                     x,
                     w,
                     Some(b),
-                    ConvOptions::new([stride; 2], [usize::from(!pointwise); 2], [1; 2], groups),
+                    ConvOptions::new([stride; 2], [kh / 2; 2], [1; 2], groups),
                 )
             });
             if activate {
@@ -312,32 +320,47 @@ mod tests {
         let hwc = Tensor::from_data(TensorData::new(values.clone(), [n, h, width, ic]), &device)
             .permute([0, 3, 1, 2]);
         let chw = Tensor::from_data(TensorData::new(values, [n, ic, h, width]), &device);
-        for input in [hwc, chw] {
+        for input in [
+            hwc.clone(),
+            chw.clone(),
+            hwc.slice_dim(3, 0..6),
+            chw.slice_dim(3, 0..6),
+        ] {
             let native = conv2d(
                 input.clone(),
                 weight.clone(),
                 Some(bias.clone()),
                 ConvOptions::new([1; 2], [0; 2], [1; 2], 1),
             );
-            let expected = super::super::dense_activation::silu(native)
-                .into_data()
-                .try_into_vec::<f32>()
-                .unwrap();
-            let actual = prepared_conv(&input, packed.clone(), bias.clone(), 1, true, None)
-                .unwrap()
-                .into_data()
-                .try_into_vec::<f32>()
-                .unwrap();
-            for (&actual, &expected) in actual.iter().zip(&expected) {
-                if expected.is_nan() {
-                    assert!(actual.is_nan());
-                } else if expected.is_infinite() {
-                    assert_eq!(actual, expected);
+            for (filter, activate) in [
+                (packed.clone(), true),
+                (packed.clone(), false),
+                (weight.clone(), false),
+            ] {
+                let expected = if activate {
+                    super::super::dense_activation::silu(native.clone())
                 } else {
-                    assert!(
-                        (actual - expected).abs() <= 3e-5 * expected.abs().max(1.0),
-                        "{actual} != {expected}"
-                    );
+                    native.clone()
+                }
+                .into_data()
+                .try_into_vec::<f32>()
+                .unwrap();
+                let actual = prepared_conv(&input, filter, bias.clone(), 1, activate, None)
+                    .unwrap()
+                    .into_data()
+                    .try_into_vec::<f32>()
+                    .unwrap();
+                for (&actual, &expected) in actual.iter().zip(&expected) {
+                    if expected.is_nan() {
+                        assert!(actual.is_nan());
+                    } else if expected.is_infinite() {
+                        assert_eq!(actual, expected);
+                    } else {
+                        assert!(
+                            (actual - expected).abs() <= 3e-5 * expected.abs().max(1.0),
+                            "{actual} != {expected}"
+                        );
+                    }
                 }
             }
         }
@@ -362,15 +385,21 @@ mod tests {
             TensorData::new(values(n * c * h * w), [n, c, h, w]),
             &device,
         );
-        let weight = Tensor::from_data(TensorData::new(values(c * 9), [c, 1, 3, 3]), &device);
+
         let bias = Tensor::from_data(TensorData::new(values(c), [c]), &device);
         for input in [channels_first, channels_last] {
-            for (stride, activate) in [(1, true), (2, false)] {
+            for (kernel, stride, activate) in
+                [(3, 1, true), (3, 2, false), (7, 1, true), (7, 1, false)]
+            {
+                let weight = Tensor::from_data(
+                    TensorData::new(values(c * kernel * kernel), [c, 1, kernel, kernel]),
+                    &device,
+                );
                 let expected = conv2d(
                     input.clone(),
                     weight.clone(),
                     Some(bias.clone()),
-                    ConvOptions::new([stride; 2], [1; 2], [1; 2], c),
+                    ConvOptions::new([stride; 2], [kernel / 2; 2], [1; 2], c),
                 );
                 let expected = if activate {
                     super::super::dense_activation::silu(expected)
@@ -540,6 +569,22 @@ mod tests {
         )
         .permute([0, 3, 1, 2]);
         let bias = Tensor::<1>::from_data(TensorData::new(values(oc, 59), [oc]), &device);
+        let rgb = input.clone().slice_dim(1, 0..3);
+        let filters = weight.clone().slice_dim(1, 0..3);
+        for stride in [1, 2] {
+            let expected = conv2d(
+                rgb.clone(),
+                filters.clone(),
+                Some(bias.clone()),
+                ConvOptions::new([stride; 2], [1; 2], [1; 2], 1),
+            );
+            let actual =
+                prepared_conv(&rgb, filters.clone(), bias.clone(), stride, false, None).unwrap();
+            actual.into_data().assert_approx_eq::<f32>(
+                &expected.into_data(),
+                burn::tensor::Tolerance::rel_abs(1e-4, 1e-4),
+            );
+        }
         let reference = conv2d(
             input.clone(),
             weight.clone(),

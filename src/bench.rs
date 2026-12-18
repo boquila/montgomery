@@ -277,7 +277,7 @@ fn predict(case: &Case) -> Result<BenchReport> {
     let adapter = match case.device {
         DeviceSelection::Cpu => None,
         #[cfg(feature = "gpu")]
-        DeviceSelection::Gpu => Some(montgomery::default_wgpu_device().1),
+        DeviceSelection::Gpu => Some(Predictor::prepare_gpu(path)?),
         #[cfg(not(feature = "gpu"))]
         DeviceSelection::Gpu => return Err("GPU unavailable".into()),
     };

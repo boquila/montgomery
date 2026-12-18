@@ -73,7 +73,7 @@ impl Proto26 {
 
     fn prototypes(&self, feat: Tensor<4>) -> Tensor<4> {
         let x = self.cv1.forward(self.feat_fuse.forward(feat));
-        let x = self.upsample.forward(x);
+        let x = crate::models::conv::upsample_prototypes(&self.upsample, x);
         self.cv3.forward(self.cv2.forward(x))
     }
 
@@ -166,6 +166,7 @@ impl MaskBranchConfig {
 }
 
 /// YOLO26-seg model output: the shared end-to-end detection decode plus the mask tensors.
+#[derive(Clone)]
 pub struct SegmentOutput {
     /// Decoded end-to-end detection predictions in model-input space.
     pub decoded: DecodedPredictions,

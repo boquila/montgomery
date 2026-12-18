@@ -174,61 +174,82 @@ def validate(train, infer):
 
 
 def larger_training_section(measurements):
-    host = measurements["hardware"]
-    rows = list(larger_training_rows(measurements))
-    runs = {row[key]["timing_runs"] for row in rows for key in ("native", "ultralytics")}
-    count = next(iter(runs)) if len(runs) == 1 else None
-    counts = (f"Each framework ran each workload {count} times. " if count and count > 1 else "")
-    lines = [
-        "### Larger datasets",
-        "",
-        f"Both frameworks trained on the same images with four workers on {host['gpu']} ({host['os']}). "
-        "Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. "
-        f"{counts}Each column shows the median across runs. Peak RAM sums process working sets. "
-        "Peak VRAM is dedicated GPU memory. Both were sampled every 120 ms. "
-        "The GPU had already run these workloads. First-use shader compilation can add to startup time.",
-        "",
-        "| Task · model | Training images | Input / batch | Framework | Warm epoch | Images/s | 3 epochs | Peak RAM | Peak VRAM |",
-        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    comparison = measurements.get("paired_training", measurements)
+    rows = sorted(larger_training_rows(comparison), key=lambda r: (r["task"], r["batch"]))
+    counts = {row[k]["timing_runs"] for row in rows for k in ("native", "ultralytics")}
+    if len(counts) != 1:
+        raise ValueError("the two frameworks require the same number of timing runs")
+    runs = counts.pop()
+    revision = comparison.get("featured_software", {}).get("montgomery", {}).get("revision")
+    build = f"Montgomery [`{revision[:7]}`](https://github.com/boquila/montgomery/commit/{revision})" if revision else "Montgomery"
+    date = f" on {comparison['measured_date']}" if "measured_date" in comparison else ""
     tasks = {"classify": "Classification", "detect": "Detection", "segment": "Instance segmentation"}
+    lines = [
+        "### YOLO26 throughput by batch size", "",
+        f"We compared {build} and Ultralytics{date}. For each model we kept the pretrained weights, images, "
+        "input resolution and four data workers fixed while varying batch size.", "",
+        "Throughput uses the image count divided by the mean duration of epochs 2 and 3. "
+        f"Each cell shows the median across {runs} runs per framework"
+        + (" and the minimum–maximum range." if runs > 1 else ".")
+        + " Change compares the Montgomery median with the Ultralytics median.", "",
+        "| Batch | Task · model | Input | Dataset | Images/epoch | Montgomery img/s | Ultralytics img/s | Change |",
+        "| ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |",
+    ]
     for row in rows:
-        workload = [f"{tasks[row['task']]} · `{row['model']}`", f"{row['training_images']:,} {row['dataset']}",
-                    f"{row['input_px']} px / {row['batch']}"]
+        images = row["training_images"]
+        native, ultra = (images / row[k]["warm_epoch_seconds"] for k in ("native", "ultralytics"))
+        rates = []
+        for key, rate in (("native", native), ("ultralytics", ultra)):
+            low, high = row[key]["throughput_range"]
+            rates.append(f"{rate:,.1f}" + (f"<br>({low:,.1f}–{high:,.1f})" if runs > 1 else ""))
+        lines.append(f"| {row['batch']} | {tasks[row['task']]} · `{row['model']}` | {row['input_px']} px | "
+                     f"{row['dataset']} | {images:,} | {rates[0]} | {rates[1]} | {100 * (native / ultra - 1):+.1f}% |")
+
+    memory = "Peak RAM sums the working sets of the training process and its workers, sampled every 120 ms."
+    if reason := comparison.get("vram_unavailable"):
+        memory += " " + reason
+    else:
+        memory += " Peak VRAM is dedicated GPU memory sampled at the same interval."
+    lines.extend(["", "### Three-epoch time and peak memory", "",
+                  "Warm epoch is the mean of epochs 2 and 3. Total time includes startup and resumable "
+                  "checkpoints. Each framework ran once per workload before timing. " + memory, "",
+                  "| Batch | Model | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |",
+                  "| ---: | --- | --- | ---: | ---: | ---: | ---: |"])
+    for row in rows:
         for key, label in (("native", "Montgomery"), ("ultralytics", "Ultralytics")):
-            metrics = row[key]
-            values = [f"{metrics['warm_epoch_seconds']:.2f} s",
-                      f"{row['training_images'] / metrics['warm_epoch_seconds']:.1f}", f"{metrics['wall_seconds']:.2f} s",
-                      f"{metrics['ram']:.2f} GiB", f"{metrics['vram']:.2f} GiB"]
-            lines.append("| " + " | ".join([*workload, label, *values]) + " |")
-    lines.extend([
-        "",
-        "![Warm epoch and three-epoch training times for Montgomery and Ultralytics on matched Imagenette and COCO "
-        "workloads.](assets/larger-training-time.png)",
-        "",
-        "![Peak RAM and dedicated VRAM for Montgomery and Ultralytics on the same larger training "
-        "workloads.](assets/larger-training-memory.png)",
-    ])
+            m = row[key]
+            vram = "—" if m["vram"] is None else f"{m['vram']:.2f} GiB"
+            lines.append(f"| {row['batch']} | `{row['model']}` | {label} | {m['warm_epoch_seconds']:.2f} s | "
+                         f"{m['wall_seconds']:.2f} s | {m['ram']:.2f} GiB | {vram} |")
+    lines.extend(["", "![Warm epoch and three-epoch times by model and batch size.](assets/yolo26-training-time.png)",
+                  "", "![Peak memory by model and batch size.](assets/yolo26-training-memory.png)"])
     return "\n".join(lines)
 
 
 def classifier_accuracy_section(scaling):
-    task, model, images, batch = benchmark_scaling.FEATURED[0]
-    rows = [t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
-            and t["comparison"] == "larger-datasets" and (t["task"], t["model"], t["images"], t["batch"]) ==
-            (task, model, images, batch)]
-    scores = []
-    for engine in benchmark_scaling.ENGINES:
-        runs = [r for r in rows if r["framework"] == engine]
-        if len(runs) != 3 or any(r["heldout_images"] != 200 or not 0 <= r["heldout_top1"] <= r["heldout_top5"] <= 1
-                                or len(r["validation_checkpoint_sha256"]) != 64 for r in runs):
-            raise ValueError(f"incomplete held-out classification results for {model} with {engine}")
-        scores.append(tuple(statistics.median(r[k] for r in runs) * 100 for k in ("heldout_top1", "heldout_top5")))
-    (m1, m5), (u1, u5) = scores
-    return (f"After three epochs, `{model}` reached {m1:.1f}% top-1 and {m5:.1f}% top-5 accuracy in Montgomery "
-            f"versus {u1:.1f}% and {u5:.1f}% in Ultralytics. Each framework used its own validator to score its final "
-            "EMA checkpoint on the same 200 held-out Imagenette photos. Values are medians across the three timed runs. "
-            "Validation ran separately from timing.")
+    scaling = scaling.get("paired_training", scaling)
+    lines = ["### Classification accuracy by batch size", "",
+             "Each framework scored its final `yolo26n-cls` EMA checkpoint on the same 200 held-out Imagenette "
+             "photos after three epochs. The table shows median accuracy across three runs. Validation ran "
+             "separately from timing.", "",
+             "| Batch | Montgomery top-1 | Ultralytics top-1 | Montgomery top-5 | Ultralytics top-5 |",
+             "| ---: | ---: | ---: | ---: | ---: |"]
+    for spec in sorted(scaling["featured_workloads"], key=lambda w: w["batch"]):
+        if spec["task"] != "classify":
+            continue
+        batch = spec["batch"]
+        scores = []
+        for engine in benchmark_scaling.ENGINES:
+            runs = [t for t in scaling["training_trials"] if t.get("series") == scaling["featured_training_series"]
+                    and t["comparison"] == "larger-datasets" and t["framework"] == engine
+                    and t["model"] == spec["model"] and t["images"] == spec["training_images"] and t["batch"] == batch]
+            if len(runs) != 3 or any(r["heldout_images"] != 200 or not 0 <= r["heldout_top1"] <= r["heldout_top5"] <= 1
+                                     or len(r["validation_checkpoint_sha256"]) != 64 for r in runs):
+                raise ValueError(f"incomplete held-out classification results for batch {batch} with {engine}")
+            scores.append(tuple(statistics.median(r[k] for r in runs) * 100 for k in ("heldout_top1", "heldout_top5")))
+        (m1, m5), (u1, u5) = scores
+        lines.append(f"| {batch} | {m1:.1f}% | {u1:.1f}% | {m5:.1f}% | {u5:.1f}% |")
+    return "\n".join(lines)
 
 
 def extended_training_section(scaling):
@@ -241,9 +262,9 @@ def extended_training_section(scaling):
     if len(trials) != len(expected) or {(t["model"], t["framework"]) for t in trials} != expected:
         raise ValueError("incomplete twelve-epoch training comparison")
     lines = [
-        "### Twelve epochs on COCO",
+        "### COCO training time and mAP after 12 epochs",
         "",
-        "The detector and instance segmenter also trained for 12 epochs at the same image counts and batch sizes. "
+        "Detection used 2,048 images at batch 32. Instance segmentation used 512 images at batch 16. "
         "Mosaic augmentation ran for the first two epochs. Wall time includes startup and resumable checkpoints. "
         "After training, the same Montgomery evaluator scored both frameworks’ EMA weights on 192 disjoint COCO "
         "photos. Each row represents one run at seed 0 and initial learning rate 0.001. "
@@ -272,7 +293,7 @@ def paired_accuracy_section(scaling):
              "Both trainers started from the same pretrained weights at learning rate 0.001 for each seed. The same evaluator scored "
              "all 12 final checkpoints against the annotated boxes and instance masks on 192 held-out images. "
              "The pretrained column gives the starting score. Paired cells give Montgomery / Ultralytics "
-             "mAP50–95 on a 0–100 scale. Higher is better.", "",
+             "mAP50–95 on a 0–100 scale.", "",
              "| Output | Pretrained | Seed 0 | Seed 1 | Seed 2 | Mean |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for task, metric, name in (("detect", "box", "Detector boxes"), ("segment", "box", "Segmenter boxes"),
                                ("segment", "mask", "Instance masks")):
@@ -325,12 +346,12 @@ def fine_tuning_section(scaling):
             or any(scores[k]["checkpoint_sha256"] != digest or scores[k]["heldout_images"] != 384 for k, digest in expected.items())):
         raise ValueError("the confirmation set requires the same ten checkpoints scored on all 384 images")
     lines = ["### Fine-tuning accuracy on 384 held-out images", "",
-             "We chose one lower initial learning rate before scoring a fresh set of 384 COCO val2017 photos. "
+             "We compared initial learning rates of 0.001 and 0.0001 on 384 COCO val2017 photos. "
              "These photos were excluded from training, the in-training validation split and the 192-image evaluation. "
              "Both trainers used seed 0, the same starting weights and 12 epochs for each rate. "
-             "Detection used 2,048 training images and instance segmentation used 512. "
+             "Detection used 2,048 training images at batch 32 and instance segmentation used 512 at batch 16. "
              "The same Montgomery evaluator scored all ten checkpoints. mAP50–95 measures how well predictions find and "
-             "localize labeled objects over ten overlap thresholds. Scores range from 0 to 100. Higher is better.", "",
+             "localize labeled objects over ten overlap thresholds. Scores range from 0 to 100.", "",
              f"| Output | Pretrained | Montgomery {base} | Ultralytics {base} | Montgomery {lower} | Ultralytics {lower} |",
              "| --- | ---: | ---: | ---: | ---: | ---: |"]
     changes = []
@@ -360,20 +381,67 @@ def fine_tuning_section(scaling):
     return "\n".join(lines) + "\n\n"
 
 
+def validate_paired_training(paired, scaling):
+    """Keep the independent three-epoch runs separate from the checkpoint studies."""
+    software = paired["featured_software"]
+    if (paired["pinned_inputs"]["split_filenames_sha256"] != prepare_scaling_data.SPLIT_HASHES
+            or paired["hardware"]["gpu"] != scaling["hardware"]["gpu"]
+            or software["ultralytics"] != scaling["featured_software"]["ultralytics"]):
+        raise ValueError("the training comparison used different inputs, GPU or Ultralytics settings")
+    workloads = {(w["model"], w["batch"]): w for w in paired["featured_workloads"]}
+    for task, model, images, batch in benchmark_scaling.BATCH_COMPARISON:
+        spec = workloads[model, batch]
+        reference = next(w for w in paired["featured_workloads"] if w["model"] == model)
+        if (spec["task"] != task or spec["training_images"] != images
+                or spec["input_px"] != (224 if task == "classify" else 640)
+                or spec["weights_sha256"] != reference["weights_sha256"]
+                or spec["dataset_fingerprint"] != reference["dataset_fingerprint"]):
+            raise ValueError(f"unmatched training workload for {model} at batch {batch}")
+    counts = Counter()
+    for trial in paired["training_trials"]:
+        engine, model = trial["framework"], trial["model"]
+        spec = workloads[model, trial["batch"]]
+        counts[trial["task"], model, trial["images"], trial["batch"], engine] += 1
+        times = trial["epoch_2_3_seconds"]
+        if (trial["comparison"] != "larger-datasets" or trial["series"] != paired["featured_training_series"]
+                or trial["revision"] != software[engine]["revision"]
+                or trial["weights_sha256"] != spec["weights_sha256"][engine]
+                or spec["weights_sha256"]["ultralytics"] != INPUTS["v8.4.0"][model + ".pt"]
+                or (engine == "montgomery" and (
+                    trial["binary_sha256"] != software[engine]["binary_sha256"]
+                    or trial["dataset_fingerprint"] != spec["dataset_fingerprint"]))
+                or (trial["workers"], trial["epochs"], trial["seed"], trial["initial_lr"]) != (4, 3, 0, 0.001)
+                or len(trial["train_losses"]) != 3 or not all(map(math.isfinite, trial["train_losses"]))
+                or len(times) != 2 or not all(0 < t < math.inf for t in times)
+                or not math.isclose(trial["warm_epoch_seconds"], statistics.mean(times))
+                or not math.isclose(trial["warm_images_per_second"], trial["images"] / statistics.mean(times))):
+            raise ValueError(f"unmatched three-epoch trial {trial['run_id']}")
+    expected = {(*workload, engine): 3 for workload in benchmark_scaling.BATCH_COMPARISON
+                for engine in benchmark_scaling.ENGINES}
+    if counts != expected or len({t["run_id"] for t in paired["training_trials"]}) != sum(expected.values()):
+        raise ValueError("incomplete set of paired training trials")
+
+
 def validate_featured(scaling, train, infer, correctness):
+    if paired := scaling.get("paired_training"):
+        validate_paired_training(paired, scaling)
     series = scaling["featured_training_series"]
     revision = train["source"]["revision"]
     software = scaling["featured_software"]
     inputs = scaling["dataset_sources"]["pinned_inputs"]
     if (inputs["split_filenames_sha256"] != prepare_scaling_data.SPLIT_HASHES
             or inputs["archives_sha256"] != {k: v[1] for k, v in prepare_scaling_data.ARCHIVES.items()}):
-        raise ValueError("the larger workloads used different archives or split membership")
+        raise ValueError("the COCO or Imagenette runs used different archives or split membership")
     if (software["montgomery"]["revision"] != revision or
             software["montgomery"]["binary_sha256"] != train["source"]["native_binary_sha256"] or
             software["ultralytics"]["revision"] != infer["source"]["ultralytics_origin"]["vcs_info"]["commit_id"] or
             scaling["hardware"]["gpu"] != infer["host"]["gpu"].split(",")[0]):
         raise ValueError("the scaling trials and matrices used different builds or hardware")
-    groups = {"larger-datasets": (benchmark_scaling.FEATURED, 3), "pr-scaling": (benchmark_scaling.SCALING, 1),
+    # Older archives used one batch size per model in the three-repeat comparison.
+    batches = (benchmark_scaling.FEATURED if len(scaling["featured_workloads"]) == len(benchmark_scaling.FEATURED)
+               else benchmark_scaling.BATCH_COMPARISON)
+    other = [work for work in benchmark_scaling.SCALING if work not in batches]
+    groups = {"larger-datasets": (batches, 3), "pr-scaling": (other, 1),
               "accuracy-seeds": (benchmark_scaling.FEATURED[1:], 2), "twelve-epochs": (benchmark_scaling.FEATURED[1:], 1)}
     expected = {(group, engine, task, model, size, batch): n for group, (work, n) in groups.items()
                 for task, model, size, batch in work for engine in benchmark_scaling.ENGINES}
@@ -443,7 +511,8 @@ def correctness_section(checks):
 
 
 def pr_performance(scaling):
-    precision = scaling["featured_software"]["ultralytics"]["cudnn_conv_fp32_precision"]
+    comparison = scaling.get("paired_training", scaling)
+    precision = comparison["featured_software"]["ultralytics"]["cudnn_conv_fp32_precision"]
     lines = [f"## YOLO26 training on {scaling['hardware']['gpu']}", "",
              "Both trainers used FP32 tensors, four data workers and a resumable checkpoint each epoch. "
              f"Ultralytics ran with AMP off and cuDNN convolution precision set to `{precision}`. "
@@ -464,6 +533,9 @@ def pr_performance(scaling):
     trials = {(t["model"], t["images"], t["batch"], t["framework"]): t for t in scaling["training_trials"]
               if t.get("series") == scaling["featured_training_series"] and t["comparison"] == "pr-scaling"}
     for _, model, n, batch in benchmark_scaling.SCALING:
+        if any((w["model"], w["training_images"], w["batch"]) == (model, n, batch)
+               for w in comparison["featured_workloads"]):
+            continue
         rates = [trials[model, n, batch, k]["warm_images_per_second"] for k in benchmark_scaling.ENGINES]
         lines.append(f"| `{model}` | {n:,} | {batch} | {rates[0]:,.1f} | {rates[1]:,.1f} |")
     return "\n".join([*lines, "", "</details>", ""])
@@ -474,20 +546,24 @@ def batch_inference_section(scaling):
         return ""
     rows = scaling["batch_inference"]["rows"]
     indexed = {(r["model"], r["batch"], r["framework"]): r for r in rows}
+    memory_note = scaling["batch_inference"].get("vram_unavailable")
     lines = [
-        "### Batch throughput",
+        "### GPU throughput at batches 1 and 4",
         "",
         "Both frameworks processed the same eight predecoded 640 × 480 COCO val2017 photos and returned boxes and "
         "source-resolution masks for segmentation to CPU memory. Throughput uses the median of three warm passes. "
-        "Peak memory includes startup.",
+        "Peak memory includes startup." + (f" {memory_note}" if memory_note else ""),
         "",
-        "| Model | Batch | Montgomery img/s | Ultralytics img/s | Montgomery RAM / VRAM | Ultralytics RAM / VRAM |",
+        "| Model | Batch | Montgomery img/s | Ultralytics img/s | Montgomery RAM / VRAM (GiB) | Ultralytics RAM / VRAM (GiB) |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for model, batch in sorted({(r["model"], r["batch"]) for r in rows}):
         pair = [indexed[model, batch, engine] for engine in ("montgomery", "ultralytics")]
         rate = [f"{r['images_per_second']:.1f}" for r in pair]
-        memory = [f"{r['peak_rss_bytes'] / 2**30:.2f} / {r['peak_vram_bytes'] / 2**30:.2f} GiB" for r in pair]
+        memory = []
+        for r in pair:
+            vram = f"{r['peak_vram_bytes'] / 2**30:.2f}" if r["peak_vram_bytes"] is not None else "—"
+            memory.append(f"{r['peak_rss_bytes'] / 2**30:.2f} / {vram}")
         lines.append("| " + " | ".join([f"`{model}`", str(batch), *rate, *memory]) + " |")
     return "\n".join(lines) + "\n\n"
 
@@ -497,8 +573,8 @@ def cpu_latency_section(scaling):
         return ""
     data = scaling["cpu_inference"]
     lines = [
-        "### CPU inference", "",
-        f"Batch 1 on {data['processor']}. Median of six warm predictions per model on the same three COCO8 photos.", "",
+        "### CPU latency at batch 1", "",
+        f"Median of six warm predictions per model on the same three COCO8 photos on {data['processor']}.", "",
         "| Model | Montgomery (Burn Flex) | Ultralytics (PyTorch CPU) |",
         "| --- | ---: | ---: |",
     ]
@@ -508,29 +584,20 @@ def cpu_latency_section(scaling):
     return "\n".join(lines) + "\n\n"
 
 
-def publish(directory):
-    train = json.loads((directory / "training.json").read_text(encoding="utf-8"))
-    infer = json.loads((directory / "inference.json").read_text(encoding="utf-8"))
-    if "weights_sha256" not in train:
-        train["weights_sha256"] = training_weight_hashes(directory / "weights", (r["scenario"]["model"] for r in train["scenarios"]))
-    infer["object_count_differences"] = validate(train, infer)
+def render_report(train, infer, scaling, correctness, assets):
     from plot_performance_comparison import comparison_charts
 
     rows, models = train["scenarios"], infer["models"]
-    stage = directory / "report"
-    assets = stage / "assets"
-    scaling = json.loads((directory / "scaling.json").read_bytes())
-    correctness = json.loads((directory / "correctness.json").read_bytes())
     validate_featured(scaling, train, infer, correctness)
     infer_rows = comparison_charts(rows, models, assets, scaling=scaling)
     table = []
-    for size, name in ((224, "classification"), (640, "detection / instance segmentation"),
-                       (1280, "detection / instance segmentation")):
-        pairs = [(r["summary"]["native"]["median_seconds"], r["summary"]["ultralytics"]["median_seconds"])
-                 for r in rows if r["scenario"]["imgsz"] == size]
-        native, ultra = map(statistics.mean, zip(*pairs))
-        wins = sum(m < u for m, u in pairs)
-        table.append(f"| {size} px {name} | {native:.2f} s | {ultra:.2f} s | {wins}/{len(pairs)} |")
+    for r in sorted(rows, key=lambda x: (x["scenario"]["imgsz"], x["scenario"]["task"], x["scenario"]["model"])):
+        spec = r["scenario"]
+        dataset, images = {"classify": ("ImageNet10", 48), "detect": ("COCO8", 32),
+                           "segment": ("COCO8-seg", 32)}[spec["task"]]
+        native, ultra = (r["summary"][key]["median_seconds"] for key in ("native", "ultralytics"))
+        table.append(f"| {spec['batch']} | `{spec['model']}` | {spec['imgsz']} px | {dataset} | {images} | "
+                     f"{native:.2f} s | {ultra:.2f} s |")
 
     gpu = infer["host"].get("gpu") or "GPU"
     precision = rows[0]["trials"]["ultralytics"][0]["framework_metadata"].get("cudnn_conv_fp32_precision")
@@ -546,14 +613,21 @@ def publish(directory):
     p95 = sum(r["native"]["p95"] < r["ultralytics"]["p95"] for r in infer_rows)
     counted = len(infer["inputs"]) * sum(m["task"] in {"detect", "segment"} for m in models)
     matched = counted - len(infer["object_count_differences"])
-    load_note = scaling["hardware"].get("load_note", "Other system activity can affect elapsed times.")
-    report = f"""# Montgomery vs Ultralytics
+    batch_revision = scaling["batch_inference"]["software"]["montgomery"]["revision"]
+    cpu_revision = scaling["cpu_inference"]["software"]["montgomery"]["revision"]
+    matrix_build = f"[Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision})"
+    evaluator = scaling["methods"]["twelve_epoch_validation"]["revision"]
+    inference_builds = f"[Montgomery `{batch_revision[:7]}`](https://github.com/boquila/montgomery/commit/{batch_revision})"
+    if batch_revision == cpu_revision:
+        inference_builds = f"GPU throughput and CPU latency used {inference_builds}."
+    else:
+        inference_builds = (f"GPU throughput used {inference_builds}. CPU latency used "
+                            f"[Montgomery `{cpu_revision[:7]}`](https://github.com/boquila/montgomery/commit/{cpu_revision}).")
+    return f"""# Montgomery vs Ultralytics
 
-Montgomery uses Burn/WGPU and Ultralytics {ultra} uses PyTorch {infer["source"]["torch"]} with CUDA on {gpu.split(",")[0]} ({infer["host"]["platform"].split("-")[0]}). All workloads used FP32 tensors. Ultralytics training ran with AMP disabled{cudnn}.
+GPU measurements used {gpu.split(",")[0]} on {infer["host"]["platform"].split("-")[0]}. Montgomery used Burn/WGPU. [Ultralytics {ultra}]({ultra_url}) used PyTorch {infer["source"]["torch"]} with CUDA. Both used FP32 tensors. Ultralytics training ran with AMP disabled{cudnn}. Other processes were active on this workstation. Their load was unmeasured.
 
-{load_note}
-
-[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json) · [Rerun the benchmark](#reproduce-the-comparison). Each CSV row identifies the build used for that trial.
+[Training](#training) · [Inference](#inference) · [Accuracy](#accuracy-and-training-time-after-12-epochs) · [Trial data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json) · [Reproduce](#reproduce-the-comparison)
 
 ## Training
 
@@ -561,44 +635,69 @@ Montgomery uses Burn/WGPU and Ultralytics {ultra} uses PyTorch {infer["source"][
 
 {classifier_accuracy_section(scaling)}
 
-{fine_tuning_section(scaling)}{extended_training_section(scaling)}{paired_accuracy_section(scaling)}### Batch 2 on small datasets
+### Batch 2 · three-epoch wall time by model
 
-Three epochs at batch 2 with four workers, including startup and resumable checkpoints. Each epoch uses 48 classification images or 32 detection/segmentation images, including repeats. The table averages the two-run median for each workload.
+{matrix_build} and Ultralytics ran each model twice with four workers. Each time is the median for three epochs including startup and resumable checkpoints. Image counts include repeated samples. These runs differ from the YOLO26 table in model coverage, training split and batch size.
 
-| Training workload | Montgomery | Ultralytics | Montgomery faster |
-| --- | ---: | ---: | ---: |
+| Batch | Model | Input | Dataset | Images/epoch | Montgomery | Ultralytics |
+| ---: | --- | ---: | --- | ---: | ---: | ---: |
 {chr(10).join(table)}
 
-![Montgomery vs Ultralytics training the same model on the same dataset and GPU at matching input and batch sizes. Bars show median seconds for three epochs. Whiskers span two runs.](assets/trial-repeatability.png)
+<details>
+<summary>Batch 2 timing ranges and peak memory</summary>
 
-![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics across 21 matched training workloads on the same GPU.](assets/training-memory.png)
+![Three-epoch wall time by model and input resolution. Whiskers span the two runs.](assets/trial-repeatability.png)
+
+![Peak RAM and dedicated VRAM for 21 training workloads at batch 2.](assets/training-memory.png)
+
+</details>
+
+For [batch-4 training on 13 architectures and tasks](burn-upgrade.md#native-cli-comparison), the Montgomery CLI measures five epochs after two warmups on generated inputs. Those timings exclude validation and checkpoint writes.
 
 ## Inference
 
-{batch_inference_section(scaling)}### Single-image GPU latency
+{inference_builds}
 
-Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on {latency}/14 models and lower p95 on {p95}/14. Object counts matched on {matched}/{counted} detection and instance segmentation model/image pairs.
+{batch_inference_section(scaling)}{cpu_latency_section(scaling)}### GPU latency at batch 1
 
-![Montgomery vs Ultralytics predicting on the same images, one at a time, with matching models, input sizes and GPU. Median and p95 latency in milliseconds, load plus first prediction in seconds.](assets/inference-latency.png)
+{matrix_build} and Ultralytics timed 32 predictions per model on eight predecoded COCO8 photos through delivery to CPU memory. Montgomery had lower median latency on {latency}/{len(models)} models and lower p95 on {p95}/{len(models)}. Object counts matched on {matched}/{counted} detection and instance segmentation model/image pairs.
 
-![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
+![Median and p95 latency in milliseconds and load plus first prediction in seconds.](assets/inference-latency.png)
 
-Memory peaks in the batch-2 training and single-image GPU charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
+![Peak RAM and dedicated VRAM for 14 models at batch 1.](assets/inference-memory.png)
 
-{cpu_latency_section(scaling)}{correctness_section(correctness)}
+Memory peaks in the batch-2 training and batch-1 GPU latency charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
 
-Measured builds · [Montgomery `{measured_build}`](https://github.com/boquila/montgomery/commit/{revision}) · [Ultralytics `{ultra}`]({ultra_url})
+{correctness_section(correctness)}
 
-## Reproduce the comparison
+## Accuracy and training time after 12 epochs
 
-From the repository root on a CUDA-capable machine with Rust and uv installed, run
+The three-seed study used {matrix_build} for training and [Montgomery `{evaluator[:7]}`](https://github.com/boquila/montgomery/commit/{evaluator}) to score both frameworks on 192 held-out images.
+
+{extended_training_section(scaling)}{paired_accuracy_section(scaling)}{fine_tuning_section(scaling)}## Reproduce the comparison
+
+To run the full comparison on a CUDA-capable machine with Rust and uv installed, run this command from the repository root.
 
 ```console
 uv run --locked --project tools tools/benchmark_performance.py
 ```
 
-The command downloads checksum-pinned inputs, builds the release binaries, and checks detector tensors and instance masks against the pinned Ultralytics release. It runs the WGPU gradient and optimizer tests before collecting timings. It then measures every table above and regenerates this document, the charts, CSV, and JSON. The run directory under `.montgomery-local/performance-comparison/` contains the logs and a generated `pr-performance.md` for the PR description.
+The command downloads checksum-pinned inputs, builds release binaries, checks reference outputs and gradients, then measures both frameworks. It regenerates the report, charts, CSV and JSON using the current checkout. The CSV records each trial’s build. Logs and `pr-performance.md` are under `.montgomery-local/performance-comparison/`.
 """
+
+
+def publish(directory):
+    train = json.loads((directory / "training.json").read_text(encoding="utf-8"))
+    infer = json.loads((directory / "inference.json").read_text(encoding="utf-8"))
+    if "weights_sha256" not in train:
+        train["weights_sha256"] = training_weight_hashes(directory / "weights", (r["scenario"]["model"] for r in train["scenarios"]))
+    infer["object_count_differences"] = validate(train, infer)
+    stage = directory / "report"
+    assets = stage / "assets"
+    scaling = json.loads((directory / "scaling.json").read_bytes())
+    correctness = json.loads((directory / "correctness.json").read_bytes())
+    report = render_report(train, infer, scaling, correctness, assets)
+    revision = train["source"]["revision"]
     tags = subprocess.check_output(["git", "tag", "--points-at", revision], cwd=ROOT, text=True).splitlines()
     train["host"]["gpu"] = infer["host"].get("gpu")
     train["inputs"] = {"ultralytics_release_assets_sha256": INPUTS, "burnpacks_sha256": {
@@ -620,7 +719,7 @@ The command downloads checksum-pinned inputs, builds the release binaries, and c
     document = stage / "performance-comparison.MD"
     document.write_text(report, encoding="utf-8")
     (directory / "pr-performance.md").write_text(pr_performance(scaling), encoding="utf-8")
-    charts = ("larger-training-time.png", "larger-training-memory.png", "trial-repeatability.png",
+    charts = ("yolo26-training-time.png", "yolo26-training-memory.png", "trial-repeatability.png",
               "training-memory.png", "inference-latency.png", "inference-memory.png")
     outputs = [raw, csv, *(assets / name for name in charts)]
     if not all(path.is_file() for path in outputs):

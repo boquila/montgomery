@@ -1,35 +1,19 @@
 use super::{ConvNext, DinoScale, Encoder};
 use crate::models::point::{PointForward, PointOutput, PointStride, heatmap_projection};
+use crate::models::resample::resize_bilinear_align_corners;
 use burn::{
     module::Module,
     nn::{
         PaddingConfig2d,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{
-        Device, Tensor,
-        activation::relu,
-        module::interpolate,
-        ops::{InterpolateMode, InterpolateOptions},
-    },
+    tensor::{Device, Tensor, activation::relu},
 };
 
 fn conv(input: usize, output: usize, kernel: usize, device: &Device) -> Conv2d {
     Conv2dConfig::new([input, output], [kernel, kernel])
         .with_padding(PaddingConfig2d::Same)
         .init(device)
-}
-
-fn resize(x: Tensor<4>, size: [usize; 2]) -> Tensor<4> {
-    if x.dims()[2..] == size {
-        return x;
-    }
-    interpolate(
-        x,
-        InterpolateOptions::new(InterpolateMode::Bilinear)
-            .with_align_corners(true)
-            .with_output_size(size),
-    )
 }
 
 /// Each tap learns an independent projection. Pixel shuffle gives the shallower taps
@@ -61,9 +45,9 @@ impl Fusion {
             .reshape([b, channels, f, f, h, w])
             .permute([0, 1, 4, 2, 5, 3])
             .reshape([b, channels, h * f, w * f]);
-        let mut x = resize(x, size);
+        let mut x = resize_bilinear_align_corners(x, size);
         if let Some(context) = context {
-            x = x + resize(context, size);
+            x = x + resize_bilinear_align_corners(context, size);
         }
         x.clone() + self.conv2.forward(relu(self.conv1.forward(relu(x))))
     }
@@ -239,12 +223,8 @@ impl DinoPoint {
         }
         let mut x = context.expect("four DINOv3 feature taps");
         for (conv, r) in self.refine.iter().zip([2, 1]) {
-            x = relu(conv.forward(resize(x, [h / r, w / r])));
+            x = relu(conv.forward(resize_bilinear_align_corners(x, [h / r, w / r])));
         }
-        PointOutput {
-            heatmap: self.heatmap.forward(x.clone()),
-            offsets: self.offsets.forward(x),
-            stride: self.stride,
-        }
+        PointOutput::project(self.stride, &self.heatmap, &self.offsets, x)
     }
 }

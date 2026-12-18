@@ -965,7 +965,7 @@ enum RuntimeModel {
 pub struct Predictor {
     // Drop the recorded graphs while their model weights and device are still live.
     #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
-    dense_graphs: Option<dense_graph::Session>,
+    graphs: Option<dense_graph::Session>,
     model_id: ModelId,
     model: RuntimeModel,
     device: Device,
@@ -2049,23 +2049,67 @@ enum SpatialModel<'a> {
     EndToEndMasks(&'a dyn EndToEndSegmenter),
 }
 
+struct InferenceRun<'a> {
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    gpu: Option<dense_graph::Run<'a>>,
+    options: &'a PredictOptions,
+}
+
+impl InferenceRun<'_> {
+    fn forward<T: Clone + Send + 'static>(
+        &mut self,
+        input: Tensor<4>,
+        f: impl Fn(Tensor<4>) -> T,
+    ) -> T {
+        #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+        if let Some(run) = &mut self.gpu {
+            return run.forward(input, f);
+        }
+        f(input)
+    }
+}
+
+impl Predictor {
+    fn run_inference<T>(&self, f: impl FnOnce(&mut InferenceRun<'_>) -> T) -> T {
+        #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+        if let Some(session) = &self.graphs {
+            return session.run(|run| {
+                f(&mut InferenceRun {
+                    gpu: Some(run),
+                    options: &self.options,
+                })
+            });
+        }
+        f(&mut InferenceRun {
+            #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+            gpu: None,
+            options: &self.options,
+        })
+    }
+}
+
 impl SpatialModel<'_> {
-    fn boxes(&self, input: Tensor<4>, options: &PredictOptions) -> Vec<Vec<Vec<BoundingBox>>> {
+    fn boxes(&self, run: &mut InferenceRun<'_>, input: Tensor<4>) -> Vec<Vec<Vec<BoundingBox>>> {
+        let options = run.options;
         match self {
             Self::Classic(model) => {
-                let (boxes, scores) = model.detect_selected(input, options.confidence, 1);
+                let (boxes, scores) = run.forward(input, |input| {
+                    model.detect_selected(input, options.confidence, 1)
+                });
                 nms(boxes, scores, options.iou, options.confidence)
             }
             Self::ClassicMasks(model) => {
-                let (boxes, scores) = model.detect(input);
+                let (boxes, scores) = run.forward(input, |input| model.detect(input));
                 classic_mask_boxes(boxes, scores, options.iou, options.confidence)
             }
             Self::EndToEnd(model, limit) => {
-                let (boxes, scores) = model.detect_selected(input, options.confidence, *limit);
+                let (boxes, scores) = run.forward(input, |input| {
+                    model.detect_selected(input, options.confidence, *limit)
+                });
                 end2end_topk_detections(boxes, scores, *limit, options.confidence)
             }
             Self::EndToEndMasks(model) => {
-                let (boxes, scores) = model.detect(input);
+                let (boxes, scores) = run.forward(input, |input| model.detect(input));
                 end2end_topk_detections(boxes, scores, YOLO26_MAX_DETECTIONS, options.confidence)
             }
         }
@@ -2145,11 +2189,36 @@ impl Predictor {
         Self::with_options_on_device(checkpoint, device, PredictOptions::default())
     }
 
-    /// Load on the default GPU. Recurrent YOLO26n semantic and depth inputs can reuse a
-    /// captured graph on a private native Vulkan device acquired on the selected adapter.
+    /// Load on the default GPU. Supported YOLO models can reuse a captured graph for
+    /// recurring input sizes on a private Vulkan queue. Calls on that queue serialize.
+    /// Use [`Self::new_on_device`] for eager execution on a caller-selected device.
     #[cfg(all(feature = "gpu", feature = "pretrained"))]
     pub fn new_on_gpu(checkpoint: impl Into<PathBuf>) -> Result<Self> {
         Self::with_gpu_options(checkpoint, PredictOptions::default())
+    }
+
+    /// Initialize the same adapter and queue as [Self::new_on_gpu] without loading weights.
+    /// This lets the CLI measure device setup separately without opening a second device.
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    pub fn prepare_gpu(checkpoint: impl AsRef<Path>) -> Result<String> {
+        let metadata = Self::model_metadata(checkpoint.as_ref())?;
+        if let Some(model) = Self::graph_model(&metadata)
+            && let Some(adapter) = dense_graph::prepare_adapter(model)
+        {
+            return Ok(adapter);
+        }
+        Ok(default_wgpu_device().1)
+    }
+
+    #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
+    fn graph_model(metadata: &ArtifactMetadata) -> Option<ModelId> {
+        // Recording uses several forwards. Bound its temporary allocations to the
+        // model's native resolution when an artifact requests a larger canvas.
+        let model = metadata.model_id?;
+        metadata
+            .input_size
+            .is_none_or(|size| size <= model.default_input_size())
+            .then_some(model)
     }
 
     /// Load on the default GPU with explicit prediction thresholds.
@@ -2167,24 +2236,18 @@ impl Predictor {
             let checkpoint = checkpoint.into();
             let options = options.validate()?;
             let metadata = Self::model_metadata(&checkpoint)?;
-            let model = metadata.model_id.expect("verified artifact architecture");
-            // Recording uses several forwards. Bound its temporary allocations to the
-            // model's native resolution when an artifact requests a larger canvas.
-            if metadata
-                .input_size
-                .is_some_and(|size| size > model.default_input_size())
-            {
+            let Some(model) = Self::graph_model(&metadata) else {
                 return Self::load_from_metadata(
                     checkpoint,
                     default_wgpu_device().0,
                     options,
                     metadata,
                 );
-            }
+            };
             let (mut predictor, graphs) = dense_graph::Session::load(model, |device| {
                 Self::load_from_metadata(checkpoint, device, options, metadata)
             })?;
-            predictor.dense_graphs = graphs;
+            predictor.graphs = graphs;
             Ok(predictor)
         }
     }
@@ -2312,7 +2375,7 @@ impl Predictor {
         )?;
         Ok(Self {
             #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
-            dense_graphs: None,
+            graphs: None,
             model_id,
             model,
             device,
@@ -2626,9 +2689,11 @@ impl Predictor {
         let Some(model) = self.model.spatial() else {
             return Vec::new();
         };
-        let (prepared, input) = self.detection_input(image);
-        let boxes = model.boxes(input, &self.options);
-        self.source_detections(&prepared, &boxes[0])
+        self.run_inference(|run| {
+            let (prepared, input) = self.detection_input(image);
+            let boxes = model.boxes(run, input);
+            self.source_detections(&prepared, &boxes[0])
+        })
     }
 
     /// Detect objects across decoded images. Images that share a letterbox canvas run in
@@ -2636,8 +2701,8 @@ impl Predictor {
     pub fn predict_batch(&self, images: &[DynamicImage]) -> Vec<Vec<Detection>> {
         let mut results = vec![Vec::new(); images.len()];
         if let Some(model) = self.model.spatial() {
-            self.detection_batches(images, |input, group| {
-                let boxes = model.boxes(input, &self.options);
+            self.detection_batches(images, |run, input, group| {
+                let boxes = model.boxes(run, input);
                 for ((index, geometry), classes) in group.iter().zip(boxes) {
                     results[*index] = self.source_detections(geometry, &classes);
                 }
@@ -2649,29 +2714,31 @@ impl Predictor {
     fn detection_batches(
         &self,
         images: &[DynamicImage],
-        mut run: impl FnMut(Tensor<4>, &[(usize, LetterboxedImage)]),
+        mut process: impl FnMut(&mut InferenceRun<'_>, Tensor<4>, &[(usize, LetterboxedImage)]),
     ) {
-        if let [image] = images {
-            let (geometry, input) = self.detection_input(image);
-            run(input, &[(0, geometry)]);
-            return;
-        }
-        let mut groups = std::collections::BTreeMap::new();
-        for (index, image) in images.iter().enumerate() {
-            let (geometry, input) = self.detection_input(image);
-            let [_, _, h, w] = input.dims();
-            let (members, tensors): &mut (Vec<_>, Vec<_>) = groups.entry((h, w)).or_default();
-            members.push((index, geometry));
-            tensors.push(input);
-        }
-        for (members, mut tensors) in groups.into_values() {
-            let batch = if tensors.len() == 1 {
-                tensors.pop().unwrap()
-            } else {
-                Tensor::cat(tensors, 0)
-            };
-            run(batch, &members);
-        }
+        self.run_inference(|run| {
+            if let [image] = images {
+                let (geometry, input) = self.detection_input(image);
+                process(run, input, &[(0, geometry)]);
+                return;
+            }
+            let mut groups = std::collections::BTreeMap::new();
+            for (index, image) in images.iter().enumerate() {
+                let (geometry, input) = self.detection_input(image);
+                let [_, _, h, w] = input.dims();
+                let (members, tensors): &mut (Vec<_>, Vec<_>) = groups.entry((h, w)).or_default();
+                members.push((index, geometry));
+                tensors.push(input);
+            }
+            for (members, mut tensors) in groups.into_values() {
+                let batch = if tensors.len() == 1 {
+                    tensors.pop().unwrap()
+                } else {
+                    Tensor::cat(tensors, 0)
+                };
+                process(run, batch, &members);
+            }
+        })
     }
 
     fn source_detections(
@@ -2734,16 +2801,16 @@ impl Predictor {
             .into());
         }
         let mut results: Vec<_> = (0..images.len()).map(|_| Vec::new()).collect();
-        self.detection_batches(images, |input, sources| {
+        self.detection_batches(images, |run, input, sources| {
             let [_, _, canvas_height, canvas_width] = input.dims();
             let output = match self.model.spatial() {
                 Some(SpatialModel::ClassicMasks(model)) => decode_classic_segmentation(
-                    model.segment(input),
+                    run.forward(input, |input| model.segment(input)),
                     self.options.iou,
                     self.options.confidence,
                 ),
                 Some(SpatialModel::EndToEndMasks(model)) => decode_end_to_end_segmentation(
-                    model.segment(input),
+                    run.forward(input, |input| model.segment(input)),
                     YOLO26_MAX_DETECTIONS,
                     self.options.confidence,
                 ),
@@ -2821,7 +2888,7 @@ impl Predictor {
         project: impl FnOnce(LetterboxedImage, [usize; 2], Tensor<4>) -> Result<T>,
     ) -> Result<T> {
         #[cfg(all(feature = "gpu", feature = "pretrained", not(target_family = "wasm")))]
-        if let Some(session) = &self.dense_graphs {
+        if let Some(session) = &self.graphs {
             return session.predict(|| self.dense_input(image), forward, project);
         }
         let (prepared, input) = self.dense_input(image)?;
@@ -2976,13 +3043,14 @@ impl Predictor {
         if image.width() == 0 || image.height() == 0 {
             return Err("classification requires a nonempty image".into());
         }
-        let input = image_to_tensor(
-            classify_transform(image, self.input_size, self.model_id),
-            &self.device,
-        )
-        .unsqueeze::<4>()
-            / 255.0;
-        let output = match &self.model {
+        let probs: Vec<f32> = self.run_inference(|run| {
+            let input = image_to_tensor(
+                classify_transform(image, self.input_size, self.model_id),
+                &self.device,
+            )
+            .unsqueeze::<4>()
+                / 255.0;
+            run.forward(input, |input| match &self.model {
             RuntimeModel::EfficientNet(model) => model.forward(input),
             RuntimeModel::Yolo26ClsN(model) => model.classify(input),
             RuntimeModel::Yolo26ClsS(model) => model.classify(input),
@@ -3000,13 +3068,12 @@ impl Predictor {
             RuntimeModel::Yolov8ClsL(model) => model.classify(input),
             RuntimeModel::Yolov8ClsX(model) => model.classify(input),
             _ => unreachable!("prepare_classification rejects non-classification models"),
-        };
-        let probs: Vec<f32> = output
-            .probs
+        }.probs)
             .into_data()
             .iter::<f32>()
             .map(|value| value.elem::<f32>())
-            .collect();
+            .collect()
+        });
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
         order.truncate(CLASSIFICATION_TOP_K);
@@ -3367,13 +3434,22 @@ pub fn default_wgpu_device() -> (burn::tensor::Device, String) {
                 not(target_family = "wasm")
             )))]
             let device = Device::wgpu(DeviceKind::DefaultDevice);
-            let description = device.identity().map_or_else(
-                || format!("{device:?}"),
-                |identity| format!("{} ({})", identity.name, identity.fingerprint),
-            );
+            let description = adapter_description(&device);
             (device, description)
         })
         .clone()
+}
+
+#[cfg(feature = "gpu")]
+fn adapter_description(device: &burn::tensor::Device) -> String {
+    match device.as_dispatch() {
+        burn::backend::DispatchDevice::Cube(cube) => {
+            let client = cube.client();
+            let identity = &client.properties().identity;
+            format!("{} ({})", identity.name, identity.fingerprint)
+        }
+        _ => format!("{device:?}"),
+    }
 }
 
 #[cfg(all(

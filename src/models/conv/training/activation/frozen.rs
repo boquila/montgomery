@@ -5,7 +5,9 @@ use super::{
     channel_stats::{nhwc_output, packed_channels, pixel},
 };
 use crate::models::inversion;
+use crate::training::autodiff::{dispatch, gradient, tracked};
 use burn::{
+    backend::Dispatch,
     nn::BatchNorm,
     tensor::{DType, Tensor as BurnTensor},
 };
@@ -18,7 +20,7 @@ use burn_autodiff::{
 use burn_fusion::custom::{
     CustomOpIr, HandleContainer, OperationFn, OperationIr, StreamId, TensorIr,
 };
-use burn_wgpu::{CubeBackend, Wgpu};
+use burn_wgpu::CubeBackend;
 use cubecl::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -37,11 +39,7 @@ pub(in crate::models) fn forward(
     if input.dtype() != DType::F32 {
         return None;
     }
-    let (x, node) = input
-        .clone()
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (x, node) = tracked(input.clone())?;
     let bytes = x.shape.num_elements().checked_mul(size_of::<f32>())?;
     let limit = x.client.device().client().properties().memory.max_page_size;
     if bytes == 0 || bytes as u64 > limit.min(u32::MAX as u64) {
@@ -53,13 +51,7 @@ pub(in crate::models) fn forward(
         if t.is_tracked() || t.dtype() != DType::F32 || t.dims() != [channels] {
             return None;
         }
-        Some(
-            t.to_device(&device)
-                .try_into_primitive::<Autodiff<Wgpu>>()
-                .ok()?
-                .into_parts()
-                .0,
-        )
+        Some(tracked(t.to_device(&device))?.0)
     };
     let mut stats = FrozenNorm {
         tensors: [
@@ -86,22 +78,23 @@ pub(in crate::models) fn forward(
         .prepare::<NoCheckpointing>([node])
         .compute_bound()
         .stateful();
+    let y = dispatch(y);
     let y = match op {
         OpsKind::Tracked(op) => op.finish(stats, y),
         OpsKind::UnTracked(op) => op.finish(y),
     };
-    Some(BurnTensor::from_primitive::<Autodiff<Wgpu>>(y))
+    Some(BurnTensor::from_primitive::<Autodiff<Dispatch>>(y))
 }
 
 #[derive(Debug)]
 struct FrozenNormOp;
 
-impl Backward<Wgpu, 1> for FrozenNormOp {
+impl Backward<Dispatch, 1> for FrozenNormOp {
     type State = FrozenNorm;
     fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _: &mut Checkpointer) {
         if let [Some(parent)] = ops.parents {
-            let grad = grads.consume::<Wgpu>(&ops.node);
-            grads.register::<Wgpu>(parent.id, ops.state.apply(Some(grad)));
+            let grad = gradient(grads.consume::<Dispatch>(&ops.node));
+            grads.register::<Dispatch>(parent.id, dispatch(ops.state.apply(Some(grad))));
         }
     }
 }

@@ -33,6 +33,7 @@ pub struct DualRawPredictions {
 }
 
 /// Decoded predictions in model-input space.
+#[derive(Clone)]
 pub struct DecodedPredictions {
     /// Unnormalized `XYXY` model-input pixels, `[batch, anchors, 4]`.
     pub boxes: Tensor<3>,

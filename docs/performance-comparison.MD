@@ -1,115 +1,141 @@
 # Montgomery vs Ultralytics
 
-Montgomery uses Burn/WGPU and Ultralytics 8.4.117 uses PyTorch 2.11.0+cu130 with CUDA on NVIDIA GeForce RTX 5080 (Windows). All workloads used FP32 tensors. Ultralytics training ran with AMP disabled and cuDNN convolution precision set to `tf32`.
+GPU measurements used NVIDIA GeForce RTX 5080 on Windows. Montgomery used Burn/WGPU. [Ultralytics 8.4.117](https://github.com/ultralytics/ultralytics/commit/461196cf09175b64c9b9bd8babebf081c0540520) used PyTorch 2.11.0+cu130 with CUDA. Both used FP32 tensors. Ultralytics training ran with AMP disabled and cuDNN convolution precision set to `tf32`. Other processes were active on this workstation. Their load was unmeasured.
 
-The workstation was also running other programs during this benchmark session. Their load was unmeasured, so small timing differences on this machine are inconclusive.
-
-[Plot data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json) · [Rerun the benchmark](#reproduce-the-comparison). Each CSV row identifies the build used for that trial.
+[Training](#training) · [Inference](#inference) · [Accuracy](#accuracy-and-training-time-after-12-epochs) · [Trial data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json) · [Reproduce](#reproduce-the-comparison)
 
 ## Training
 
-### Larger datasets
+### YOLO26 throughput by batch size
 
-Both frameworks trained on the same images with four workers on NVIDIA GeForce RTX 5080 (Windows). Warm epoch time averages epochs 2 and 3. Total time includes startup and checkpoints. Each framework ran each workload 3 times. Each column shows the median across runs. Peak RAM sums process working sets. Peak VRAM is dedicated GPU memory. Both were sampled every 120 ms. The GPU had already run these workloads. First-use shader compilation can add to startup time.
+We compared Montgomery [`1e83430`](https://github.com/boquila/montgomery/commit/1e8343015e73596b61879e713e9a77e057376438) and Ultralytics on 2026-12-17. For each model we kept the pretrained weights, images, input resolution and four data workers fixed while varying batch size.
 
-| Task · model | Training images | Input / batch | Framework | Warm epoch | Images/s | 3 epochs | Peak RAM | Peak VRAM |
-| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Classification · `yolo26n-cls` | 9,440 Imagenette | 224 px / 128 | Montgomery | 4.25 s | 2221.1 | 14.35 s | 0.46 GiB | 2.26 GiB |
-| Classification · `yolo26n-cls` | 9,440 Imagenette | 224 px / 128 | Ultralytics | 5.41 s | 1744.5 | 29.92 s | 6.02 GiB | 3.19 GiB |
-| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Montgomery | 9.84 s | 208.1 | 31.48 s | 0.69 GiB | 9.01 GiB |
-| Detection · `yolo26n` | 2,048 COCO val2017 | 640 px / 32 | Ultralytics | 10.24 s | 200.0 | 41.22 s | 7.64 GiB | 10.34 GiB |
-| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Montgomery | 4.61 s | 111.1 | 17.22 s | 0.67 GiB | 6.37 GiB |
-| Instance segmentation · `yolo26n-seg` | 512 COCO val2017 | 640 px / 16 | Ultralytics | 5.42 s | 94.4 | 26.71 s | 5.72 GiB | 6.63 GiB |
+Throughput uses the image count divided by the mean duration of epochs 2 and 3. Each cell shows the median across 3 runs per framework and the minimum–maximum range. Change compares the Montgomery median with the Ultralytics median.
 
-![Warm epoch and three-epoch training times for Montgomery and Ultralytics on matched Imagenette and COCO workloads.](assets/larger-training-time.png)
+| Batch | Task · model | Input | Dataset | Images/epoch | Montgomery img/s | Ultralytics img/s | Change |
+| ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | Classification · `yolo26n-cls` | 224 px | Imagenette | 9,440 | 1,431.8<br>(1,428.7–1,441.5) | 895.1<br>(886.9–898.6) | +60.0% |
+| 32 | Classification · `yolo26n-cls` | 224 px | Imagenette | 9,440 | 2,375.4<br>(2,104.1–2,384.7) | 1,501.0<br>(1,445.8–1,524.4) | +58.3% |
+| 128 | Classification · `yolo26n-cls` | 224 px | Imagenette | 9,440 | 3,092.7<br>(3,092.2–3,190.6) | 1,841.4<br>(1,837.1–1,842.6) | +68.0% |
+| 8 | Detection · `yolo26n` | 640 px | COCO val2017 | 2,048 | 125.4<br>(121.2–146.3) | 95.9<br>(94.0–108.2) | +30.7% |
+| 16 | Detection · `yolo26n` | 640 px | COCO val2017 | 2,048 | 211.5<br>(204.2–213.8) | 175.9<br>(137.7–176.6) | +20.3% |
+| 32 | Detection · `yolo26n` | 640 px | COCO val2017 | 2,048 | 225.3<br>(224.7–225.7) | 198.0<br>(195.6–198.6) | +13.8% |
+| 2 | Instance segmentation · `yolo26n-seg` | 640 px | COCO val2017 | 512 | 33.8<br>(33.6–33.8) | 23.0<br>(23.0–23.1) | +46.6% |
+| 4 | Instance segmentation · `yolo26n-seg` | 640 px | COCO val2017 | 512 | 64.0<br>(42.9–65.2) | 33.8<br>(23.8–35.0) | +89.2% |
+| 16 | Instance segmentation · `yolo26n-seg` | 640 px | COCO val2017 | 512 | 129.8<br>(121.6–130.7) | 85.6<br>(65.4–90.0) | +51.6% |
 
-![Peak RAM and dedicated VRAM for Montgomery and Ultralytics on the same larger training workloads.](assets/larger-training-memory.png)
+### Three-epoch time and peak memory
 
-After three epochs, `yolo26n-cls` reached 95.0% top-1 and 100.0% top-5 accuracy in Montgomery versus 96.5% and 100.0% in Ultralytics. Each framework used its own validator to score its final EMA checkpoint on the same 200 held-out Imagenette photos. Values are medians across the three timed runs. Validation ran separately from timing.
+Warm epoch is the mean of epochs 2 and 3. Total time includes startup and resumable checkpoints. Each framework ran once per workload before timing. Peak RAM sums the working sets of the training process and its workers, sampled every 120 ms. Windows did not expose per-process GPU memory counters for these runs. A dash indicates missing VRAM data.
 
-### Fine-tuning accuracy on 384 held-out images
+| Batch | Model | Framework | Warm epoch | 3 epochs | Peak RAM | Peak VRAM |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 16 | `yolo26n-cls` | Montgomery | 6.59 s | 20.96 s | 0.42 GiB | — |
+| 16 | `yolo26n-cls` | Ultralytics | 10.55 s | 53.43 s | 7.25 GiB | — |
+| 32 | `yolo26n-cls` | Montgomery | 3.97 s | 14.26 s | 0.41 GiB | — |
+| 32 | `yolo26n-cls` | Ultralytics | 6.29 s | 40.80 s | 7.95 GiB | — |
+| 128 | `yolo26n-cls` | Montgomery | 3.05 s | 10.42 s | 0.47 GiB | — |
+| 128 | `yolo26n-cls` | Ultralytics | 5.13 s | 28.60 s | 6.05 GiB | — |
+| 8 | `yolo26n` | Montgomery | 16.33 s | 47.61 s | 0.58 GiB | — |
+| 8 | `yolo26n` | Ultralytics | 21.35 s | 73.99 s | 5.83 GiB | — |
+| 16 | `yolo26n` | Montgomery | 9.68 s | 30.85 s | 0.62 GiB | — |
+| 16 | `yolo26n` | Ultralytics | 11.64 s | 45.47 s | 6.48 GiB | — |
+| 32 | `yolo26n` | Montgomery | 9.09 s | 28.76 s | 0.70 GiB | — |
+| 32 | `yolo26n` | Ultralytics | 10.35 s | 40.79 s | 7.53 GiB | — |
+| 2 | `yolo26n-seg` | Montgomery | 15.16 s | 48.00 s | 0.59 GiB | — |
+| 2 | `yolo26n-seg` | Ultralytics | 22.22 s | 76.53 s | 6.84 GiB | — |
+| 4 | `yolo26n-seg` | Montgomery | 8.00 s | 26.24 s | 0.62 GiB | — |
+| 4 | `yolo26n-seg` | Ultralytics | 15.15 s | 66.40 s | 6.00 GiB | — |
+| 16 | `yolo26n-seg` | Montgomery | 3.94 s | 14.60 s | 0.65 GiB | — |
+| 16 | `yolo26n-seg` | Ultralytics | 5.98 s | 33.38 s | 5.62 GiB | — |
 
-We chose one lower initial learning rate before scoring a fresh set of 384 COCO val2017 photos. These photos were excluded from training, the in-training validation split and the 192-image evaluation. Both trainers used seed 0, the same starting weights and 12 epochs for each rate. Detection used 2,048 training images and instance segmentation used 512. The same Montgomery evaluator scored all ten checkpoints. mAP50–95 measures how well predictions find and localize labeled objects over ten overlap thresholds. Scores range from 0 to 100. Higher is better.
+![Warm epoch and three-epoch times by model and batch size.](assets/yolo26-training-time.png)
 
-| Output | Pretrained | Montgomery 0.001 | Ultralytics 0.001 | Montgomery 0.0001 | Ultralytics 0.0001 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Detector boxes | 45.36 | 29.24 | 29.19 | 43.36 | 41.78 |
-| Segmenter boxes | 43.48 | 21.07 | 20.74 | 39.84 | 40.96 |
-| Instance masks | 33.18 | 16.28 | 16.74 | 30.48 | 32.21 |
+![Peak memory by model and batch size.](assets/yolo26-training-memory.png)
 
-Changing Montgomery’s initial learning rate from 0.001 to 0.0001 shifted mAP for detector boxes by +14.12 points, segmenter boxes by +18.77 points, and instance masks by +14.20 points. The original pretrained checkpoint scored highest on all three outputs.
+### Classification accuracy by batch size
 
-To use the lower rate on a new Montgomery run, pass `train --learning-rate 0.0001`. The table measures one training seed per rate on polygon-labeled subsets. YOLO labels use the longest polygon of each non-crowd instance. The full COCO benchmark uses its original annotations. Montgomery warmed up the learning rate over the first tenth of training. The Ultralytics benchmark used zero warmup epochs. Both used AdamW and cosine decay, with each trainer’s own augmentation pipeline. [Lower-rate trainer `421393b`](https://github.com/boquila/montgomery/commit/421393b1d11fc2697c0d97c0b5f018261b0e8682) · [Common evaluator `2fb52e3`](https://github.com/boquila/montgomery/commit/2fb52e3edaccea1cd0fd2522ef9672d75354bd6f).
+Each framework scored its final `yolo26n-cls` EMA checkpoint on the same 200 held-out Imagenette photos after three epochs. The table shows median accuracy across three runs. Validation ran separately from timing.
 
-### Twelve epochs on COCO
+| Batch | Montgomery top-1 | Ultralytics top-1 | Montgomery top-5 | Ultralytics top-5 |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 94.5% | 93.0% | 99.5% | 99.5% |
+| 32 | 94.5% | 95.5% | 99.5% | 99.5% |
+| 128 | 96.5% | 96.5% | 99.5% | 100.0% |
 
-The detector and instance segmenter also trained for 12 epochs at the same image counts and batch sizes. Mosaic augmentation ran for the first two epochs. Wall time includes startup and resumable checkpoints. After training, the same Montgomery evaluator scored both frameworks’ EMA weights on 192 disjoint COCO photos. Each row represents one run at seed 0 and initial learning rate 0.001. Accuracy is mAP averaged over IoU thresholds 0.50–0.95, expressed on a 0–100 scale.
+### Batch 2 · three-epoch wall time by model
 
-| Model | Framework | Epoch 2 with mosaic | 12 epochs | Box mAP | Mask mAP |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `yolo26n` | Montgomery | 9.99 s | 120.98 s | 29.38 | — |
-| `yolo26n` | Ultralytics | 10.25 s | 138.96 s | 29.72 | — |
-| `yolo26n-seg` | Montgomery | 4.79 s | 60.27 s | 22.03 | 16.91 |
-| `yolo26n-seg` | Ultralytics | 5.42 s | 81.75 s | 22.58 | 17.93 |
+[Montgomery `84a1a47`](https://github.com/boquila/montgomery/commit/84a1a4717c3df860d5ea1c9340d5290a84d0db58) and Ultralytics ran each model twice with four workers. Each time is the median for three epochs including startup and resumable checkpoints. Image counts include repeated samples. These runs differ from the YOLO26 table in model coverage, training split and batch size.
 
-### Held-out accuracy across three seeds
+| Batch | Model | Input | Dataset | Images/epoch | Montgomery | Ultralytics |
+| ---: | --- | ---: | --- | ---: | ---: | ---: |
+| 2 | `yolo11n-cls` | 224 px | ImageNet10 | 48 | 1.85 s | 12.27 s |
+| 2 | `yolo26n-cls` | 224 px | ImageNet10 | 48 | 1.87 s | 12.39 s |
+| 2 | `yolov8n-cls` | 224 px | ImageNet10 | 48 | 1.29 s | 11.76 s |
+| 2 | `yolo11n` | 640 px | COCO8 | 32 | 3.26 s | 12.40 s |
+| 2 | `yolo12n` | 640 px | COCO8 | 32 | 4.95 s | 13.23 s |
+| 2 | `yolo26n` | 640 px | COCO8 | 32 | 4.74 s | 13.74 s |
+| 2 | `yolov10n` | 640 px | COCO8 | 32 | 4.50 s | 13.29 s |
+| 2 | `yolov3-tinyu` | 640 px | COCO8 | 32 | 2.04 s | 11.47 s |
+| 2 | `yolov8n` | 640 px | COCO8 | 32 | 2.43 s | 11.90 s |
+| 2 | `yolo11n-seg` | 640 px | COCO8-seg | 32 | 4.43 s | 13.03 s |
+| 2 | `yolo26n-seg` | 640 px | COCO8-seg | 32 | 6.91 s | 14.92 s |
+| 2 | `yolov8n-seg` | 640 px | COCO8-seg | 32 | 3.43 s | 12.40 s |
+| 2 | `yolo11n` | 1280 px | COCO8 | 32 | 3.94 s | 12.92 s |
+| 2 | `yolo12n` | 1280 px | COCO8 | 32 | 7.72 s | 14.68 s |
+| 2 | `yolo26n` | 1280 px | COCO8 | 32 | 4.88 s | 14.04 s |
+| 2 | `yolov10n` | 1280 px | COCO8 | 32 | 5.21 s | 13.84 s |
+| 2 | `yolov3-tinyu` | 1280 px | COCO8 | 32 | 4.32 s | 12.89 s |
+| 2 | `yolov8n` | 1280 px | COCO8 | 32 | 3.46 s | 12.77 s |
+| 2 | `yolo11n-seg` | 1280 px | COCO8-seg | 32 | 5.89 s | 13.68 s |
+| 2 | `yolo26n-seg` | 1280 px | COCO8-seg | 32 | 8.16 s | 15.77 s |
+| 2 | `yolov8n-seg` | 1280 px | COCO8-seg | 32 | 5.12 s | 13.33 s |
 
-Both trainers started from the same pretrained weights at learning rate 0.001 for each seed. The same evaluator scored all 12 final checkpoints against the annotated boxes and instance masks on 192 held-out images. The pretrained column gives the starting score. Paired cells give Montgomery / Ultralytics mAP50–95 on a 0–100 scale. Higher is better.
+<details>
+<summary>Batch 2 timing ranges and peak memory</summary>
 
-| Output | Pretrained | Seed 0 | Seed 1 | Seed 2 | Mean |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Detector boxes | 41.33 | 29.38 / 29.72 | 28.35 / 29.72 | 29.35 / 29.72 | 29.03 / 29.72 |
-| Segmenter boxes | 41.56 | 22.03 / 22.58 | 21.30 / 22.58 | 20.81 / 22.58 | 21.38 / 22.58 |
-| Instance masks | 32.14 | 16.91 / 17.93 | 16.75 / 17.93 | 16.35 / 17.93 | 16.67 / 17.93 |
+![Three-epoch wall time by model and input resolution. Whiskers span the two runs.](assets/trial-repeatability.png)
 
-For detection and instance segmentation, all three Ultralytics processes produced identical final EMA tensor values. Its pinned data loader seeds the sampling generator from the process rank. The repeated scores therefore describe one distinct trained checkpoint per task. [Ultralytics data loader](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/data/build.py#L365).
+![Peak RAM and dedicated VRAM for 21 training workloads at batch 2.](assets/training-memory.png)
 
-### Batch 2 on small datasets
+</details>
 
-Three epochs at batch 2 with four workers, including startup and resumable checkpoints. Each epoch uses 48 classification images or 32 detection/segmentation images, including repeats. The table averages the two-run median for each workload.
-
-| Training workload | Montgomery | Ultralytics | Montgomery faster |
-| --- | ---: | ---: | ---: |
-| 224 px classification | 1.67 s | 12.14 s | 3/3 |
-| 640 px detection / instance segmentation | 4.08 s | 12.93 s | 9/9 |
-| 1280 px detection / instance segmentation | 5.41 s | 13.77 s | 9/9 |
-
-![Montgomery vs Ultralytics training the same model on the same dataset and GPU at matching input and batch sizes. Bars show median seconds for three epochs. Whiskers span two runs.](assets/trial-repeatability.png)
-
-![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics across 21 matched training workloads on the same GPU.](assets/training-memory.png)
+For [batch-4 training on 13 architectures and tasks](burn-upgrade.md#native-cli-comparison), the Montgomery CLI measures five epochs after two warmups on generated inputs. Those timings exclude validation and checkpoint writes.
 
 ## Inference
 
-### Batch throughput
+GPU throughput and CPU latency used [Montgomery `1e83430`](https://github.com/boquila/montgomery/commit/1e8343015e73596b61879e713e9a77e057376438).
 
-Both frameworks processed the same eight predecoded 640 × 480 COCO val2017 photos and returned boxes and source-resolution masks for segmentation to CPU memory. Throughput uses the median of three warm passes. Peak memory includes startup.
+### GPU throughput at batches 1 and 4
 
-| Model | Batch | Montgomery img/s | Ultralytics img/s | Montgomery RAM / VRAM | Ultralytics RAM / VRAM |
+Both frameworks processed the same eight predecoded 640 × 480 COCO val2017 photos and returned boxes and source-resolution masks for segmentation to CPU memory. Throughput uses the median of three warm passes. Peak memory includes startup. Windows did not expose per-process GPU memory counters for these runs. A dash indicates missing VRAM data.
+
+| Model | Batch | Montgomery img/s | Ultralytics img/s | Montgomery RAM / VRAM (GiB) | Ultralytics RAM / VRAM (GiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `yolo26n` | 1 | 347.3 | 180.9 | 0.27 / 0.16 GiB | 1.50 / 0.37 GiB |
-| `yolo26n` | 4 | 722.8 | 510.8 | 0.31 / 0.20 GiB | 1.44 / 0.48 GiB |
-| `yolo26n-seg` | 1 | 230.0 | 146.9 | 0.33 / 0.21 GiB | 1.53 / 0.41 GiB |
-| `yolo26n-seg` | 4 | 430.3 | 375.9 | 0.37 / 0.23 GiB | 1.54 / 0.51 GiB |
+| `yolo26n` | 1 | 253.5 | 176.0 | 0.33 / — | 1.50 / — |
+| `yolo26n` | 4 | 833.2 | 469.8 | 0.32 / — | 1.44 / — |
+| `yolo26n-seg` | 1 | 265.2 | 138.6 | 0.32 / — | 1.53 / — |
+| `yolo26n-seg` | 4 | 475.8 | 329.0 | 0.37 / — | 1.54 / — |
 
-### Single-image GPU latency
+### CPU latency at batch 1
 
-Batch 1 on eight predecoded COCO8 photos. Each framework timed 32 predictions per model through delivery to CPU memory. Montgomery had lower median latency on 14/14 models and lower p95 on 13/14. Object counts matched on 69/72 detection and instance segmentation model/image pairs.
-
-![Montgomery vs Ultralytics predicting on the same images, one at a time, with matching models, input sizes and GPU. Median and p95 latency in milliseconds, load plus first prediction in seconds.](assets/inference-latency.png)
-
-![Peak RAM and dedicated VRAM in GiB for Montgomery vs Ultralytics running the same 14 models on the same images and GPU.](assets/inference-memory.png)
-
-Memory peaks in the batch-2 training and single-image GPU charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
-
-### CPU inference
-
-Batch 1 on AMD Ryzen 9 9950X3D. Median of six warm predictions per model on the same three COCO8 photos.
+Median of six warm predictions per model on the same three COCO8 photos on AMD Ryzen 9 9950X3D.
 
 | Model | Montgomery (Burn Flex) | Ultralytics (PyTorch CPU) |
 | --- | ---: | ---: |
-| `yolov8n` | 24.51 ms | 9.93 ms |
-| `yolo26n` | 25.77 ms | 11.48 ms |
-| `yolo26n-cls` | 4.62 ms | 3.54 ms |
+| `yolov8n` | 25.11 ms | 10.11 ms |
+| `yolo26n` | 24.16 ms | 12.26 ms |
+| `yolo26n-cls` | 4.80 ms | 3.60 ms |
+
+### GPU latency at batch 1
+
+[Montgomery `84a1a47`](https://github.com/boquila/montgomery/commit/84a1a4717c3df860d5ea1c9340d5290a84d0db58) and Ultralytics timed 32 predictions per model on eight predecoded COCO8 photos through delivery to CPU memory. Montgomery had lower median latency on 14/14 models and lower p95 on 13/14. Object counts matched on 69/72 detection and instance segmentation model/image pairs.
+
+![Median and p95 latency in milliseconds and load plus first prediction in seconds.](assets/inference-latency.png)
+
+![Peak RAM and dedicated VRAM for 14 models at batch 1.](assets/inference-memory.png)
+
+Memory peaks in the batch-2 training and batch-1 GPU latency charts come from separate runs sampled every 100 ms. Shared pages can count toward more than one process's RAM.
 
 ### Reference checks
 
@@ -126,14 +152,53 @@ For each image with unequal object counts, we matched predictions by class and b
 | `yolov3-tinyu` | `000000000049.png` | Ultralytics | person | 0.2524 | 0.2449 | 0.091 | no label match |
 | `yolov10n` | `000000000049.png` | Ultralytics | person | 0.2507 | 0.2493 | 0.003 | no label match |
 
-Measured builds · [Montgomery `84a1a47`](https://github.com/boquila/montgomery/commit/84a1a4717c3df860d5ea1c9340d5290a84d0db58) · [Ultralytics `8.4.117`](https://github.com/ultralytics/ultralytics/commit/461196cf09175b64c9b9bd8babebf081c0540520)
+## Accuracy and training time after 12 epochs
+
+The three-seed study used [Montgomery `84a1a47`](https://github.com/boquila/montgomery/commit/84a1a4717c3df860d5ea1c9340d5290a84d0db58) for training and [Montgomery `2fb52e3`](https://github.com/boquila/montgomery/commit/2fb52e3edaccea1cd0fd2522ef9672d75354bd6f) to score both frameworks on 192 held-out images.
+
+### COCO training time and mAP after 12 epochs
+
+Detection used 2,048 images at batch 32. Instance segmentation used 512 images at batch 16. Mosaic augmentation ran for the first two epochs. Wall time includes startup and resumable checkpoints. After training, the same Montgomery evaluator scored both frameworks’ EMA weights on 192 disjoint COCO photos. Each row represents one run at seed 0 and initial learning rate 0.001. Accuracy is mAP averaged over IoU thresholds 0.50–0.95, expressed on a 0–100 scale.
+
+| Model | Framework | Epoch 2 with mosaic | 12 epochs | Box mAP | Mask mAP |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `yolo26n` | Montgomery | 9.99 s | 120.98 s | 29.38 | — |
+| `yolo26n` | Ultralytics | 10.25 s | 138.96 s | 29.72 | — |
+| `yolo26n-seg` | Montgomery | 4.79 s | 60.27 s | 22.03 | 16.91 |
+| `yolo26n-seg` | Ultralytics | 5.42 s | 81.75 s | 22.58 | 17.93 |
+
+### Held-out accuracy across three seeds
+
+Both trainers started from the same pretrained weights at learning rate 0.001 for each seed. The same evaluator scored all 12 final checkpoints against the annotated boxes and instance masks on 192 held-out images. The pretrained column gives the starting score. Paired cells give Montgomery / Ultralytics mAP50–95 on a 0–100 scale.
+
+| Output | Pretrained | Seed 0 | Seed 1 | Seed 2 | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Detector boxes | 41.33 | 29.38 / 29.72 | 28.35 / 29.72 | 29.35 / 29.72 | 29.03 / 29.72 |
+| Segmenter boxes | 41.56 | 22.03 / 22.58 | 21.30 / 22.58 | 20.81 / 22.58 | 21.38 / 22.58 |
+| Instance masks | 32.14 | 16.91 / 17.93 | 16.75 / 17.93 | 16.35 / 17.93 | 16.67 / 17.93 |
+
+For detection and instance segmentation, all three Ultralytics processes produced identical final EMA tensor values. Its pinned data loader seeds the sampling generator from the process rank. The repeated scores therefore describe one distinct trained checkpoint per task. [Ultralytics data loader](https://github.com/ultralytics/ultralytics/blob/461196cf09175b64c9b9bd8babebf081c0540520/ultralytics/data/build.py#L365).
+
+### Fine-tuning accuracy on 384 held-out images
+
+We compared initial learning rates of 0.001 and 0.0001 on 384 COCO val2017 photos. These photos were excluded from training, the in-training validation split and the 192-image evaluation. Both trainers used seed 0, the same starting weights and 12 epochs for each rate. Detection used 2,048 training images at batch 32 and instance segmentation used 512 at batch 16. The same Montgomery evaluator scored all ten checkpoints. mAP50–95 measures how well predictions find and localize labeled objects over ten overlap thresholds. Scores range from 0 to 100.
+
+| Output | Pretrained | Montgomery 0.001 | Ultralytics 0.001 | Montgomery 0.0001 | Ultralytics 0.0001 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Detector boxes | 45.36 | 29.24 | 29.19 | 43.36 | 41.78 |
+| Segmenter boxes | 43.48 | 21.07 | 20.74 | 39.84 | 40.96 |
+| Instance masks | 33.18 | 16.28 | 16.74 | 30.48 | 32.21 |
+
+Changing Montgomery’s initial learning rate from 0.001 to 0.0001 shifted mAP for detector boxes by +14.12 points, segmenter boxes by +18.77 points, and instance masks by +14.20 points. The original pretrained checkpoint scored highest on all three outputs.
+
+To use the lower rate on a new Montgomery run, pass `train --learning-rate 0.0001`. The table measures one training seed per rate on polygon-labeled subsets. YOLO labels use the longest polygon of each non-crowd instance. The full COCO benchmark uses its original annotations. Montgomery warmed up the learning rate over the first tenth of training. The Ultralytics benchmark used zero warmup epochs. Both used AdamW and cosine decay, with each trainer’s own augmentation pipeline. [Lower-rate trainer `421393b`](https://github.com/boquila/montgomery/commit/421393b1d11fc2697c0d97c0b5f018261b0e8682) · [Common evaluator `2fb52e3`](https://github.com/boquila/montgomery/commit/2fb52e3edaccea1cd0fd2522ef9672d75354bd6f).
 
 ## Reproduce the comparison
 
-From the repository root on a CUDA-capable machine with Rust and uv installed, run
+To run the full comparison on a CUDA-capable machine with Rust and uv installed, run this command from the repository root.
 
 ```console
 uv run --locked --project tools tools/benchmark_performance.py
 ```
 
-The command downloads checksum-pinned inputs, builds the release binaries, and checks detector tensors and instance masks against the pinned Ultralytics release. It runs the WGPU gradient and optimizer tests before collecting timings. It then measures every table above and regenerates this document, the charts, CSV, and JSON. The run directory under `.montgomery-local/performance-comparison/` contains the logs and a generated `pr-performance.md` for the PR description.
+The command downloads checksum-pinned inputs, builds release binaries, checks reference outputs and gradients, then measures both frameworks. It regenerates the report, charts, CSV and JSON using the current checkout. The CSV records each trial’s build. Logs and `pr-performance.md` are under `.montgomery-local/performance-comparison/`.

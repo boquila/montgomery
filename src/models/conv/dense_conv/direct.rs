@@ -1,14 +1,17 @@
-//! Single-pass FP32 3x3 depthwise convolution with folded bias and optional SiLU.
+//! Single-pass FP32 RGB and depthwise convolutions with folded bias and optional SiLU.
 use burn::tensor::DType;
 use burn_wgpu::CubeTensor;
 use cubecl::prelude::*;
 
 #[cube(launch)]
-fn depthwise_3x3(
+#[allow(clippy::too_many_arguments)]
+fn direct(
     input: &Tensor<f32>,
     weight: &Tensor<f32>,
     bias: &Tensor<f32>,
     output: &mut Tensor<f32>,
+    #[comptime] inputs: usize,
+    #[comptime] kernel: usize,
     #[comptime] stride: usize,
     #[comptime] activate: bool,
     #[comptime] channel_last: bool,
@@ -17,6 +20,7 @@ fn depthwise_3x3(
     if index >= output.len() {
         terminate!();
     }
+    let pad = kernel / 2;
     let width = output.shape(3);
     let height = output.shape(2);
     let channels = output.shape(1);
@@ -33,21 +37,29 @@ fn depthwise_3x3(
     let batch = index / (channels * height * width);
     let y = pixel / width % height;
     let x = pixel % width;
-    let base = batch * input.stride(0) + channel * input.stride(1);
+    let mut base = batch * input.stride(0);
+    if comptime!(inputs == 1) {
+        base += channel * input.stride(1);
+    }
     let filter = channel * weight.stride(0);
     // Match the native direct convolution's bias-first, row-major accumulation.
     let mut sum = bias[channel * bias.stride(0)];
     #[unroll]
-    for ky in 0..3 {
+    for ky in 0..kernel {
         let source_y = y * stride + ky;
-        if source_y != 0 && source_y <= input.shape(2) {
-            let row = base + (source_y - 1) * input.stride(2);
+        if source_y >= pad && source_y < input.shape(2) + pad {
+            let row = base + (source_y - pad) * input.stride(2);
             #[unroll]
-            for kx in 0..3 {
+            for kx in 0..kernel {
                 let source_x = x * stride + kx;
-                if source_x != 0 && source_x <= input.shape(3) {
-                    sum += input[row + (source_x - 1) * input.stride(3)]
-                        * weight[filter + ky * weight.stride(2) + kx * weight.stride(3)];
+                if source_x >= pad && source_x < input.shape(3) + pad {
+                    let offset = row + (source_x - pad) * input.stride(3);
+                    let tap = filter + ky * weight.stride(2) + kx * weight.stride(3);
+                    #[unroll]
+                    for i in 0..inputs {
+                        sum += input[offset + i * input.stride(1)]
+                            * weight[tap + i * weight.stride(1)];
+                    }
                 }
             }
         }
@@ -82,7 +94,7 @@ pub(super) fn launch(
 
     // Assign neighboring lanes to contiguous input channels or columns. Preserve that
     // storage order for the next convolution while keeping its logical NCHW shape.
-    let channel_last = input.meta.strides()[1] == 1;
+    let channel_last = weight.meta.shape()[1] == 3 || input.meta.strides()[1] == 1;
     let storage = if channel_last {
         [batch, height, width, channels]
     } else {
@@ -99,7 +111,7 @@ pub(super) fn launch(
         output.meta.permute(&[0, 3, 1, 2]).ok()?;
     }
     let dim = CubeDim::new_1d(64);
-    depthwise_3x3::launch(
+    direct::launch(
         client,
         cubecl::calculate_cube_count_elemwise(client, elements, dim),
         dim,
@@ -107,6 +119,8 @@ pub(super) fn launch(
         weight.clone().into_tensor_arg(),
         bias.clone().into_tensor_arg(),
         output.clone().into_tensor_arg(),
+        weight.meta.shape()[1],
+        weight.meta.shape()[2],
         stride,
         activate,
         channel_last,

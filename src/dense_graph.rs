@@ -1,6 +1,7 @@
-//! Reuse a dense predictor's GPU command graph for recurring input sizes.
+//! Reuse a predictor's GPU command graph for recurring input sizes.
 
 use std::{
+    any::{Any, TypeId},
     collections::VecDeque,
     sync::{
         Mutex, OnceLock,
@@ -16,7 +17,7 @@ use burn_fusion::custom::StreamId;
 use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
 use cubecl::prelude::*;
 
-use crate::{LetterboxedImage, ModelId, Result};
+use crate::{LetterboxedImage, ModelId, Result, models::decode::GraphGrid};
 
 // The limit is shared by every predictor using the private runtime. The measured depth
 // graphs guard considerably more allocator memory than their input/output tensors alone.
@@ -40,24 +41,35 @@ impl Runtime {
 
 static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
 
+pub(super) fn prepare_adapter(model: ModelId) -> Option<String> {
+    runtime(model).map(|runtime| crate::adapter_description(&runtime.device))
+}
+
 fn runtime(model: ModelId) -> Option<&'static Runtime> {
-    if !matches!(model, ModelId::Yolo26NSem | ModelId::Yolo26NDepth) {
+    if !matches!(
+        model,
+        ModelId::Yolo26NSem
+            | ModelId::Yolo26NDepth
+            | ModelId::Yolo26N
+            | ModelId::Yolo26NCls
+            | ModelId::Yolo11NCls
+            | ModelId::Yolov8NCls
+            | ModelId::Yolo12N
+            | ModelId::Yolov10N
+            | ModelId::Yolov8N
+            | ModelId::Yolo11N
+            | ModelId::Yolov8NSeg
+            | ModelId::Yolo11NSeg
+            | ModelId::Yolo26NSeg
+    ) {
         return None;
     }
     RUNTIME.get_or_init(create_runtime).as_ref()
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
-pub(crate) fn private_device() -> Option<Device> {
+fn configured_device(memory: burn_wgpu::MemoryConfiguration) -> Option<Device> {
     use burn::tensor::wgpu::{WgpuSetup, wgpu};
-    use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig, profiling::ProfilingLogLevel};
-    // Per-dispatch timing inserts GPU queries that cannot be recorded in a dispatch-only graph.
-    if !matches!(
-        CubeClRuntimeConfig::get().profiling.logger.level,
-        ProfilingLogLevel::Disabled | ProfilingLogLevel::Minimal
-    ) {
-        return None;
-    }
     let setup = crate::default_gpu_setup()?;
     if setup.backend != wgpu::Backend::Vulkan {
         return None;
@@ -69,6 +81,7 @@ pub(crate) fn private_device() -> Option<Device> {
     )
     .ok()??;
     Device::wgpu_options()
+        .memory_config(memory)
         .setup(WgpuSetup {
             device,
             queue,
@@ -78,16 +91,71 @@ pub(crate) fn private_device() -> Option<Device> {
         .ok()
 }
 
-#[cfg(any(target_os = "macos", target_family = "wasm"))]
+// Distillation records one gradient graph at a time. Its allocation plan
+// needs the standard pool so temporary buffers can be reused across steps.
+#[cfg(all(feature = "training", not(target_os = "macos")))]
+pub(crate) fn private_device() -> Option<Device> {
+    configured_device(burn_wgpu::MemoryConfiguration::default())
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn private_device() -> Option<Device> {
     None
 }
 
+// On a fresh process acquire only the private Vulkan queue. If an adapter
+// override or a public setup exists, let CubeCL resolve the same adapter.
+#[cfg(not(target_os = "macos"))]
+fn inference_device() -> Option<Device> {
+    use burn::tensor::wgpu::{WgpuSetup, wgpu};
+    if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN) {
+        return None;
+    }
+    if crate::DEFAULT_GPU_SETUP.get().is_some()
+        || std::env::var_os("CUBECL_WGPU_DEFAULT_DEVICE").is_some()
+    {
+        // Multiple recorded shapes must retain distinct allocation pages.
+        return configured_device(burn_wgpu::MemoryConfiguration::ExclusivePages);
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter =
+        cubecl::future::reader::read_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()?;
+    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return None;
+    }
+    let (device, queue) = cubecl::future::reader::read_sync(
+        cubecl::wgpu::vulkan::try_request_vulkan_device(&adapter),
+    )
+    .ok()??;
+    Device::wgpu_options()
+        .memory_config(burn_wgpu::MemoryConfiguration::ExclusivePages)
+        .setup(WgpuSetup {
+            instance,
+            adapter,
+            device,
+            queue,
+            backend: wgpu::Backend::Vulkan,
+        })
+        .init()
+        .ok()
+}
+
 fn create_runtime() -> Option<Runtime> {
+    #[cfg(not(target_os = "macos"))]
+    let device = inference_device()?;
+    #[cfg(target_os = "macos")]
     let device = private_device()?;
     Some(Runtime {
         budget: device
-            .memory_capacity()
+            .description()
+            .and_then(|d| d.max_memory)
             .map_or(MAX_RESERVED, |n| MAX_RESERVED.min(n / 8)),
         device,
         stream: StreamId::allocate(),
@@ -122,6 +190,15 @@ impl Session {
         Ok((value, Some(Self { runtime, owner })))
     }
 
+    pub(super) fn run<T>(&self, f: impl FnOnce(Run<'_>) -> T) -> T {
+        self.runtime.with(|cache| {
+            f(Run {
+                session: self,
+                cache,
+            })
+        })
+    }
+
     pub(super) fn predict<T>(
         &self,
         prepare: impl FnOnce() -> Result<(LetterboxedImage, BurnTensor<4>)>,
@@ -131,7 +208,7 @@ impl Session {
         self.runtime.with(|cache| {
             let (prepared, input) = prepare()?;
             let [_, _, h, w] = input.dims();
-            let out = cache.forward(self.runtime, (self.owner, [h, w]), input, forward)?;
+            let out = cache.forward(self, input, forward)?;
             // Hold the session until the CPU has read the projected output. A later call can
             // now overwrite its canvas and replay into the same result buffer on this stream.
             let result = project(prepared, [w, h], out);
@@ -147,7 +224,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.runtime.with(|cache| {
             cache.entries.retain(|entry| entry.key.0 != self.owner);
-            cache.seen.retain(|(key, _)| key.0 != self.owner);
+            cache.retry.retain(|(key, _)| key.0 != self.owner);
             // Destroy the underlying WGPU graphs before the caller can drop or reload weights.
             let _ = self.runtime.device.sync();
             self.runtime.device.memory_cleanup();
@@ -155,12 +232,32 @@ impl Drop for Session {
     }
 }
 
-type Key = (u64, [usize; 2]);
+pub(super) struct Run<'a> {
+    session: &'a Session,
+    cache: &'a mut Cache,
+}
+
+impl Run<'_> {
+    pub(super) fn forward<T: Clone + Send + 'static>(
+        &mut self,
+        input: BurnTensor<4>,
+        f: impl Fn(BurnTensor<4>) -> T,
+    ) -> T {
+        self.cache
+            .forward(self.session, input, f)
+            .expect("GPU prediction failed")
+    }
+}
+
+// Full NCHW dimensions distinguish batch sizes. The output type separates
+// the plain box branch from the mask branch of the very same predictor.
+type Key = (u64, [usize; 4], TypeId);
 
 struct Entry {
     graph: BackendGraph<Dispatch>,
     canvas: CubeTensor,
-    output: BurnTensor<4>,
+    output: Box<dyn Any + Send>,
+    _grid: GraphGrid,
     key: Key,
     last_used: u64,
 }
@@ -168,32 +265,30 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: VecDeque<Entry>,
-    seen: VecDeque<(Key, u64)>,
+    retry: VecDeque<(Key, u64)>,
     calls: u64,
 }
 
 impl Cache {
-    fn remember(&mut self, key: Key, retry: u64) -> Option<u64> {
-        let previous = self
-            .seen
-            .iter()
-            .position(|&(k, _)| k == key)
-            .and_then(|i| self.seen.remove(i))
-            .map(|(_, retry)| retry);
-        self.seen.push_back((key, retry.max(previous.unwrap_or(0))));
-        if self.seen.len() > HISTORY {
-            self.seen.pop_front();
+    fn back_off(&mut self, key: Key, until: u64) {
+        if self.retry.len() == HISTORY {
+            self.retry.pop_front();
         }
-        previous
+        self.retry.push_back((key, until));
     }
 
-    fn forward(
+    fn forward<T: Clone + Send + 'static>(
         &mut self,
-        runtime: &Runtime,
-        key: Key,
+        session: &Session,
         input: BurnTensor<4>,
-        forward: impl Fn(BurnTensor<4>) -> BurnTensor<4>,
-    ) -> Result<BurnTensor<4>> {
+        forward: impl Fn(BurnTensor<4>) -> T,
+    ) -> Result<T> {
+        let runtime = session.runtime;
+        let key = (session.owner, input.dims(), TypeId::of::<T>());
+        // Avoid retaining the larger activation sets of offline batches.
+        if input.dims()[0] > 4 {
+            return Ok(forward(input));
+        }
         self.calls = self.calls.saturating_add(1);
         let device = &runtime.device;
         if let Some(i) = self.entries.iter().position(|e| e.key == key) {
@@ -220,17 +315,24 @@ impl Cache {
                 // alive, and the predictor retains its weights until Session drops its entries.
                 if unsafe { Dispatch::graph_replay(device.as_dispatch(), &entry.graph) }.is_ok() {
                     entry.last_used = self.calls;
-                    let output = entry.output.clone();
+                    let output = entry
+                        .output
+                        .downcast_ref::<T>()
+                        .expect("graph key includes the output type")
+                        .clone();
                     self.entries.push_back(entry);
                     return Ok(output);
                 }
             }
             // A new physical layout or failed replay must not feed stale cached values.
-            self.remember(key, self.calls.saturating_add(HISTORY as u64));
+            self.back_off(key, self.calls.saturating_add(HISTORY as u64));
             return Ok(forward(input));
         }
-        if self.remember(key, 0).is_none_or(|retry| self.calls < retry) {
-            return Ok(forward(input));
+        if let Some(i) = self.retry.iter().position(|(k, _)| *k == key) {
+            if self.calls < self.retry[i].1 {
+                return Ok(forward(input));
+            }
+            self.retry.remove(i);
         }
         // A stream alternating more shapes than fit should keep its recurrent graphs. A
         // sustained change of shape eventually displaces the least recently used entry.
@@ -245,8 +347,6 @@ impl Cache {
             self.entries.pop_front();
             device.memory_cleanup();
         }
-        // Back off after any failed attempt, including a capture that would pin too much.
-        self.seen.back_mut().unwrap().1 = self.calls.saturating_add(HISTORY as u64);
         if runtime.over_budget() {
             return Ok(forward(input));
         }
@@ -260,37 +360,45 @@ impl Cache {
         {
             return Ok(forward(input));
         }
-        let Some((graph, output)) = capture(device, || forward(input.clone()), |_| Ok(()))? else {
-            // An unsupported capture stays eager while this shape is in the bounded history.
-            self.seen.back_mut().unwrap().1 = u64::MAX;
-            return Ok(forward(input));
-        };
-        if !runtime.over_budget()
-            // The input is the same one just uploaded. Replay once, since the capture commands
-            // themselves were only recorded by the software graph backend.
-            && unsafe { Dispatch::graph_replay(device.as_dispatch(), &graph) }.is_ok()
-        {
-            self.entries.push_back(Entry {
-                graph,
-                canvas,
-                output: output.clone(),
-                key,
-                last_used: self.calls,
-            });
-            return Ok(output);
+        // Prime kernels and any host-uploaded decode grid once. Record while this
+        // shape is being initialized, so its next prediction can replay directly.
+        // The eager output remains live and is the one returned for the first image.
+        let mut grid = GraphGrid::default();
+        let first = grid.bind(|| forward(input.clone()));
+        device.sync()?;
+        let captured = grid.bind(|| {
+            let record = || capture(device, || forward(input.clone()));
+            // The first capture can encounter one-time setup on the device.
+            // Retry once while this shape and its grid are still live.
+            record().or_else(record)
+        });
+        if let Some((graph, output)) = captured {
+            if !runtime.over_budget() {
+                self.entries.push_back(Entry {
+                    graph,
+                    canvas,
+                    output: Box::new(output),
+                    _grid: grid,
+                    key,
+                    last_used: self.calls,
+                });
+            } else {
+                drop(graph);
+                drop(output);
+                self.back_off(key, self.calls.saturating_add(HISTORY as u64));
+            }
+        } else {
+            self.back_off(key, u64::MAX);
         }
-        drop(graph);
-        drop(output);
-        device.memory_cleanup();
-        Ok(forward(input))
+        Ok(first)
     }
 }
 
 impl Runtime {
     fn over_budget(&self) -> bool {
         self.device
-            .memory_pool_usage()
-            .is_none_or(|m| m.bytes_reserved > self.budget)
+            .measure_memory()
+            .is_none_or(|m| m.usage.bytes_reserved > self.budget)
     }
 }
 
@@ -303,39 +411,33 @@ pub(crate) fn resolve(input: BurnTensor<4>) -> Result<Option<CubeTensor>> {
     ))
 }
 
-pub(crate) fn capture(
+pub(crate) fn capture<T>(
     device: &Device,
-    forward: impl Fn() -> BurnTensor<4>,
-    mut warmup: impl FnMut(&BurnTensor<4>) -> Result<()>,
-) -> Result<Option<(BackendGraph<Dispatch>, BurnTensor<4>)>> {
+    forward: impl Fn() -> T,
+) -> Option<(BackendGraph<Dispatch>, T)> {
     let d = device.as_dispatch();
-    if Dispatch::graph_prepare(d).is_err() {
-        return Ok(None);
-    }
+    Dispatch::graph_prepare(d).ok()?;
     struct Close<'a>(Option<&'a Device>);
     impl Drop for Close<'_> {
         fn drop(&mut self) {
             if let Some(d) = self.0.take() {
-                // Closing an unsealed recording also releases the stream's prepare state.
                 let _ = Dispatch::graph_stop_capture(d.as_dispatch());
             }
         }
     }
     let mut close = Close(Some(device));
-    // As in Burn's capture API, warm the steady-state fused kernels and allocator before
-    // the recording. Keep each output live through the drain or fusion can elide it.
-    for _ in 0..3 {
-        let warm = forward();
-        warmup(&warm)?;
-        device.sync()?;
-        drop(warm);
+    // Keep the output live through the drain so fusion cannot elide it.
+    // The WGPU allocation plan settles in one run.
+    let planned = forward();
+    let settled = Dispatch::graph_end_run(d).ok()?;
+    drop(planned);
+    if !settled {
+        return None;
     }
-    if Dispatch::graph_start_capture(d).is_err() {
-        return Ok(None);
-    }
+    Dispatch::graph_start_capture(d).ok()?;
     let output = forward();
     close.0 = None;
-    Ok(Dispatch::graph_stop_capture(d).ok().map(|g| (g, output)))
+    Dispatch::graph_stop_capture(d).ok().map(|g| (g, output))
 }
 
 #[cube(launch)]
@@ -372,6 +474,47 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_replay_distinguishes_batch_size_and_output_branch() {
+        let (_, Some(session)) = Session::load(ModelId::Yolo26NSeg, |_| Ok(())).unwrap() else {
+            return;
+        };
+        let device = &session.runtime.device;
+        for value in [2., 7., -4., 11.] {
+            for n in [1, 4] {
+                session.run(|mut run| {
+                    let upload = || {
+                        BurnTensor::<4>::from_data(
+                            TensorData::new(vec![value; n * 16], [n, 1, 4, 4]),
+                            device,
+                        )
+                    };
+                    let read = |x: BurnTensor<4>, expected: f32| {
+                        assert_eq!(x.dims(), [n, 1, 4, 4]);
+                        assert!(x.into_data().iter::<f32>().all(|v| v == expected));
+                    };
+                    let (a, b) = run.forward(upload(), |x| (x.clone() * 2., x + 1.));
+                    read(a, value * 2.);
+                    read(b, value + 1.);
+                    read(run.forward(upload(), |x| x - 3.), value - 3.);
+                });
+            }
+        }
+        session.runtime.with(|cache| {
+            if !session.runtime.over_budget() {
+                assert_eq!(
+                    cache
+                        .entries
+                        .iter()
+                        .filter(|e| e.key.0 == session.owner)
+                        .count(),
+                    4
+                );
+            }
+        });
     }
 
     #[test]
@@ -425,16 +568,21 @@ mod tests {
         runtime.with(|cache| {
             assert_eq!(cache.entries.len(), MAX_GRAPHS);
             assert!(cache.entries.iter().all(|e| e.key != oldest));
-            assert!(cache.entries.iter().any(|e| e.key == (b.owner, [11, 11])));
+            assert!(
+                cache
+                    .entries
+                    .iter()
+                    .any(|e| e.key.0 == b.owner && e.key.1 == [1, 1, 11, 11])
+            );
         });
         let (old_a, old_b) = (a.owner, b.owner);
-        let before = runtime.device.memory_pool_usage().unwrap();
+        let before = runtime.device.measure_memory().unwrap().usage;
         drop(a);
         assert_eq!(live(old_a), 0);
         check(&b, 11, 27., 2.);
         drop(b);
         assert_eq!(live(old_b), 0);
-        assert!(runtime.device.memory_pool_usage().unwrap().bytes_in_use < before.bytes_in_use);
+        assert!(runtime.device.measure_memory().unwrap().usage.bytes_in_use < before.bytes_in_use);
         let (_, Some(again)) = Session::load(ModelId::Yolo26NSem, |_| Ok(())).unwrap() else {
             unreachable!()
         };

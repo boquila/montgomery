@@ -1,5 +1,6 @@
+use crate::training::autodiff::{Primitive, dispatch, gradient, tracked};
 use burn::{
-    backend::{BackendTypes, ops::ModuleOps},
+    backend::{Dispatch, ops::ModuleOps},
     nn::{PaddingConfig2d, conv::Conv2d},
     tensor::{DType, Tensor, ops::ConvOptions},
 };
@@ -15,11 +16,10 @@ use burn_fusion::custom::{
 use burn_wgpu::{CubeBackend, Wgpu};
 
 pub(in crate::models) mod activation;
+mod columns;
 mod depthwise;
 mod product;
 pub(super) use activation::{batch_norm_silu, silu};
-
-type Primitive = <Wgpu as BackendTypes>::FloatTensorPrimitive;
 
 /// Run FP32 convolutions with blocked filter gradients on supported WGPU devices.
 pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
@@ -44,18 +44,11 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
     if channels == 0 || outputs == 0 || !(dense || depthwise) {
         return None;
     }
-    let (x, x_node) = input
-        .clone()
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (x, x_node) = tracked(input.clone())?;
     if weight.dtype() != DType::F32 {
         return None;
     }
-    let (w, w_node) = weight
-        .try_into_primitive::<Autodiff<Wgpu>>()
-        .ok()?
-        .into_parts();
+    let (w, w_node) = tracked(weight)?;
     let weight = Tensor::from_primitive::<Wgpu>(w.clone());
     let prepared = super::dense_conv::supported(&weight);
     if !prepared && !frozen {
@@ -63,9 +56,9 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
     }
     let options =
         ConvOptions::new_with_padding(conv.stride, [padding; 2], conv.dilation, conv.groups);
-    // Keep the native path for the RGB stem and trainable projections.
+    // Use the tiled product for pointwise projections as well as frozen filters.
     let output = if prepared
-        && frozen
+        && (frozen || kh == 1)
         && channels.is_multiple_of(8)
         && outputs >= 16
         && (dense || conv.stride == [1, 1])
@@ -94,35 +87,37 @@ pub(super) fn forward(conv: &Conv2d, input: &Tensor<4>) -> Option<Tensor<4>> {
             .prepare::<NoCheckpointing>([x_node])
             .compute_bound()
             .stateful();
+        let output = dispatch(output);
         let output = match op {
             OpsKind::Tracked(op) => op.finish((x.shape.dims(), w, options), output),
             OpsKind::UnTracked(op) => op.finish(output),
         };
-        return Some(Tensor::from_primitive::<Autodiff<Wgpu>>(output));
+        return Some(Tensor::from_primitive::<Autodiff<Dispatch>>(output));
     }
     let op = SpatialConv
         .prepare::<NoCheckpointing>([x_node, w_node])
         .compute_bound()
         .stateful();
+    let output = dispatch(output);
     let output = match op {
         OpsKind::Tracked(op) => op.finish((x, w, options), output),
         OpsKind::UnTracked(op) => op.finish(output),
     };
-    Some(Tensor::from_primitive::<Autodiff<Wgpu>>(output))
+    Some(Tensor::from_primitive::<Autodiff<Dispatch>>(output))
 }
 
 #[derive(Debug)]
 struct FrozenConv;
 
-impl Backward<Wgpu, 1> for FrozenConv {
+impl Backward<Dispatch, 1> for FrozenConv {
     type State = ([usize; 4], Primitive, ConvOptions<2>);
 
     fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _: &mut Checkpointer) {
         let [Some(parent)] = ops.parents else { return };
         let (shape, w, options) = ops.state;
-        let dy = grads.consume::<Wgpu>(&ops.node);
+        let dy = gradient(grads.consume::<Dispatch>(&ops.node));
         let dx = spatial(dy, w, shape, options, true);
-        grads.register::<Wgpu>(parent.id, dx);
+        grads.register::<Dispatch>(parent.id, dispatch(dx));
     }
 }
 
@@ -173,26 +168,22 @@ fn spatial(
 #[derive(Debug)]
 struct SpatialConv;
 
-impl Backward<Wgpu, 2> for SpatialConv {
+impl Backward<Dispatch, 2> for SpatialConv {
     type State = (Primitive, Primitive, ConvOptions<2>);
 
     fn backward(self, ops: Ops<Self::State, 2>, grads: &mut Gradients, _: &mut Checkpointer) {
         let [input, weight] = ops.parents;
         let (x, w, options) = ops.state;
-        let grad = grads.consume::<Wgpu>(&ops.node);
+        let grad = gradient(grads.consume::<Dispatch>(&ops.node));
         if let (Some(input), Some(weight)) = (&input, &weight)
             && let Some([dx, dw]) = depthwise::paired_gradients(&x, &w, &grad, &options)
         {
-            grads.register::<Wgpu>(input.id, dx);
-            grads.register::<Wgpu>(weight.id, dw);
+            grads.register::<Dispatch>(input.id, dispatch(dx));
+            grads.register::<Dispatch>(weight.id, dispatch(dw));
             return;
         }
         if let Some(node) = input {
-            let dx = if options.stride == [1, 1]
-                && options.groups == 1
-                && x.shape[1] >= 16
-                && grad.shape[1].is_multiple_of(8)
-            {
+            let dx = if options.groups == 1 && x.shape[1] >= 16 && grad.shape[1].is_multiple_of(8) {
                 spatial(
                     grad.clone(),
                     w.clone(),
@@ -203,13 +194,13 @@ impl Backward<Wgpu, 2> for SpatialConv {
             } else {
                 Wgpu::conv2d_x_backward(x.clone(), w.clone(), grad.clone(), options.clone())
             };
-            grads.register::<Wgpu>(node.id, dx);
+            grads.register::<Dispatch>(node.id, dispatch(dx));
         }
         if let Some(node) = weight {
             let dw = depthwise::weight_grad(&x, &w, &grad, &options)
                 .or_else(|| weight_grad(&x, &grad, &options))
                 .unwrap_or_else(|| Wgpu::conv2d_weight_backward(x, w, grad, options));
-            grads.register::<Wgpu>(node.id, dw);
+            grads.register::<Dispatch>(node.id, dispatch(dw));
         }
     }
 }
@@ -232,15 +223,42 @@ fn blocked_weight_grad(
     let [batch, outputs, height, width] = grad.dims();
     let inputs = input.dims()[1];
     let rows = batch.checked_mul(height)?.checked_mul(width)?;
-    if rows < 1024 {
+    if rows < 32 {
         return None;
     }
-    // Filter gradients add across images. Split oversized workspaces along the batch
-    // dimension so each half can use the same bounded matrix or depthwise reduction.
-    let split_batch = || {
+    let stride = options.stride[0];
+    let [pad_y, pad_x] = options.padding_begin();
+    let kernel = 2 * pad_x + 1;
+    // Filter gradients add across images and output rows. Split the batch first.
+    let split = || {
         let mid = batch / 2;
         if mid == 0 {
-            return None;
+            // A single large image can exceed the workspace. Each strip owns
+            // disjoint output rows but reads the full overlapping input windows.
+            if height < 2 {
+                return None;
+            }
+            let padded = if pad_y == 0 {
+                input.clone()
+            } else {
+                input
+                    .clone()
+                    .pad([(0, 0), (0, 0), (pad_y, pad_y), (0, 0)], 0.)
+            };
+            let strip =
+                ConvOptions::new(options.stride, [0, pad_x], options.dilation, options.groups);
+            let part = |range: std::ops::Range<usize>| {
+                let start = range.start * stride;
+                let end = (range.end - 1) * stride + kernel;
+                blocked_weight_grad(
+                    padded.clone().slice_dim(2, start..end),
+                    grad.clone().slice_dim(2, range),
+                    &strip,
+                    max_floats,
+                )
+            };
+            let mid = height / 2;
+            return Some(part(0..mid)? + part(mid..height)?);
         }
         let part = |range: std::ops::Range<usize>| {
             blocked_weight_grad(
@@ -252,11 +270,10 @@ fn blocked_weight_grad(
         };
         Some(part(0..mid)? + part(mid..batch)?)
     };
-    let stride = options.stride[0];
     let weight = if options.groups > 1 {
         const BLOCK: usize = 32;
         if rows > max_floats / inputs.checked_mul(9)? {
-            return split_batch();
+            return split();
         }
         if !rows.is_multiple_of(BLOCK) {
             return None;
@@ -264,7 +281,7 @@ fn blocked_weight_grad(
         let grad = grad
             .permute([0, 2, 3, 1])
             .reshape([batch, height, width, outputs, 1, 1]);
-        (windows(input, stride) * grad)
+        (windows(input, stride, pad_y) * grad)
             .reshape([rows / BLOCK, BLOCK, inputs * 9])
             .sum_dim(1)
             .sum_dim(0)
@@ -272,38 +289,48 @@ fn blocked_weight_grad(
     } else {
         // Each block computes its own [output, tap × input] matrix. Bound the
         // unpacked inputs and partial matrices together before allocating either.
-        let block = (128..=256).rev().find(|&size| rows.is_multiple_of(size))?;
+        let block = if rows < 1024 {
+            rows
+        } else {
+            (128..=256).rev().find(|&size| rows.is_multiple_of(size))?
+        };
         let blocks = rows / block;
-        let kernel = 2 * options.padding_begin()[0] + 1;
         let columns = inputs.checked_mul(kernel * kernel)?;
         let matrix_rows = rows.checked_add(blocks.checked_mul(outputs)?)?;
         if matrix_rows > max_floats / columns {
-            return split_batch();
+            return split();
         }
         let input = if kernel == 1 {
             input
                 .permute([0, 2, 3, 1])
                 .reshape([blocks, block, columns])
+        } else if let Some(data) = columns::matrix(&input, [batch, height, width], stride, pad_y) {
+            data.reshape([blocks, block, columns])
         } else {
-            windows(input, stride)
+            windows(input, stride, pad_y)
                 .permute([0, 1, 2, 4, 5, 3])
                 .reshape([blocks, block, columns])
         };
-        grad.permute([0, 2, 3, 1])
+        let grad = grad
+            .permute([0, 2, 3, 1])
             .reshape([blocks, block, outputs])
-            .transpose()
-            .matmul(input)
-            .sum_dim(0)
-            .reshape([outputs, kernel, kernel, inputs])
-            .permute([0, 3, 1, 2])
+            .transpose();
+        let product = grad.matmul(input);
+        if blocks == 1 {
+            product
+        } else {
+            product.sum_dim(0)
+        }
+        .reshape([outputs, kernel, kernel, inputs])
+        .permute([0, 3, 1, 2])
     };
     Some(weight)
 }
 
-fn windows(input: Tensor<4>, stride: usize) -> Tensor<6> {
+fn windows(input: Tensor<4>, stride: usize, pad_y: usize) -> Tensor<6> {
     input
         .permute([0, 2, 3, 1])
-        .pad([(0, 0), (1, 1), (1, 1), (0, 0)], 0.)
+        .pad([(0, 0), (pad_y, pad_y), (1, 1), (0, 0)], 0.)
         .unfold::<5, _>(1, 3, stride)
         .unfold::<6, _>(2, 3, stride)
 }
@@ -314,7 +341,7 @@ mod tests {
     use burn::{nn::conv::Conv2dConfig, tensor::TensorData};
 
     #[test]
-    fn splitting_filter_gradients_includes_every_image_of_an_odd_batch() {
+    fn splitting_filter_gradients_preserves_batch_and_spatial_boundaries() {
         let device = burn::tensor::Device::flex();
         let samples = |shape: [usize; 4], period: usize| {
             let values = (0..shape.iter().product())
@@ -322,19 +349,21 @@ mod tests {
                 .collect();
             Tensor::<4>::from_data(TensorData::new(values, shape), &device)
         };
-        for (kernel, stride, groups) in [(1, 1, 1), (3, 2, 1), (3, 1, 2)] {
-            let inputs = 2;
-            let outputs = if groups == 1 { 3 } else { inputs };
-            let input = samples([5, inputs, 32 * stride, 32 * stride], 23);
-            let grad = samples([5, outputs, 32, 32], 13);
-            let options = ConvOptions::new([stride; 2], [kernel / 2; 2], [1; 2], groups);
-            let compute =
-                |budget| blocked_weight_grad(input.clone(), grad.clone(), &options, budget);
-            // Two images fit at a time, so the five-image batch splits twice.
-            let budget = (2 * 1024 + 8 * outputs) * inputs * kernel * kernel;
-            let expected = compute(usize::MAX).unwrap().into_data();
-            assert_eq!(compute(budget).unwrap().into_data(), expected);
-            assert!(compute(1).is_none());
+        // Split an odd batch, then force multiple overlapping strips within one image.
+        for (batch, height, width, limit) in [(5, 32, 32, 2048), (1, 65, 64, 1152)] {
+            for (kernel, stride, groups) in [(1, 1, 1), (3, 1, 1), (3, 2, 1), (3, 1, 2)] {
+                let inputs = 2;
+                let outputs = if groups == 1 { 3 } else { inputs };
+                let input = samples([batch, inputs, height * stride, width * stride], 23);
+                let grad = samples([batch, outputs, height, width], 13);
+                let options = ConvOptions::new([stride; 2], [kernel / 2; 2], [1; 2], groups);
+                let compute =
+                    |budget| blocked_weight_grad(input.clone(), grad.clone(), &options, budget);
+                let budget = (limit + 8 * outputs) * inputs * kernel * kernel;
+                let expected = compute(usize::MAX).unwrap().into_data();
+                assert_eq!(compute(budget).unwrap().into_data(), expected);
+                assert!(compute(1).is_none());
+            }
         }
     }
 
@@ -412,13 +441,21 @@ mod tests {
     #[test]
     #[ignore = "requires a WGPU device"]
     fn wgpu_training_convolution_matches_native_output_and_gradients() {
+        use burn::{module::Param, tensor::Device};
+
         let device = crate::default_wgpu_device().0;
         if !super::super::dense_conv::supported(&Tensor::zeros([1; 4], &device)) {
             return;
         }
         let device = device.autodiff();
+        let cpu = Device::flex().autodiff();
         for (inputs, outputs, kernel, groups, stride, height, width) in [
             (3, 16, 3, 1, 2, 35, 63),
+            (16, 32, 1, 1, 1, 24, 32),
+            (16, 32, 1, 1, 1, 7, 7),
+            (16, 32, 3, 1, 2, 14, 14),
+            (16, 32, 3, 1, 2, 32, 64),
+            (16, 32, 3, 1, 2, 35, 63),
             (16, 8, 3, 1, 1, 32, 32),
             (16, 8, 3, 1, 1, 28, 28),
             (7, 11, 1, 1, 1, 32, 16),
@@ -430,38 +467,52 @@ mod tests {
             (40, 40, 3, 40, 2, 65, 63),
         ] {
             let pad = kernel / 2;
-            let conv = Conv2dConfig::new([inputs, outputs], [kernel; 2])
+            let config = Conv2dConfig::new([inputs, outputs], [kernel; 2])
                 .with_groups(groups)
                 .with_stride([stride; 2])
                 .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
-                .with_bias(false)
-                .init(&device);
-            let samples = |shape: [usize; 4]| {
+                .with_bias(false);
+            let conv = config.init(&device);
+            let samples = |shape: [usize; 4], device: &Device| {
                 let values = (0..shape.iter().product())
                     .map(|i: usize| (i.wrapping_mul(37) % 251) as f32 / 128. - 1.)
                     .collect();
-                Tensor::<4>::from_data(TensorData::new(values, shape), &device)
+                Tensor::<4>::from_data(TensorData::new(values, shape), device)
             };
-            let input = samples([2, height, width, inputs])
-                .permute([0, 3, 1, 2])
-                .require_grad();
-            let reference = conv.forward(input.clone());
+            let make_input = |device| {
+                samples([2, height, width, inputs], device)
+                    .permute([0, 3, 1, 2])
+                    .require_grad()
+            };
+            let input = make_input(&device);
             let output = forward(&conv, &input).unwrap();
-            let upstream = samples(reference.dims());
-            let grads = (output.clone() * upstream.clone()).sum().backward();
-            let native_grads = (reference.clone() * upstream).sum().backward();
-            let weight = conv.weight.val();
+            let grads = (output.clone() * samples(output.dims(), &device))
+                .sum()
+                .backward();
+
+            // Use the same weights on Flex so the reference has independent backward kernels.
+            let mut native = config.init(&cpu);
+            native.weight =
+                Param::from_tensor(Tensor::from_data(conv.weight.val().to_data(), &cpu));
+            let native_input = make_input(&cpu);
+            let reference = native.forward(native_input.clone());
+            assert_eq!(output.dims(), reference.dims());
+            let native_grads = (reference.clone() * samples(reference.dims(), &cpu))
+                .sum()
+                .backward();
             for (actual, expected) in [
                 (output.inner(), reference.inner()),
                 (
                     input.grad(&grads).unwrap(),
-                    input.grad(&native_grads).unwrap(),
+                    native_input.grad(&native_grads).unwrap(),
                 ),
                 (
-                    weight.grad(&grads).unwrap(),
-                    weight.grad(&native_grads).unwrap(),
+                    conv.weight.val().grad(&grads).unwrap(),
+                    native.weight.val().grad(&native_grads).unwrap(),
                 ),
             ] {
+                assert_eq!(actual.dims(), expected.dims());
+                let actual = Tensor::<4>::from_data(actual.into_data(), &expected.device());
                 let error = (actual - expected.clone()).abs().max().into_scalar::<f32>();
                 let scale = expected.abs().max().into_scalar::<f32>();
                 assert!(

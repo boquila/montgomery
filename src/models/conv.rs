@@ -3,7 +3,7 @@ use burn::{
     module::Module,
     nn::{
         BatchNorm, BatchNormConfig, PaddingConfig2d,
-        conv::{Conv2d, Conv2dConfig},
+        conv::{Conv2d, Conv2dConfig, ConvTranspose2d},
     },
     tensor::{Device, Tensor},
 };
@@ -11,6 +11,9 @@ use burn::{
 mod dense_activation;
 #[cfg(all(feature = "pretrained", feature = "gpu"))]
 mod dense_conv;
+mod flex;
+#[cfg(all(feature = "pretrained", feature = "gpu"))]
+mod fold;
 #[cfg(feature = "training")]
 pub(super) mod training;
 
@@ -18,7 +21,7 @@ pub(super) mod training;
 // one elementwise pass. Shared views retain Flex's copy-on-write semantics.
 fn flex_activation(
     input: Tensor<4>,
-    activate: impl Fn(f32) -> f32 + Sync,
+    apply: impl Fn(&mut [f32]) + Sync + Send,
     fallback: impl FnOnce(Tensor<4>) -> Tensor<4>,
 ) -> Tensor<4> {
     use burn_flex::Flex;
@@ -35,11 +38,6 @@ fn flex_activation(
     };
     drop(input);
     let values = &mut x.storage_mut::<f32>()[start..end];
-    let apply = |chunk: &mut [f32]| {
-        for value in chunk {
-            *value = activate(*value);
-        }
-    };
     if values.len() < 32_768 {
         apply(values);
     } else {
@@ -48,12 +46,38 @@ fn flex_activation(
     Tensor::from_primitive::<Flex>(x)
 }
 
+// Reduce -x to n*ln(2) + r with |r| <= ln(2)/2. The split logarithm
+// keeps the subtraction accurate and the fixed-size loop can vectorize.
+fn apply_prepared_silu(values: &mut [f32]) {
+    const SHIFT: f32 = 12_582_912.;
+    let scalar = |x: &mut f32| *x /= 1. + (-*x).exp();
+    let (blocks, tail) = values.as_chunks_mut::<16>();
+    for block in blocks {
+        if !block.iter().fold(true, |valid, x| valid & (x.abs() <= 80.)) {
+            block.iter_mut().for_each(scalar);
+            continue;
+        }
+        for x in block {
+            let biased = SHIFT - *x * std::f32::consts::LOG2_E;
+            let n = biased - SHIFT;
+            let r = (-*x - n * 0.6933594) + n * 0.00021219444;
+            let scale = f32::from_bits((biased.to_bits().wrapping_add(127)) << 23);
+            let mut p = 1. / 5040.;
+            p = 1. / 720. + r * p;
+            p = 1. / 120. + r * p;
+            p = 1. / 24. + r * p;
+            p = 1. / 6. + r * p;
+            p = 0.5 + r * p;
+            *x /= 1. + scale * (1. + (r + r * r * p));
+        }
+    }
+    tail.iter_mut().for_each(scalar);
+}
+
 fn prepared_silu(input: Tensor<4>) -> Tensor<4> {
-    flex_activation(
-        input,
-        |x| x / (1. + (-x).exp()),
-        |x| x.clone() / ((-x).exp() + 1.),
-    )
+    flex_activation(input, apply_prepared_silu, |x| {
+        x.clone() / ((-x).exp() + 1.)
+    })
 }
 
 pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
@@ -66,14 +90,16 @@ pub(super) fn silu(input: Tensor<4>) -> Tensor<4> {
     }
     flex_activation(
         input,
-        |x| {
-            let sigmoid = if x >= 0. {
-                1. / (1. + (-x).exp())
-            } else {
-                let e = x.exp();
-                e / (1. + e)
-            };
-            x * sigmoid
+        |values| {
+            for x in values {
+                let sigmoid = if *x >= 0. {
+                    1. / (1. + (-*x).exp())
+                } else {
+                    let e = x.exp();
+                    e / (1. + e)
+                };
+                *x *= sigmoid;
+            }
         },
         burn::tensor::activation::silu,
     )
@@ -89,21 +115,98 @@ pub(super) fn batch_norm_silu(bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
 
 /// Apply an unpadded, stride-one 1x1 prediction layer to every spatial position.
 pub(super) fn pointwise_predictions(conv: &Conv2d, input: Tensor<4>) -> Tensor<3> {
+    #[cfg(all(feature = "pretrained", feature = "gpu"))]
+    if !input.device().is_autodiff()
+        && let Some(bias) = &conv.bias
+        && dense_conv::supported(&input)
+        && let Some(y) =
+            dense_conv::prepared_conv(&input, conv.weight.val(), bias.val(), 1, false, None)
+    {
+        return y.flatten(2, 3);
+    }
     #[cfg(feature = "training")]
     if input.device().is_autodiff() && input.dtype() == burn::tensor::DType::F32 {
         let weight = conv.weight.val();
         let [outputs, inputs, kh, kw] = weight.dims();
         debug_assert_eq!([kh, kw], [1, 1]);
-        // Each image contributes its own filter gradient before autodiff sums across the batch.
+        let [batch, _, height, width] = input.dims();
+        let pixels = height * width;
+        // A one-channel head is a dot product at each pixel. Using a reduction
+        // also avoids degenerate batched GEMMs for the input gradient.
+        if outputs == 1 {
+            let projection = (input * weight.reshape([1, inputs, 1, 1]))
+                .sum_dim(1)
+                .reshape([batch, 1, pixels]);
+            return match &conv.bias {
+                Some(bias) => projection + bias.val().reshape([1, 1, 1]),
+                None => projection,
+            };
+        }
+        // Split the spatial axis so autodiff can sum filter gradients over
+        // images and tiles instead of serializing a large spatial reduction.
+        let blocks = if pixels >= 4096
+            && pixels.is_multiple_of(256)
+            && batch * (pixels / 256) <= (128 << 20) / size_of::<f32>() / inputs / outputs
+        {
+            pixels / 256
+        } else {
+            1
+        };
         let output = weight
-            .reshape([1, outputs, inputs])
-            .matmul(input.flatten(2, 3));
+            .reshape([1, 1, outputs, inputs])
+            .matmul(
+                input
+                    .reshape([batch, inputs, blocks, pixels / blocks])
+                    .swap_dims(1, 2),
+            )
+            .swap_dims(1, 2)
+            .reshape([batch, outputs, pixels]);
         return match &conv.bias {
             Some(bias) => output + bias.val().reshape([1, outputs, 1]),
             None => output,
         };
     }
     conv.forward(input).flatten(2, 3)
+}
+
+/// The prototype heads use a 2x2 transposed convolution with stride two.
+/// Each input pixel therefore writes four independent output pixels.
+pub(super) fn upsample_prototypes(conv: &ConvTranspose2d, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    if input.device().is_autodiff() && input.dtype() == burn::tensor::DType::F32 {
+        let [batch, channels, height, width] = input.dims();
+        let weight = conv.weight.val();
+        let outputs = weight.dims()[1];
+        debug_assert_eq!(weight.dims(), [channels, outputs, 2, 2]);
+        debug_assert_eq!(conv.stride, [2, 2]);
+        // Bound the partial filter gradients to 128 MiB. A single product over
+        // all pixels leaves too little parallel work for its backward pass.
+        let rows = batch * height * width;
+        let max_blocks = (128 << 20) / (4 * channels * outputs * size_of::<f32>());
+        let blocks = if rows.is_multiple_of(256) && rows / 256 <= max_blocks {
+            rows / 256
+        } else if batch <= max_blocks {
+            batch
+        } else {
+            return conv.forward(input);
+        };
+        let pixels = input
+            .permute([0, 2, 3, 1])
+            .reshape([blocks, rows / blocks, channels]);
+        let filters = weight
+            .permute([0, 2, 3, 1])
+            .reshape([1, channels, 4 * outputs]);
+        let mut y = pixels
+            .matmul(filters)
+            .reshape([batch, height, width, 2, 2, outputs])
+            .swap_dims(2, 3)
+            .reshape([batch, 2 * height, 2 * width, outputs]);
+        if let Some(bias) = &conv.bias {
+            y = y + bias.val().reshape([1, 1, 1, outputs]);
+        }
+        return y.permute([0, 3, 1, 2]);
+    }
+    conv.forward(input)
 }
 
 pub(super) fn spatial_conv(conv: &Conv2d, input: Tensor<4>) -> Tensor<4> {
@@ -151,7 +254,13 @@ impl Conv {
         {
             return output;
         }
-        let x = spatial_conv(&self.conv, input);
+        let x = if self.folded
+            && let Some(y) = flex::convolution(&self.conv, &input)
+        {
+            y
+        } else {
+            spatial_conv(&self.conv, input)
+        };
         if self.folded {
             // The prepared FP32 inference graph can express SiLU directly, avoiding
             // the extra log and exp used by Burn's general sigmoid implementation.
@@ -192,9 +301,8 @@ impl Conv {
         if self.folded && !self.use_prepared_conv && self.conv.dilation == [1, 1] {
             let weight = self.conv.weight.val();
             let [outputs, channels, h, w] = weight.dims();
-            let pointwise = policy == inference::KernelPolicy::SpatialWithPointwise
-                && self.act
-                && self.conv.groups == 1
+            let spatial = policy != inference::KernelPolicy::Standard;
+            let pointwise = self.conv.groups == 1
                 && self.conv.stride == [1, 1]
                 && [h, w] == [1, 1]
                 && matches!(self.conv.padding, PaddingConfig2d::Explicit(0, 0, 0, 0))
@@ -202,15 +310,24 @@ impl Conv {
             let padded = [h, w] == [3, 3]
                 && matches!(self.conv.padding, PaddingConfig2d::Explicit(1, 1, 1, 1))
                 && matches!(self.conv.stride, [1, 1] | [2, 2]);
-            let depthwise = policy != inference::KernelPolicy::Standard
-                && padded
+            let padded_seven = [h, w] == [7, 7]
+                && matches!(self.conv.padding, PaddingConfig2d::Explicit(3, 3, 3, 3))
+                && self.conv.stride == [1, 1];
+            let depthwise = spatial
+                && (padded || padded_seven)
                 && self.conv.groups > 1
                 && self.conv.groups == outputs
                 && channels == 1;
+            // The native tile search is expensive for narrow 3x3 layers, including
+            // the eight-channel bottlenecks and the box regression towers.
             let unit = padded
                 && self.conv.groups == 1
-                && ((wide_head && self.conv.stride == [1, 1])
-                    || (self.conv.stride == [2, 2] && channels >= 16));
+                && (channels == 3
+                    || match self.conv.stride {
+                        [1, 1] => wide_head || (spatial && channels >= 8 && outputs >= 8),
+                        [2, 2] => channels >= 16,
+                        _ => false,
+                    });
             if (pointwise || depthwise || unit) && dense_conv::supported(&weight) {
                 if pointwise {
                     self.conv.weight =
@@ -222,7 +339,17 @@ impl Conv {
                         .reshape([outputs, h * w * channels])
                         .reshape([outputs, h, w, channels])
                         .permute([0, 3, 1, 2]);
-                    if wide_head && self.act && self.conv.stride == [1, 1] {
+                    // Bound every transformed filter to 4 MiB, including callers
+                    // that request wide kernels directly. Larger Winograd products
+                    // triggered Vulkan device loss in mixed-shape inference.
+                    if wide_head
+                        && channels != 3
+                        && self.act
+                        && self.conv.stride == [1, 1]
+                        && channels
+                            .checked_mul(outputs)
+                            .is_some_and(|n| n <= 256 * 256)
+                    {
                         self.winograd_weight = Some(dense_conv::winograd_weight(&packed));
                     }
                     self.conv.weight = burn::module::Param::from_tensor(packed);
@@ -254,6 +381,15 @@ impl Conv {
                 .as_ref()
                 .is_some_and(|bias| bias.val().dtype() != DType::F32)
         {
+            return;
+        }
+        #[cfg(all(feature = "pretrained", feature = "gpu"))]
+        if self.conv.bias.is_none()
+            && let Some((weight, bias)) = fold::prepare(&weight, &stats, self.bn.epsilon as f32)
+        {
+            self.conv.weight = Param::from_tensor(weight);
+            self.conv.bias = Some(Param::from_tensor(bias));
+            self.folded = true;
             return;
         }
         let [gamma, beta, mean, var] = stats;
@@ -423,19 +559,16 @@ pub(crate) mod inference {
     pub(crate) enum KernelPolicy {
         Standard,
         Spatial,
-        SpatialWithPointwise,
+        SpatialWithWinograd,
     }
 
     impl From<crate::ModelId> for KernelPolicy {
         fn from(model: crate::ModelId) -> Self {
-            // Only YOLO26n detection benefited consistently from packed 1×1 filters
-            // across rectangular inputs. Other spatial models keep Burn's 1×1 path.
-            if model == crate::ModelId::Yolo26N {
-                return Self::SpatialWithPointwise;
-            }
             match model.task() {
-                crate::ModelTask::Detection | crate::ModelTask::Segmentation => Self::Spatial,
-                _ => Self::Standard,
+                crate::ModelTask::Detection | crate::ModelTask::Segmentation => {
+                    Self::SpatialWithWinograd
+                }
+                _ => Self::Spatial,
             }
         }
     }
@@ -447,12 +580,9 @@ pub(crate) mod inference {
     impl PrepareForInference for Conv {
         fn prepare_for_inference(&mut self, policy: KernelPolicy) {
             #[cfg(feature = "gpu")]
-            let wide = policy != KernelPolicy::Standard && self.act && {
+            let wide = policy == KernelPolicy::SpatialWithWinograd && self.act && {
                 let [outputs, inputs, _, _] = self.conv.weight.val().dims();
-                // Both layouts benefit at these widths. Limit each transformed filter to 4 MiB.
-                inputs >= 32
-                    && outputs >= 32
-                    && inputs.checked_mul(outputs).is_some_and(|n| n <= 256 * 256)
+                inputs >= 32 && outputs >= 32
             };
             #[cfg(not(feature = "gpu"))]
             let wide = false;
@@ -504,6 +634,167 @@ pub(crate) mod inference {
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_silu_matches_scalar_across_range_reductions_and_outliers() {
+        let mut values: Vec<_> = (-81920..81920).map(|i| i as f32 / 1024.).collect();
+        values.extend([
+            f32::MIN_POSITIVE,
+            -0.,
+            0.,
+            1e-8,
+            -1e-8,
+            -0.5,
+            0.5,
+            1.,
+            2.,
+            4.,
+            8.,
+            16.,
+            32.,
+            64.,
+            -80.,
+            80.,
+        ]);
+        values.extend([90., -100., f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        values.extend([1.; 14]);
+        let original = values.clone();
+        apply_prepared_silu(&mut values);
+        for (x, actual) in original.into_iter().zip(values) {
+            let expected = x / (1. + (-x).exp());
+            if !expected.is_normal() {
+                assert!(
+                    expected.to_bits() == actual.to_bits()
+                        || (expected.is_nan() && actual.is_nan())
+                );
+            } else {
+                assert!(
+                    (actual - expected).abs() <= 4. * f32::EPSILON * expected.abs(),
+                    "{x}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn tiled_predictions_match_convolution_and_its_gradients() {
+        for outputs in [1, 2, 4] {
+            check_tiled_predictions(Device::flex(), 32, 128, outputs);
+        }
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_tiled_predictions_match_convolution_and_its_gradients() {
+        for outputs in [1, 2, 4] {
+            check_tiled_predictions(crate::default_wgpu_device().0, 160, 160, outputs);
+        }
+    }
+
+    #[cfg(feature = "training")]
+    fn check_tiled_predictions(device: Device, h: usize, w: usize, outputs: usize) {
+        use burn::{module::Param, tensor::TensorData};
+        let evaluate = |device: Device, tiled: bool| {
+            let device = device.autodiff();
+            // Binary fractions keep the products and sums exact across reduction orders.
+            let data = |shape: [usize; 4]| {
+                let samples = (0..shape.iter().product())
+                    .map(|i: usize| (i % 17) as f32 / 16. - 0.5)
+                    .collect();
+                Tensor::<4>::from_data(TensorData::new(samples, shape), &device)
+            };
+            let mut conv = Conv2dConfig::new([16, outputs], [1, 1]).init(&device);
+            conv.weight = Param::from_tensor(data([outputs, 16, 1, 1]));
+            conv.bias = Some(Param::from_tensor(Tensor::zeros([outputs], &device)));
+            let x = data([2, 16, h, w]).require_grad();
+            let dy = data([2, outputs, h, w]).flatten(2, 3);
+            let y = if tiled {
+                pointwise_predictions(&conv, x.clone())
+            } else {
+                conv.forward(x.clone()).flatten(2, 3)
+            };
+            let output = y.to_data();
+            let grads = (y * dy).sum().backward();
+            [
+                output,
+                x.grad(&grads).unwrap().into_data(),
+                conv.weight.val().grad(&grads).unwrap().into_data(),
+                conv.bias.unwrap().val().grad(&grads).unwrap().into_data(),
+            ]
+        };
+        // Keep the reference independent of WGPU's native convolution backward kernels.
+        let reference = evaluate(Device::flex(), false);
+        let result = evaluate(device, true);
+        for ((actual, expected), name) in result.into_iter().zip(reference).zip([
+            "output",
+            "input gradient",
+            "weight gradient",
+            "bias gradient",
+        ]) {
+            // A single multiplication can produce -0 where a convolution
+            // accumulates into +0. Compare values exactly, including all nonzeros.
+            assert_eq!(actual.shape(), expected.shape());
+            for (index, (a, b)) in actual
+                .as_slice::<f32>()
+                .unwrap()
+                .iter()
+                .zip(expected.as_slice::<f32>().unwrap())
+                .enumerate()
+            {
+                assert_eq!(a, b, "{outputs} outputs, {name} element {index}");
+            }
+        }
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn prototype_projection_matches_transposed_convolution_and_its_gradients() {
+        use burn::{
+            nn::conv::ConvTranspose2dConfig,
+            tensor::{TensorData, Tolerance},
+        };
+
+        let device = Device::flex().autodiff();
+        let conv = ConvTranspose2dConfig::new([2, 3], [2, 2])
+            .with_stride([2, 2])
+            .init(&device);
+        let samples = |shape: [usize; 4]| {
+            let values = (0..shape.iter().product())
+                .map(|i: usize| (i % 23) as f32 / 16. - 0.5)
+                .collect();
+            Tensor::<4>::from_data(TensorData::new(values, shape), &device)
+        };
+        for [h, w] in [[3, 5], [16, 24]] {
+            let x = samples([2, 2, h, w]).require_grad();
+            let dy = samples([2, 3, 2 * h, 2 * w]);
+            let expected = conv.forward(x.clone());
+            let actual = upsample_prototypes(&conv, x.clone());
+            let reference = (expected.clone() * dy.clone()).sum().backward();
+            let grads = (actual.clone() * dy).sum().backward();
+            let weight = conv.weight.val();
+            let bias = conv.bias.as_ref().unwrap().val();
+            for (a, b) in [
+                (actual.inner().into_data(), expected.inner().into_data()),
+                (
+                    x.grad(&grads).unwrap().into_data(),
+                    x.grad(&reference).unwrap().into_data(),
+                ),
+                (
+                    weight.grad(&grads).unwrap().into_data(),
+                    weight.grad(&reference).unwrap().into_data(),
+                ),
+                (
+                    bias.grad(&grads).unwrap().into_data(),
+                    bias.grad(&reference).unwrap().into_data(),
+                ),
+            ] {
+                a.assert_approx_eq::<f32>(&b, Tolerance::rel_abs(1e-4, 1e-4));
+            }
+        }
+    }
+
     #[cfg(feature = "training")]
     #[test]
     fn pointwise_predictions_accumulate_filter_and_bias_gradients_across_images() {
@@ -588,6 +879,50 @@ mod tests {
 
             assert_eq!(loaded.folded, should_fold);
             assert_eq!(loaded.forward(black.clone()).into_data(), expected);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_wide_projection_after_changing_canvas_sizes() {
+        use burn::{
+            module::Param,
+            tensor::{TensorData, Tolerance},
+        };
+        let device = crate::default_wgpu_device().0;
+        // The large P5 convolution in YOLOv3-Tiny. Each output copies one
+        // channel, so we can check the entire result without a second GEMM.
+        let mut layer = ConvConfig::new(256, 512, 3, 1).init(&device);
+        let mut weights = vec![0.0f32; 512 * 256 * 9];
+        for out in 0..512 {
+            weights[(out * 256 + out % 256) * 9 + 4] = 1.;
+        }
+        layer.conv.weight = Param::from_tensor(Tensor::from_data(
+            TensorData::new(weights, [512, 256, 3, 3]),
+            &device,
+        ));
+        layer.bn.gamma = Param::from_tensor(Tensor::ones([512], &device));
+        layer.bn.beta = Param::from_tensor(Tensor::zeros([512], &device));
+        let scale = (1.0 + layer.bn.epsilon as f32).sqrt().recip();
+        layer.prepare_dense_conv(true);
+        for [h, w] in [[15, 20], [14, 20], [20, 16], [15, 20], [20, 16]] {
+            let values = (0..256 * h * w)
+                .map(|i| (i % 37) as f32 / 16. - 1.)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_data(TensorData::new(values.clone(), [1, 256, h, w]), &device);
+            let expected = values
+                .iter()
+                .chain(&values)
+                .map(|v| {
+                    let z = v * scale;
+                    z / (1. + (-z).exp())
+                })
+                .collect();
+            layer.forward(x).into_data().assert_approx_eq::<f32>(
+                &TensorData::new(expected, [1, 512, h, w]),
+                Tolerance::rel_abs(1e-4, 1e-5),
+            );
         }
     }
 

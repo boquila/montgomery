@@ -21,6 +21,34 @@ pub(crate) fn heatmap_projection(channels: usize, device: &Device) -> Conv2d {
     conv
 }
 
+impl PointOutput {
+    pub(crate) fn project(
+        stride: PointStride,
+        heatmap: &Conv2d,
+        offsets: &Conv2d,
+        features: Tensor<4>,
+    ) -> Self {
+        let project = |conv: &Conv2d, input: Tensor<4>| {
+            #[cfg(feature = "training")]
+            if input.device().is_autodiff() {
+                let [batch, _, h, w] = input.dims();
+                return super::conv::pointwise_predictions(conv, input).reshape([
+                    batch,
+                    conv.weight.val().dims()[0],
+                    h,
+                    w,
+                ]);
+            }
+            conv.forward(input)
+        };
+        Self {
+            stride,
+            heatmap: project(heatmap, features.clone()),
+            offsets: project(offsets, features),
+        }
+    }
+}
+
 /// Native spacing between neighboring heatmap cells in model-input pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "u8", into = "u8")]

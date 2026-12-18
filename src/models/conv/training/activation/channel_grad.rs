@@ -20,7 +20,7 @@ pub(super) fn backward(stats: &BatchStats, upstream: &Primitive) -> Option<[Prim
     let [batch, channels, height, width] = x.dims();
     let spatial = height.checked_mul(width)?;
     let samples = batch.checked_mul(spatial)?;
-    if samples < 1024 || channels < 4 || !x.device().supports_dtype(DType::F64) {
+    if samples < 32 || channels < 4 || !x.device().supports_dtype(DType::F64) {
         return None;
     }
 

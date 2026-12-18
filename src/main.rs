@@ -913,7 +913,7 @@ fn predict(args: PredictArgs) -> montgomery::Result<()> {
         DeviceSelection::Cpu => Predictor::with_options(&args.model, options),
         #[cfg(feature = "gpu")]
         DeviceSelection::Gpu => {
-            let (_, adapter) = montgomery::default_wgpu_device();
+            let adapter = Predictor::prepare_gpu(&args.model)?;
             eprintln!("GPU adapter: {adapter}");
             Predictor::with_gpu_options(&args.model, options)
         }

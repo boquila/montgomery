@@ -2,6 +2,24 @@
 
 use burn::tensor::Tensor;
 
+/// Scaled dot-product attention for YOLO's [batch, head, channel, token] views.
+fn attend(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32) -> Tensor<4> {
+    let scores = (q * scale).swap_dims(2, 3).matmul(k);
+    let probabilities = burn::tensor::activation::softmax(scores, 3);
+    // Let the GPU produce contiguous value channels for the following projection.
+    // The transposed result is a view, including when area attention rejoins strips.
+    #[cfg(feature = "gpu")]
+    if !v.device().is_autodiff()
+        && matches!(
+            v.device().as_dispatch(),
+            burn::backend::DispatchDevice::Cube(_)
+        )
+    {
+        return probabilities.matmul(v.swap_dims(2, 3)).swap_dims(2, 3);
+    }
+    v.matmul(probabilities.swap_dims(2, 3))
+}
+
 /// C2f and C3k2 keep both channel halves of the projection. Only the second half
 /// enters the chain, so the concatenation can retain the original projection directly.
 fn c2f_features<M>(
@@ -175,6 +193,35 @@ pub mod yolox;
 mod tests {
     use super::*;
     use burn::tensor::{Device, TensorData};
+
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_attention_matches_flex_for_area_and_spatial_heads() {
+        let gpu = crate::default_wgpu_device().0;
+        for (batch, value_channels) in [(4, 32), (1, 64)] {
+            let run = |device: &Device| {
+                let samples = |channels, prime: usize| {
+                    let shape = [batch, 49, 2, channels];
+                    let values = (0..shape.iter().product())
+                        .map(|i| (i * prime % 251) as f32 / 128. - 1.)
+                        .collect();
+                    Tensor::<4>::from_data(TensorData::new(values, shape), device)
+                        .permute([0, 2, 3, 1])
+                };
+                attend(
+                    samples(32, 13),
+                    samples(32, 19),
+                    samples(value_channels, 31),
+                    32_f32.sqrt().recip(),
+                )
+                .into_data()
+            };
+            run(&gpu).assert_approx_eq::<f32>(
+                &run(&Device::flex()),
+                burn::tensor::Tolerance::rel_abs(1e-4, 1e-4),
+            );
+        }
+    }
 
     #[test]
     fn c2f_keeps_split_feature_order_and_backward_paths() {

@@ -8,7 +8,6 @@ use std::{
 
 use burn::{
     module::Module,
-    optim::{SgdConfig, momentum::MomentumConfig},
     tensor::{Device, Element, Tensor, TensorData},
 };
 use burn_store::{ApplyError, ModuleSnapshot, PathFilter};
@@ -110,7 +109,6 @@ fn prepare_window<W: Send, P: Default + Clone + Send, T: Send, M: Send>(
         .try_fold(1usize, usize::checked_mul)
         .filter(|&len| len > 0)
         .ok_or("invalid batch image shape")?;
-    let chunk_size = indices.len().div_ceil(workers.len()).max(1);
     let mut buffers: Vec<_> = indices
         .chunks(batch_size)
         .map(|batch| {
@@ -121,39 +119,41 @@ fn prepare_window<W: Send, P: Default + Clone + Send, T: Send, M: Send>(
             Ok(vec![P::default(); len])
         })
         .collect::<Result<_, &'static str>>()?;
-    let mut slots: Vec<_> = buffers
-        .iter_mut()
-        .flat_map(|buffer| buffer.chunks_exact_mut(image_len))
+    // Resize and augmentation costs vary by image. Assign the next available
+    // slot to each free worker without changing the order or the seed key.
+    let mut results: Vec<_> = std::iter::repeat_with(|| None)
+        .take(indices.len())
         .collect();
-    let mut samples = std::thread::scope(|scope| {
+    let slots = buffers
+        .iter_mut()
+        .flat_map(|buffer| buffer.chunks_exact_mut(image_len));
+    let jobs = std::sync::Mutex::new(indices.iter().zip(slots).zip(&mut results).enumerate());
+    std::thread::scope(|scope| {
         let prepare = &prepare;
+        let jobs = &jobs;
         let handles: Vec<_> = workers
-            .zip(indices.chunks(chunk_size).zip(slots.chunks_mut(chunk_size)))
-            .enumerate()
-            .map(|(i, (mut worker, (chunk, slots)))| {
+            .map(|mut worker| {
                 scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .zip(slots)
-                        .enumerate()
-                        .map(|(j, (&index, slot))| {
-                            prepare(&mut worker, start + i * chunk_size + j, index, slot)
-                        })
-                        .collect::<Result<Vec<_>, _>>()
+                    loop {
+                        let Some((pos, ((&index, slot), result))) = jobs.lock().unwrap().next()
+                        else {
+                            break;
+                        };
+                        *result = Some(prepare(&mut worker, start + pos, index, slot));
+                    }
                 })
             })
             .collect();
-        let mut ordered = Vec::with_capacity(indices.len());
-        for handle in handles {
-            ordered.extend(
-                handle
-                    .join()
-                    .map_err(|_| "training data worker panicked")??,
-            );
+        for worker in handles {
+            worker.join().map_err(|_| "training data worker panicked")?;
         }
-        Ok::<_, Box<dyn Error + Send + Sync>>(ordered)
-    })?
-    .into_iter();
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })?;
+    let mut samples = results
+        .into_iter()
+        .map(|r| r.expect("worker finished"))
+        .collect::<crate::Result<Vec<_>>>()?
+        .into_iter();
     Ok(buffers
         .into_iter()
         .map(|pixels| {
@@ -325,7 +325,10 @@ impl<'a> ClassificationBatchSource<'a> {
         if self.next_sample >= self.order.len() {
             return Ok(());
         }
-        let sample_count = prefetch_sample_capacity(self.config.batch_size, self.config.prefetch);
+        let sample_count = prefetch_sample_capacity(
+            self.config.batch_size,
+            self.config.prefetch - self.queue_capacity(),
+        );
         let end = self
             .next_sample
             .saturating_add(sample_count)
@@ -396,6 +399,16 @@ impl EpochBatchSource<ClassificationBatch> for ClassificationBatchSource<'_> {
 
 impl PrepareBatch<ClassificationBatch> for ClassificationBatchSource<'_> {
     type Host = HostClassificationBatch;
+
+    fn queue_capacity(&self) -> usize {
+        // With enough images to occupy the workers, hand off each completed
+        // batch immediately. Small batches share a single parallel window.
+        if self.config.batch_size >= self.config.workers {
+            self.config.prefetch.saturating_sub(1)
+        } else {
+            0
+        }
+    }
 
     fn prepare(&mut self) -> Result<Option<Self::Host>, String> {
         if self.pending.is_empty() {
@@ -1006,7 +1019,7 @@ impl PrepareBatch<PackedSegmentationBatch> for SegmentationBatchSource<'_> {
 
 #[derive(Debug, Clone, Copy)]
 enum ReplacedProjection {
-    Classifier,
+    Classifier { seed: u64 },
     Detector,
     Yolox,
     Yolov3,
@@ -1016,7 +1029,7 @@ enum ReplacedProjection {
 impl ReplacedProjection {
     fn is_class_output(self, path: &str) -> bool {
         match self {
-            Self::Classifier => path.starts_with("head.linear."),
+            Self::Classifier { .. } => path.starts_with("head.linear."),
             Self::Yolox => path.starts_with("head.cls_preds."),
             Self::Yolov3 => {
                 path.starts_with("head.p4.cls_2.") || path.starts_with("head.p5.cls_2.")
@@ -1195,6 +1208,41 @@ fn remap_class_output(
     Ok(bridge::from_data(dst_data, fresh.name, fresh.param_id))
 }
 
+// A transferred classifier needs fresh columns for classes missing from the
+// checkpoint. Match Linear's Kaiming-uniform bound, using a per-class stream
+// so GPU kernel selection and changes to other classes cannot affect a column.
+fn initialize_classifier_projection(
+    fresh: &mut HashMap<String, burn_pack::Tensor>,
+    classes: &[String],
+    seed: u64,
+) -> crate::Result<()> {
+    use burn_store::bridge;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
+
+    let features = fresh
+        .get("head.linear.weight")
+        .and_then(|w| w.shape.first().copied())
+        .filter(|&n| n > 0)
+        .ok_or("missing classifier input width")?;
+    let bound = 1.0 / (features as f32).sqrt();
+    for (name, tensor) in fresh {
+        let mut data = bridge::to_data(tensor)?;
+        let values = data.as_mut_slice::<f32>()?;
+        for (index, class) in classes.iter().enumerate() {
+            let stage = format!("{name}:{class}");
+            let mut rng = ChaCha20Rng::from_seed(crate::training::data::loader::derived_seed(
+                seed, 0, &stage, 0, 0,
+            ));
+            for value in values.iter_mut().skip(index).step_by(classes.len()) {
+                *value = rng.random_range(-bound..bound);
+            }
+        }
+        *tensor = bridge::from_data(data, name.clone(), tensor.param_id);
+    }
+    Ok(())
+}
+
 fn transfer_pretrained<M: Module>(
     mut target: M,
     mut tensors: Vec<burn_pack::Tensor>,
@@ -1216,6 +1264,11 @@ fn transfer_pretrained<M: Module>(
         .collect();
     if fresh.is_empty() {
         return Err("pretrained model has no matching class projection tensors".into());
+    }
+    if let ReplacedProjection::Classifier { seed } = projection
+        && matches.len() < target_names.len()
+    {
+        initialize_classifier_projection(&mut fresh, target_names, seed)?;
     }
     for tensor in &mut tensors {
         if let Some(initial) = fresh.remove(&tensor.name) {
@@ -1654,7 +1707,7 @@ fn train_inner(
                 |nc| $config.init_with_classes(nc, &device),
                 class_names,
                 pretrained,
-                ReplacedProjection::Classifier,
+                ReplacedProjection::Classifier { seed: config.seed },
             )?;
             run_task(
                 model,
@@ -2065,69 +2118,28 @@ where
     let gradient_clip = trainer.config.gradient_clip as f32;
     let momentum = trainer.config.momentum;
     let weight_decay = trainer.config.weight_decay as f32;
-    match trainer.config.optimizer {
-        OptimizerKind::AdamW => {
-            let optimizer = (
-                crate::training::optimizer::training_adamw(weight_decay, gradient_clip),
-                false,
-            );
-            if options.probe_only {
-                probe_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    optimizer,
-                )
-            } else {
-                run_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    validator,
-                    optimizer,
-                )
-            }
-        }
-        OptimizerKind::Sgd => {
-            let optimizer = (
-                SgdConfig::new()
-                    .with_momentum(Some(
-                        MomentumConfig::new()
-                            .with_momentum(momentum)
-                            .with_dampening(0.0)
-                            .with_nesterov(true),
-                    ))
-                    .with_gradient_clipping(Some(
-                        burn::grad_clipping::GradientClippingConfig::Norm(gradient_clip),
-                    ))
-                    .init(),
-                true,
-            );
-            if options.probe_only {
-                probe_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    optimizer,
-                )
-            } else {
-                run_task_with_optimizer(
-                    model,
-                    trainer,
-                    batches,
-                    rebuild_batches,
-                    options,
-                    validator,
-                    optimizer,
-                )
-            }
-        }
+    let optimizer = match trainer.config.optimizer {
+        OptimizerKind::AdamW => (
+            crate::training::optimizer::training_adamw(weight_decay, gradient_clip),
+            false,
+        ),
+        OptimizerKind::Sgd => (
+            crate::training::optimizer::training_sgd(momentum, gradient_clip),
+            true,
+        ),
+    };
+    if options.probe_only {
+        probe_task_with_optimizer(model, trainer, batches, rebuild_batches, options, optimizer)
+    } else {
+        run_task_with_optimizer(
+            model,
+            trainer,
+            batches,
+            rebuild_batches,
+            options,
+            validator,
+            optimizer,
+        )
     }
 }
 
@@ -2149,6 +2161,7 @@ where
     let mut ema_model = crate::training::ema::init_model(&model);
     let mut ema_state = crate::training::ema::EmaState::new(0.9999)?;
     ema_state.updates = trainer.state.ema_updates;
+    let total_steps = trainer.scheduler.total_steps;
     if let Some(path) = options.resume {
         model = model.load_record(decode_record(
             std::fs::read(path.join("model.bin"))?,
@@ -2182,6 +2195,7 @@ where
                             current,
                             &mut ema_state,
                             &frozen,
+                            total_steps,
                         )?;
                         Ok(())
                     },
@@ -2219,6 +2233,7 @@ where
     let mut ema_model = crate::training::ema::init_model(&model);
     let mut ema_state = crate::training::ema::EmaState::new(0.9999)?;
     ema_state.updates = trainer.state.ema_updates;
+    let total_steps = trainer.scheduler.total_steps;
     if let Some(path) = options.resume {
         let model_bytes = std::fs::read(path.join("model.bin"))?;
         let optimizer_bytes = std::fs::read(path.join("optimizer.bin"))?;
@@ -2268,6 +2283,7 @@ where
                         current,
                         &mut ema_state,
                         &frozen,
+                        total_steps,
                     )?;
                     Ok(())
                 },
@@ -3645,49 +3661,66 @@ mod tests {
         let mut store =
             BurnpackStore::from_bytes(None).with_to_adapter(HalfPrecisionAdapter::new());
         source.save_into(&mut store).unwrap();
-        let build = |count| {
-            let mut model = transfer_model(count, &device);
-            model.head.linear.weight = Param::from_tensor(Tensor::full([3, count], -1., &device));
-            model.head.linear.bias = Some(Param::from_tensor(Tensor::full([count], -2., &device)));
-            model
-        };
-
-        let cases: &[(&[&str], &[f32], &[f32])] = &[
-            (&["dog", "cat"], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
-            (&["  DoG", "CAT "], &[2., 1., 4., 3., 6., 5.], &[8., 7.]),
-            (
-                &["owl", "dog", "bee"],
-                &[-1., 2., -1., -1., 4., -1., -1., 6., -1.],
-                &[-2., 8., -2.],
-            ),
-            (&["owl", "bee"], &[-1.; 6], &[-2.; 2]),
-        ];
-        for &(names, weights, biases) in cases {
+        let build = |count| transfer_model(count, &device);
+        let transfer = |names: &[&str], seed| {
             let names: Vec<_> = names.iter().map(|name| String::from(*name)).collect();
-            let transferred = initialize_training_model(
+            initialize_training_model(
                 build,
                 &names,
                 Some((
                     BurnpackStore::from_bytes(Some(store.get_bytes().unwrap())),
                     source_names.to_vec(),
                 )),
-                ReplacedProjection::Classifier,
+                ReplacedProjection::Classifier { seed },
             )
-            .unwrap();
-            let linear = transferred.head.linear;
-            assert_eq!(
-                linear.weight.val().into_data().as_slice::<f32>().unwrap(),
-                weights
-            );
-            assert_eq!(
+            .unwrap()
+        };
+        let projection = |module: &TransferModel| {
+            let linear = &module.head.linear;
+            (
+                linear
+                    .weight
+                    .val()
+                    .into_data()
+                    .try_into_vec::<f32>()
+                    .unwrap(),
                 linear
                     .bias
+                    .as_ref()
                     .unwrap()
                     .val()
                     .into_data()
-                    .as_slice::<f32>()
+                    .try_into_vec::<f32>()
                     .unwrap(),
-                biases
+            )
+        };
+        let fresh = projection(&transfer(&["owl", "fox", "bee"], 42));
+        assert_eq!(fresh, projection(&transfer(&["owl", "fox", "bee"], 42)));
+        assert_ne!(fresh, projection(&transfer(&["owl", "fox", "bee"], 43)));
+        assert!(
+            fresh
+                .0
+                .iter()
+                .chain(&fresh.1)
+                .all(|x| x.abs() <= 1.0 / 3.0f32.sqrt())
+        );
+        let reordered = projection(&transfer(&["bee", "owl"], 42));
+        for row in 0..3 {
+            assert_eq!(reordered.0[2 * row], fresh.0[3 * row + 2]);
+            assert_eq!(reordered.0[2 * row + 1], fresh.0[3 * row]);
+        }
+        assert_eq!(reordered.1, [fresh.1[2], fresh.1[0]]);
+        let mut partial = fresh;
+        for i in 0..3 {
+            partial.0[3 * i + 1] = 2.0 * (i + 1) as f32;
+        }
+        partial.1[1] = 8.;
+        assert_eq!(projection(&transfer(&["owl", "dog", "bee"], 42)), partial);
+        for names in [["dog", "cat"], ["  DoG", "CAT "]] {
+            let transferred = transfer(&names, 42);
+            assert_eq!(
+                projection(&transferred),
+                (vec![2., 1., 4., 3., 6., 5.], vec![8., 7.])
             );
             assert_eq!(
                 transferred.body.weight.val().into_data(),

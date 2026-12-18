@@ -1,6 +1,6 @@
 use burn::{
     module::{Module, Param},
-    tensor::{Device, Tensor, activation::softmax},
+    tensor::{Device, Tensor},
 };
 
 pub use crate::models::conv::{Conv, ConvConfig};
@@ -273,9 +273,7 @@ impl AAttn {
             0..tokens_eff,
         ]);
 
-        let attn = (q * self.scale).swap_dims(2, 3).matmul(k);
-        let attn = softmax(attn, 3);
-        let mut x = v.clone().matmul(attn.swap_dims(2, 3)).permute([0, 3, 1, 2]);
+        let mut x = crate::models::attend(q, k, v.clone(), self.scale).permute([0, 3, 1, 2]);
         let mut v = v.permute([0, 3, 1, 2]);
 
         if self.area > 1 {

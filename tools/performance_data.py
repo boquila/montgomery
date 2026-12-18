@@ -43,7 +43,8 @@ def latency(trial):
 
 
 def larger_training_rows(scaling):
-    """Summarize the featured builds for both the training table and charts."""
+    """Summarize the three-epoch comparison independently of the 12-epoch study."""
+    scaling = scaling.get("paired_training", scaling)
     series = scaling.get("featured_training_series")
     for workload in scaling["featured_workloads"]:
         row = dict(workload)
@@ -58,9 +59,14 @@ def larger_training_rows(scaling):
             if not timing:
                 raise ValueError(f"missing timing trials for {framework} {row['model']} at batch {row['batch']}")
             metrics = {name: statistics.median(t[name] for t in timing) for name in ("warm_epoch_seconds", "wall_seconds")}
+            rates = [row["training_images"] / t["warm_epoch_seconds"] for t in timing]
+            metrics["throughput_range"] = min(rates), max(rates)
             metrics["timing_runs"] = len(timing)
             for name, field in (("ram", "peak_rss_bytes"), ("vram", "peak_dedicated_vram_bytes")):
                 peaks = [t[field] for t in trials if t.get(field) is not None]
+                if name == "vram" and not peaks and scaling.get("vram_unavailable"):
+                    metrics[name] = None
+                    continue
                 if not peaks or not all(peak > 0 for peak in peaks):
                     raise ValueError(f"missing or invalid {field} for {framework} {row['model']}")
                 metrics[name] = statistics.median(peaks) / 2**30
@@ -100,6 +106,9 @@ def plot_rows(data):
     gpu = scaling["hardware"]["gpu"]
     for trial in scaling["training_trials"]:
         yield dict(trial, gpu=trial.get("gpu", gpu), operation="training", measurement=trial.get("measurement", "timing"))
+    if paired := scaling.get("paired_training"):
+        for trial in paired["training_trials"]:
+            yield dict(trial, gpu=paired["hardware"]["gpu"], operation="training", measurement="timing")
     if fine := scaling.get("fine_tuning"):
         for trial in fine["trials"]:
             yield dict(trial, gpu=gpu, operation="training", measurement="fine-tuning")

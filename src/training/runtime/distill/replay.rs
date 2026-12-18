@@ -51,20 +51,9 @@ pub(super) fn run(
             1e-5 * root,
         );
     };
-    // Warm-up gradients are genuine steps too. Work on a private copy so a failed
-    // recording always falls back to the original noise and a fresh Adam state.
-    let mut done = 0;
-    let warmup = |grad: &BurnTensor<4>| {
-        if let Some(g) = resolve(grad.clone())?
-            && g.required_address_type() == AddressType::U32
-            && !g.meta.is_tiled()
-        {
-            done += 1;
-            update(done, &g);
-        }
-        Ok(())
-    };
-    let Some((graph, output)) = capture(&device, || gradient(pixels.clone()), warmup)? else {
+    // Only replays produce gradients. Planning and recording must not
+    // advance the optimizer or touch its moments.
+    let Some((graph, output)) = capture(&device, || gradient(pixels.clone())) else {
         return Ok(None);
     };
     let Some(g) = resolve(output)? else {
@@ -73,7 +62,7 @@ pub(super) fn run(
     if g.required_address_type() != AddressType::U32 || g.meta.is_tiled() {
         return Ok(None);
     }
-    for step in done + 1..=steps {
+    for step in 1..=steps {
         // SAFETY: all inputs, the gradient and model parameters stay alive through sync.
         // CubeCL pins intermediate pages. The private stream orders all reads and writes.
         unsafe { Dispatch::graph_replay(device.as_dispatch(), &graph) }?;

@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep local release builds fast. Distribution builds pay for maximum optimization here only.
+  # Distribution builds use full LTO instead of the local release profile's thin LTO.
   CARGO_PROFILE_RELEASE_LTO: fat
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
   CARGO_PROFILE_RELEASE_STRIP: symbols

@@ -107,11 +107,7 @@ macro_rules! point_model {
                 for (stage, skip) in self.refinement.iter().zip(skips.into_iter().rev()) {
                     hidden = stage.forward(hidden, skip);
                 }
-                PointOutput {
-                    stride: self.stride,
-                    heatmap: self.heatmap.forward(hidden.clone()),
-                    offsets: self.offsets.forward(hidden),
-                }
+                PointOutput::project(self.stride, &self.heatmap, &self.offsets, hidden)
             }
 
             #[cfg(feature = "pretrained")]

@@ -1,0 +1,593 @@
+{
+  "schema": 1,
+  "release": true,
+  "version": "0.2.1",
+  "platform": "windows/x86_64",
+  "rows": [
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolox-nano",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolox-nano",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 416,
+          "dataset": "e273af09315ad779d7fc27b88b89b3efdf770e57e0a1866cce3dbce5be5eac8c",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            2616.9774,
+            441.0491,
+            434.5841999999999,
+            429.5725000000001,
+            429.3717,
+            425.3552,
+            426.473
+          ],
+          "losses": [
+            138.87364,
+            96.453384,
+            135.6533,
+            101.85286,
+            88.51528,
+            51.748863,
+            65.17737
+          ]
+        }
+      },
+      "images_per_second": 149.0550029263689,
+      "change_percent": 35.188439293973
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolov8-n",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolov8-n",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "e273af09315ad779d7fc27b88b89b3efdf770e57e0a1866cce3dbce5be5eac8c",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1446.2493000000002,
+            361.2912,
+            351.35470000000004,
+            352.28549999999996,
+            354.4008,
+            353.6726,
+            353.6569
+          ],
+          "losses": [
+            558.3396,
+            436.49417,
+            359.50082,
+            318.46457,
+            258.85794,
+            246.75058,
+            248.61107
+          ]
+        }
+      },
+      "images_per_second": 180.96635467878613,
+      "change_percent": 1.255680293527439
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolov10-n",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolov10-n",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "e273af09315ad779d7fc27b88b89b3efdf770e57e0a1866cce3dbce5be5eac8c",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1816.4126,
+            523.2666,
+            517.113,
+            516.64,
+            513.3145,
+            514.8078,
+            513.7918999999999
+          ],
+          "losses": [
+            1286.5106,
+            1273.3872,
+            1176.6133,
+            1074.4844,
+            1180.0916,
+            1227.2281,
+            1297.089
+          ]
+        }
+      },
+      "images_per_second": 124.31824071041656,
+      "change_percent": 14.491078029509241
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo11-n",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo11-n",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "e273af09315ad779d7fc27b88b89b3efdf770e57e0a1866cce3dbce5be5eac8c",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1186.6059,
+            430.4253,
+            423.7481,
+            423.3001,
+            423.2678,
+            426.8849,
+            411.2213
+          ],
+          "losses": [
+            552.619,
+            378.73953,
+            304.6957,
+            247.05669,
+            230.18567,
+            202.60806,
+            211.13647
+          ]
+        }
+      },
+      "images_per_second": 151.1929716057237,
+      "change_percent": 8.419275119471969
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo12-n",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo12-n",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "e273af09315ad779d7fc27b88b89b3efdf770e57e0a1866cce3dbce5be5eac8c",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1738.8371,
+            717.9987,
+            724.4817,
+            724.3349999999999,
+            723.6856,
+            715.9305,
+            721.6080000000001
+          ],
+          "losses": [
+            633.2596,
+            478.5964,
+            346.88126,
+            283.06506,
+            254.07506,
+            244.38992,
+            233.39722
+          ]
+        }
+      },
+      "images_per_second": 88.43619383887146,
+      "change_percent": 3.2296621626850093
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo26-n",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo26-n",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "e273af09315ad779d7fc27b88b89b3efdf770e57e0a1866cce3dbce5be5eac8c",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1641.0133999999998,
+            603.6956,
+            605.7882,
+            611.1884,
+            601.6885,
+            606.4235,
+            601.4765
+          ],
+          "losses": [
+            10923.442,
+            6864.578,
+            4336.878,
+            2462.659,
+            2606.2627,
+            2460.8335,
+            2445.2542
+          ]
+        }
+      },
+      "images_per_second": 105.64748537525162,
+      "change_percent": 16.283628502503028
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolov8-n-seg",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolov8-n-seg",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "96304800d0c8bd4dd4817d23388ced3755bb30dceea0975b1ac9946f7e4f1cf2",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1649.1660000000002,
+            466.0229,
+            473.9938,
+            472.0002,
+            469.3251,
+            468.2969,
+            467.9949
+          ],
+          "losses": [
+            534.257,
+            374.81567,
+            333.91577,
+            292.23523,
+            268.35532,
+            239.94781,
+            235.09007
+          ]
+        }
+      },
+      "images_per_second": 136.36602858018887,
+      "change_percent": 7.332124363261184
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo11-n-seg",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo11-n-seg",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "96304800d0c8bd4dd4817d23388ced3755bb30dceea0975b1ac9946f7e4f1cf2",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1854.6919,
+            504.6527,
+            505.8183000000001,
+            505.0656,
+            503.496,
+            502.6903,
+            517.0061000000001
+          ],
+          "losses": [
+            546.871,
+            364.89233,
+            278.6563,
+            240.25117,
+            226.9248,
+            206.87448,
+            203.37111
+          ]
+        }
+      },
+      "images_per_second": 126.71621270583464,
+      "change_percent": 12.015350085216635
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo26-n-seg",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo26-n-seg",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "96304800d0c8bd4dd4817d23388ced3755bb30dceea0975b1ac9946f7e4f1cf2",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            2590.6153,
+            835.2796999999999,
+            818.2705,
+            835.5725000000001,
+            824.3409,
+            817.6193000000001,
+            819.8594
+          ],
+          "losses": [
+            10659.764,
+            6739.642,
+            4356.269,
+            3238.574,
+            2973.8118,
+            2737.8508,
+            2365.5173
+          ]
+        }
+      },
+      "images_per_second": 78.06216529321978,
+      "change_percent": 16.569133683165663
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolov8-n-cls",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolov8-n-cls",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 224,
+          "dataset": "d6939b493ee724473da73b41bec95bd42d9a4418e272415affb37aa6d710ad62",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            2061.8087,
+            115.0905,
+            110.9428,
+            109.5733,
+            107.1411,
+            112.7664,
+            106.9775
+          ],
+          "losses": [
+            0.6854987,
+            0.62819076,
+            0.67256767,
+            0.5050689,
+            0.5222041,
+            0.60117555,
+            0.62072724
+          ]
+        }
+      },
+      "images_per_second": 584.083896350662,
+      "change_percent": 11.643164895097618
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo11-n-cls",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo11-n-cls",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 224,
+          "dataset": "d6939b493ee724473da73b41bec95bd42d9a4418e272415affb37aa6d710ad62",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            1443.9322,
+            154.2725,
+            148.64649999999995,
+            152.9225,
+            153.7316,
+            154.1831,
+            149.8991
+          ],
+          "losses": [
+            0.7984013,
+            0.733095,
+            0.8061564,
+            0.6608196,
+            0.599712,
+            0.6290225,
+            0.5945436
+          ]
+        }
+      },
+      "images_per_second": 418.512645294185,
+      "change_percent": 28.99161339894391
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo26-n-cls",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo26-n-cls",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 224,
+          "dataset": "d6939b493ee724473da73b41bec95bd42d9a4418e272415affb37aa6d710ad62",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            400.372,
+            154.8849,
+            150.8892,
+            152.2054,
+            154.1181,
+            151.0371,
+            149.4311
+          ],
+          "losses": [
+            0.7464656,
+            0.6726195,
+            0.5187372,
+            0.69065845,
+            0.61744505,
+            0.5093772,
+            0.58670574
+          ]
+        }
+      },
+      "images_per_second": 423.7369493985252,
+      "change_percent": 30.100154200524223
+    },
+    {
+      "case": {
+        "mode": "train",
+        "model": "yolo26n-point",
+        "weights": null,
+        "device": "gpu",
+        "batch": 4,
+        "warmup": 2,
+        "runs": 5,
+        "data": null,
+        "imgsz": null,
+        "steps": 16,
+        "workers": 4
+      },
+      "weights_sha256": null,
+      "measurement": {
+        "train": {
+          "model": "yolo26n-point",
+          "adapter": "NVIDIA GeForce RTX 5080 (spirv_4318_11266)",
+          "input_size_px": 640,
+          "dataset": "d85e10294d1c6a87e912545b48ba77a423fcb8c4fdee3adc358b8734efae0875",
+          "images_per_epoch": 64,
+          "epoch_ms": [
+            832.8820999999999,
+            341.0464,
+            343.9187,
+            344.5045,
+            344.5392,
+            342.818,
+            340.3463
+          ],
+          "losses": [
+            16.71793,
+            5.7243857,
+            4.3681893,
+            3.8237839,
+            3.5347905,
+            3.2880049,
+            3.0301409
+          ]
+        }
+      },
+      "images_per_second": 186.09049173540143,
+      "change_percent": 3.4014724991691505
+    }
+  ]
+}
