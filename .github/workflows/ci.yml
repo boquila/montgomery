@@ -136,6 +136,8 @@ jobs:
       # Avoid llvmpipe worker contention on the runner's shared CPUs.
       LP_NUM_THREADS: "1"
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+      # Run this test in a separate process on SwiftShader. Mesa stalls here on hosted runners.
+      TILED_TEST: models::conv::tests::wgpu_tiled_predictions_match_convolution_and_its_gradients
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -154,16 +156,19 @@ jobs:
       - name: Build WGPU tests and training CLI
         run: cargo test --locked --release --features training --lib --test dataset_cli --no-run
 
-      - name: WGPU training and inference parity
-        run: cargo test --locked --release --features training --lib wgpu_ -- --ignored --test-threads 1
+      - name: Tiled prediction gradients and training step on SwiftShader
+        env:
+          VK_DRIVER_FILES: /opt/google/chrome/vk_swiftshader_icd.json
+        run: |
+          printf '[Processor]\nThreadCount=2\n' > SwiftShader.ini
+          cargo test --locked --release --features training --lib -- --ignored --test-threads 1 --exact \
+            "$TILED_TEST" training::capability::wgpu_autodiff_capability
+
+      - name: WGPU training and inference parity on Mesa
+        run: cargo test --locked --release --features training --lib wgpu_ -- --ignored --test-threads 1 --skip "$TILED_TEST"
 
       - name: Train and reload exported artifacts
         run: cargo test --locked --release --features training --test dataset_cli -- --ignored --test-threads 1
-
-      - name: Check a training step on SwiftShader
-        run: cargo test --locked --release --features training --lib wgpu_autodiff_capability -- --ignored
-        env:
-          VK_DRIVER_FILES: /opt/google/chrome/vk_swiftshader_icd.json
 
       - name: Repeat artifact checks on SwiftShader
         if: github.event_name == 'workflow_dispatch'
