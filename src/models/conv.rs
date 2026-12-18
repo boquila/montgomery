@@ -696,32 +696,45 @@ mod tests {
     #[cfg(feature = "training")]
     fn check_tiled_predictions(device: Device, h: usize, w: usize, outputs: usize) {
         use burn::{module::Param, tensor::TensorData};
-        let device = device.autodiff();
-        // Binary fractions keep the products and sums exact across reduction orders.
-        let data = |shape: [usize; 4]| {
-            let samples = (0..shape.iter().product())
-                .map(|i: usize| (i % 17) as f32 / 16. - 0.5)
-                .collect();
-            Tensor::<4>::from_data(TensorData::new(samples, shape), &device)
+        let evaluate = |device: Device, tiled: bool| {
+            let device = device.autodiff();
+            // Binary fractions keep the products and sums exact across reduction orders.
+            let data = |shape: [usize; 4]| {
+                let samples = (0..shape.iter().product())
+                    .map(|i: usize| (i % 17) as f32 / 16. - 0.5)
+                    .collect();
+                Tensor::<4>::from_data(TensorData::new(samples, shape), &device)
+            };
+            let mut conv = Conv2dConfig::new([16, outputs], [1, 1]).init(&device);
+            conv.weight = Param::from_tensor(data([outputs, 16, 1, 1]));
+            conv.bias = Some(Param::from_tensor(Tensor::zeros([outputs], &device)));
+            let x = data([2, 16, h, w]).require_grad();
+            let dy = data([2, outputs, h, w]).flatten(2, 3);
+            let y = if tiled {
+                pointwise_predictions(&conv, x.clone())
+            } else {
+                conv.forward(x.clone()).flatten(2, 3)
+            };
+            let output = y.to_data();
+            let grads = (y * dy).sum().backward();
+            [
+                output,
+                x.grad(&grads).unwrap().into_data(),
+                conv.weight.val().grad(&grads).unwrap().into_data(),
+                conv.bias.unwrap().val().grad(&grads).unwrap().into_data(),
+            ]
         };
-        let mut conv = Conv2dConfig::new([16, outputs], [1, 1]).init(&device);
-        conv.weight = Param::from_tensor(data([outputs, 16, 1, 1]));
-        conv.bias = Some(Param::from_tensor(Tensor::zeros([outputs], &device)));
-        let x = data([2, 16, h, w]).require_grad();
-        let dy = data([2, outputs, h, w]).flatten(2, 3);
-        let expected = conv.forward(x.clone()).flatten(2, 3);
-        let actual = pointwise_predictions(&conv, x.clone());
-        assert_eq!(
-            expected.clone().inner().into_data(),
-            actual.clone().inner().into_data()
-        );
-        let reference = (expected * dy.clone()).sum().backward();
-        let grads = (actual * dy).sum().backward();
-        for tensor in [x, conv.weight.val()] {
+        // Keep the reference independent of WGPU's native convolution backward kernels.
+        let reference = evaluate(Device::flex(), false);
+        let result = evaluate(device, true);
+        for ((actual, expected), name) in result.into_iter().zip(reference).zip([
+            "output",
+            "input gradient",
+            "weight gradient",
+            "bias gradient",
+        ]) {
             // A single multiplication can produce -0 where a convolution
             // accumulates into +0. Compare values exactly, including all nonzeros.
-            let actual = tensor.grad(&grads).unwrap().into_data();
-            let expected = tensor.grad(&reference).unwrap().into_data();
             assert_eq!(actual.shape(), expected.shape());
             for (index, (a, b)) in actual
                 .as_slice::<f32>()
@@ -730,14 +743,9 @@ mod tests {
                 .zip(expected.as_slice::<f32>().unwrap())
                 .enumerate()
             {
-                assert_eq!(a, b, "{outputs} outputs, gradient element {index}");
+                assert_eq!(a, b, "{outputs} outputs, {name} element {index}");
             }
         }
-        let bias = conv.bias.unwrap().val();
-        assert_eq!(
-            bias.grad(&grads).unwrap().into_data(),
-            bias.grad(&reference).unwrap().into_data()
-        );
     }
 
     #[cfg(feature = "training")]

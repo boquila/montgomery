@@ -441,11 +441,14 @@ mod tests {
     #[test]
     #[ignore = "requires a WGPU device"]
     fn wgpu_training_convolution_matches_native_output_and_gradients() {
+        use burn::{module::Param, tensor::Device};
+
         let device = crate::default_wgpu_device().0;
         if !super::super::dense_conv::supported(&Tensor::zeros([1; 4], &device)) {
             return;
         }
         let device = device.autodiff();
+        let cpu = Device::flex().autodiff();
         for (inputs, outputs, kernel, groups, stride, height, width) in [
             (3, 16, 3, 1, 2, 35, 63),
             (16, 32, 1, 1, 1, 24, 32),
@@ -464,38 +467,52 @@ mod tests {
             (40, 40, 3, 40, 2, 65, 63),
         ] {
             let pad = kernel / 2;
-            let conv = Conv2dConfig::new([inputs, outputs], [kernel; 2])
+            let config = Conv2dConfig::new([inputs, outputs], [kernel; 2])
                 .with_groups(groups)
                 .with_stride([stride; 2])
                 .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
-                .with_bias(false)
-                .init(&device);
-            let samples = |shape: [usize; 4]| {
+                .with_bias(false);
+            let conv = config.init(&device);
+            let samples = |shape: [usize; 4], device: &Device| {
                 let values = (0..shape.iter().product())
                     .map(|i: usize| (i.wrapping_mul(37) % 251) as f32 / 128. - 1.)
                     .collect();
-                Tensor::<4>::from_data(TensorData::new(values, shape), &device)
+                Tensor::<4>::from_data(TensorData::new(values, shape), device)
             };
-            let input = samples([2, height, width, inputs])
-                .permute([0, 3, 1, 2])
-                .require_grad();
-            let reference = conv.forward(input.clone());
+            let make_input = |device| {
+                samples([2, height, width, inputs], device)
+                    .permute([0, 3, 1, 2])
+                    .require_grad()
+            };
+            let input = make_input(&device);
             let output = forward(&conv, &input).unwrap();
-            let upstream = samples(reference.dims());
-            let grads = (output.clone() * upstream.clone()).sum().backward();
-            let native_grads = (reference.clone() * upstream).sum().backward();
-            let weight = conv.weight.val();
+            let grads = (output.clone() * samples(output.dims(), &device))
+                .sum()
+                .backward();
+
+            // Use the same weights on Flex so the reference has independent backward kernels.
+            let mut native = config.init(&cpu);
+            native.weight =
+                Param::from_tensor(Tensor::from_data(conv.weight.val().to_data(), &cpu));
+            let native_input = make_input(&cpu);
+            let reference = native.forward(native_input.clone());
+            assert_eq!(output.dims(), reference.dims());
+            let native_grads = (reference.clone() * samples(reference.dims(), &cpu))
+                .sum()
+                .backward();
             for (actual, expected) in [
                 (output.inner(), reference.inner()),
                 (
                     input.grad(&grads).unwrap(),
-                    input.grad(&native_grads).unwrap(),
+                    native_input.grad(&native_grads).unwrap(),
                 ),
                 (
-                    weight.grad(&grads).unwrap(),
-                    weight.grad(&native_grads).unwrap(),
+                    conv.weight.val().grad(&grads).unwrap(),
+                    native.weight.val().grad(&native_grads).unwrap(),
                 ),
             ] {
+                assert_eq!(actual.dims(), expected.dims());
+                let actual = Tensor::<4>::from_data(actual.into_data(), &expected.device());
                 let error = (actual - expected.clone()).abs().max().into_scalar::<f32>();
                 let scale = expected.abs().max().into_scalar::<f32>();
                 assert!(
