@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
