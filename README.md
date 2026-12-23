@@ -144,9 +144,9 @@ See the [ONNX setup guide](tools/onnx/README.md).
 
 ## Develop
 
-Use stable Rust for development. Cargo fetches pinned Git revisions of Burn, CubeCL and
-CubeK on the first build. See the [Burn upgrade benchmarks](docs/burn-upgrade.md) for
-the revisions, performance measurements and validation results.
+Use stable Rust for development. Cargo fetches Burn 0.23.0-pre.4, CubeCL 0.12.0-pre.4
+and CubeK 0.4.0-pre.4 from crates.io. The [Burn upgrade benchmarks](docs/burn-upgrade.md)
+cover the earlier Git revisions.
 
 ```console
 git clone https://github.com/boquila/montgomery.git

@@ -269,7 +269,7 @@ Warm training throughput in images/s shows the effect of the upgrade and the sub
 | Detection | 222.9 | 206.0 | 194.0 | 226.1 |
 | Instance segmentation | 118.5 | 94.6 | 81.3 | 120.9 |
 
-The published pre.3 stack (Burn 0.23.0-pre.3, CubeCL 0.12.0-pre.3 and CubeK 0.4.0-pre.3) failed the WGPU distillation replay test. Its reduction counters required a host write during graph capture. The pinned revision includes [Burn’s GPU initialization fix](https://github.com/tracel-ai/burn/pull/6840). The Git revisions carry the same pre.3 version strings. Fresh builds need Git access to fetch them, and publishing to crates.io requires replacing those pins with published versions. The new graph planner does not execute optimizer steps. Montgomery now replays every requested update, with a GPU test comparing the result to eager execution.
+The published pre.3 stack (Burn 0.23.0-pre.3, CubeCL 0.12.0-pre.3 and CubeK 0.4.0-pre.3) failed the WGPU distillation replay test. Its reduction counters required a host write during graph capture. The Git revisions measured here carry the same pre.3 version strings and include [Burn’s GPU initialization fix](https://github.com/tracel-ai/burn/pull/6840). [Burn 0.23.0-pre.4](https://github.com/tracel-ai/burn/releases/tag/v0.23.0-pre.4) also includes the fix, so Montgomery can use the published crates again. The new graph planner does not execute optimizer steps. Montgomery now replays every requested update, with a GPU test comparing the result to eager execution.
 
 Separate synchronized profiles showed the detector’s second-epoch forward pass growing from 3.48 to 4.33 s and the segmenter’s backward pass growing from 2.57 to 4.10 s. The profiles guided changes to the shared training code.
 
