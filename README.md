@@ -148,6 +148,10 @@ Use stable Rust for development. Cargo fetches Burn 0.23.0-pre.4, CubeCL 0.12.0-
 and CubeK 0.4.0-pre.4 from crates.io. The [Burn upgrade benchmarks](docs/burn-upgrade.md)
 cover the earlier Git revisions.
 
+When running from this checkout, [Burn.toml](Burn.toml) skips CubeCL's hardware
+throughput probes to shorten first use. Kernel autotuning stays enabled. Set
+`CUBECL_THROUGHPUT_PROBE=true` to run the probes on a new device.
+
 ```console
 git clone https://github.com/boquila/montgomery.git
 cd montgomery

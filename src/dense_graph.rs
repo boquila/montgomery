@@ -370,6 +370,9 @@ impl Cache {
             record().or_else(record)
         });
         if let Some((graph, output)) = captured {
+            // Return unused setup pages before checking the graph budget. Keeping
+            // them until CubeCL's periodic sweep can stall a later prediction.
+            device.memory_cleanup();
             // SAFETY: the private stream owns the input, grid and output. The cache
             // keeps them alive with the graph and the session retains its weights.
             if !runtime.over_budget()

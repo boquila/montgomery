@@ -53,8 +53,8 @@ Python/PyTorch is conversion- and development-time only; normal inference is Rus
 
 ## Verification
 
-CI runs the full set when a pull request changes `src/**`, `Cargo.toml`, or `Cargo.lock`
-at the repository root. Keep local checks light.
+CI runs the full set when a pull request changes `src/**` or any of the root files
+`Cargo.toml`, `Cargo.lock`, and `Burn.toml`. Keep local checks light.
 Don't run the whole CI matrix locally unless the user asks. Before handing off a change, run:
 
 ```console
