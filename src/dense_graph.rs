@@ -360,12 +360,9 @@ impl Cache {
         {
             return Ok(forward(input));
         }
-        // Prime kernels and any host-uploaded decode grid once. Record while this
-        // shape is being initialized, so its next prediction can replay directly.
-        // The eager output remains live and is the one returned for the first image.
+        // Planning compiles the kernels and initializes the decode grid. Recording
+        // does not execute them, so replay once on the original canvas.
         let mut grid = GraphGrid::default();
-        let first = grid.bind(|| forward(input.clone()));
-        device.sync()?;
         let captured = grid.bind(|| {
             let record = || capture(device, || forward(input.clone()));
             // The first capture can encounter one-time setup on the device.
@@ -373,24 +370,26 @@ impl Cache {
             record().or_else(record)
         });
         if let Some((graph, output)) = captured {
-            if !runtime.over_budget() {
+            // SAFETY: the private stream owns the input, grid and output. The cache
+            // keeps them alive with the graph and the session retains its weights.
+            if !runtime.over_budget()
+                && unsafe { Dispatch::graph_replay(device.as_dispatch(), &graph) }.is_ok()
+            {
                 self.entries.push_back(Entry {
                     graph,
                     canvas,
-                    output: Box::new(output),
+                    output: Box::new(output.clone()),
                     _grid: grid,
                     key,
                     last_used: self.calls,
                 });
-            } else {
-                drop(graph);
-                drop(output);
-                self.back_off(key, self.calls.saturating_add(HISTORY as u64));
+                return Ok(output);
             }
+            self.back_off(key, self.calls.saturating_add(HISTORY as u64));
         } else {
             self.back_off(key, u64::MAX);
         }
-        Ok(first)
+        Ok(forward(input))
     }
 }
 
