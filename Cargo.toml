@@ -8,6 +8,16 @@ repository = "https://github.com/boquila/montgomery"
 readme = "README.md"
 keywords = ["computer-vision", "yolo", "burn", "inference", "training"]
 categories = ["computer-vision", "science"]
+# Keep the Rust examples and test input. GitHub releases bundle the ONNX bridge separately.
+exclude = [
+    "/.github/",
+    "/AGENTS.md",
+    "/tools/**",
+    "!/tools/*.rs",
+    "/docs/**",
+    "!/docs/dog_bike_man.jpg",
+    "*.py",
+]
 
 [features]
 default = ["pretrained", "onnx"]

@@ -52,6 +52,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Keep Python out of the crates.io package
+        run: |
+          files=$(cargo package --locked --list)
+          if grep -Ei '\.py[ciw]?$|(^|/)(pyproject\.toml|uv\.lock|\.python-version|requirements[^/]*\.txt)$' <<< "$files"; then
+            echo "::error::Python files found in the crates.io package"
+            exit 1
+          fi
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 

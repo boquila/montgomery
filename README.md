@@ -140,7 +140,9 @@ montgomery export --model yolo26n.bpk --format onnx
 ```
 
 The exporter writes `yolo26n.onnx` and checks it with ONNX Runtime. Use `--output` to change the path.
-See the [ONNX setup guide](tools/onnx/README.md).
+GitHub release archives include the Python export bridge. The crates.io package excludes Python.
+For a Cargo installation, set `MONTGOMERY_ONNX_ROOT` to the matching release directory or source
+checkout and follow the [ONNX setup guide](tools/onnx/README.md).
 
 ## Develop
 
