@@ -796,9 +796,6 @@ mod tests {
         let actual = LetterboxedImage::ultralytics(&source, 640, 32)
             .image()
             .to_rgb8();
-        actual
-            .save("target/yolov3-tinyu-preprocessed-rust.png")
-            .unwrap();
         let expected = image::open(".montgomery-local/yolov3-tinyu-preprocessed-reference.png")
             .expect("generate the reference with tools/export_ultralytics_fixtures.py")
             .to_rgb8();
@@ -837,6 +834,7 @@ mod tests {
     #[test]
     #[ignore]
     fn measures_letterbox_resize_cost() {
+        std::fs::create_dir_all("target").unwrap();
         write_synthetic_bench_image("target/letterbox-bench-1920x1080.jpg", 1920, 1080);
         write_synthetic_bench_image("target/letterbox-bench-3840x2160.jpg", 3840, 2160);
         let sources = [

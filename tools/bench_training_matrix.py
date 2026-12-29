@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -28,8 +27,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from asset_cache import sha256
     from benchmark_resources import ResourceMonitor
 except ModuleNotFoundError:  # Allow importing the benchmark as tools.bench_training_matrix.
+    from tools.asset_cache import sha256
     from tools.benchmark_resources import ResourceMonitor
 
 
@@ -47,11 +48,6 @@ class ObservedCommandError(RuntimeError):
     def __init__(self, message: str, record: dict[str, Any]) -> None:
         super().__init__(message)
         self.record = record
-
-
-def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def training_weight_hashes(directory: Path, models: Iterable[str]) -> dict[str, dict[str, str]]:

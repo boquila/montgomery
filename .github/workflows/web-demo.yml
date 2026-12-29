@@ -9,6 +9,7 @@ on:
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'tools/asset_cache.py'
       - 'tools/export_checkpoint_state.py'
       - '.github/workflows/web-demo.yml'
   workflow_dispatch:

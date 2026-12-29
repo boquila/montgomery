@@ -3,7 +3,7 @@
     uv run --locked --project tools tools/benchmark_performance.py
 
 Runs, downloads and optional cargo.local.toml live under .montgomery-local/performance-comparison.
-The large COCO and Imagenette splits are unpacked only for the duration of a run.
+Saved checkpoints share one verified copy of their COCO and Imagenette splits.
 """
 
 import argparse
@@ -20,7 +20,6 @@ from collections import Counter
 from dataclasses import asdict
 from importlib.metadata import distribution
 from pathlib import Path
-from urllib.request import urlretrieve
 
 from filelock import FileLock
 from PIL import Image
@@ -28,32 +27,21 @@ from PIL import Image
 import benchmark_correctness
 import benchmark_scaling
 import prepare_scaling_data
-from bench_training_matrix import ROOT, selected_scenarios, sha256, training_weight_hashes
+from asset_cache import cached_asset, sha256
+from bench_training_matrix import ROOT, selected_scenarios, training_weight_hashes
 from performance_data import larger_training_rows, write_csv, write_measurements
 from prepare_training_benchmark_data import link_or_copy, main as prepare_data
 
 TOOLS = ROOT / "tools"
-CACHE = ROOT / ".montgomery-local/performance-comparison"
+LOCAL = ROOT / ".montgomery-local"
+CACHE = LOCAL / "performance-comparison"
 INPUTS = json.loads((TOOLS / "benchmark_inputs.json").read_text(encoding="utf-8"))
 ARCHIVES = {"coco8": "detect-data", "coco8-seg": "segment-data", "imagenet10": "imagenet10-data"}
 
 
-def cached_asset(url, name, digest):
-    cache = CACHE / "downloads"
-    cache.mkdir(parents=True, exist_ok=True)
-    for path in (cache / name, ROOT / ".montgomery-local" / name):
-        if path.is_file() and sha256(path) == digest:
-            return path
-    with tempfile.TemporaryDirectory(dir=cache) as directory:
-        path = Path(directory) / name
-        urlretrieve(url, path)
-        if sha256(path) != digest:
-            raise ValueError(f"official asset checksum mismatch for {name}")
-        return path.replace(cache / name)
-
-
 def release_asset(release, name, digest):
-    return cached_asset(f"https://github.com/ultralytics/assets/releases/download/{release}/{name}", name, digest)
+    url = f"https://github.com/ultralytics/assets/releases/download/{release}/{name}"
+    return cached_asset(LOCAL, url, name, digest)
 
 
 def prepare_inputs(directory, binary):
@@ -683,7 +671,9 @@ To run the full comparison on a CUDA-capable machine with Rust and uv installed,
 uv run --locked --project tools tools/benchmark_performance.py
 ```
 
-The command downloads checksum-pinned inputs, builds release binaries, checks reference outputs and gradients, then measures both frameworks. It regenerates the report, charts, CSV and JSON using the current checkout. The CSV records each trial’s build. Logs and `pr-performance.md` are under `.montgomery-local/performance-comparison/`.
+The command verifies pinned inputs, builds release binaries, checks outputs and gradients, then measures both frameworks. It regenerates the report, charts, CSV and JSON. The CSV records each trial’s build. Other CPU and GPU workloads can skew timings.
+
+Logs and `pr-performance.md` live under `.montgomery-local/performance-comparison/`. Keep its shared `splits-v1-*` directories while you need to validate or resume saved runs.
 """
 
 
@@ -765,27 +755,44 @@ def run_full():
     checks = benchmark_correctness.build_test_binary(cargo)
     benchmark_correctness.check(directory, checks)
     scaling = json.loads((ROOT / "docs/performance-comparison.json").read_bytes())["scaling"]
-    with tempfile.TemporaryDirectory(prefix="larger-data-", dir=directory) as scratch:
-        data = Path(scratch)
-        prepare_larger_inputs(data, scaling)
-        subprocess.run([sys.executable, TOOLS / "bench_inference_matrix.py", "--native-binary",
-                        example, "--images", directory / "images",
-                        "--weights", directory / "weights", "--output", directory / "inference.json"], cwd=ROOT, check=True)
-        subprocess.run([sys.executable, TOOLS / "bench_training_matrix.py", "--native-binary", binary,
-                        "--docs-matrix", "--inputs", directory, "--repeats", "2", "--segmentation-repeats", "2",
-                        "--output", directory / "training.json"], cwd=ROOT, check=True)
-        subprocess.run([sys.executable, TOOLS / "benchmark_correctness.py", binary, directory, directory],
-                       cwd=ROOT, check=True)
-        benchmark_scaling.measure(directory, binary, example, data, scaling)
+    data = prepare_larger_inputs(scaling)
+    subprocess.run([sys.executable, TOOLS / "bench_inference_matrix.py", "--native-binary",
+                    example, "--images", directory / "images",
+                    "--weights", directory / "weights", "--output", directory / "inference.json"], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, TOOLS / "bench_training_matrix.py", "--native-binary", binary,
+                    "--docs-matrix", "--inputs", directory, "--repeats", "2", "--segmentation-repeats", "2",
+                    "--output", directory / "training.json"], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, TOOLS / "benchmark_correctness.py", binary, directory, directory],
+                   cwd=ROOT, check=True)
+    benchmark_scaling.measure(directory, binary, example, data, scaling)
     publish(directory)
 
 
-def prepare_larger_inputs(data, scaling):
-    archives = {name: cached_asset(url, name, sha) for name, (url, sha) in prepare_scaling_data.ARCHIVES.items()}
-    prepare_scaling_data.prepare_coco(data, archives["val2017.zip"], archives["annotations_trainval2017.zip"],
-                                      scaling["batch_inference"]["inputs"])
-    prepare_scaling_data.prepare_imagenette(data, archives["imagenette2-320.tgz"])
-    scaling["dataset_sources"]["pinned_inputs"] = prepare_scaling_data.verify_splits(data)
+def prepare_larger_inputs(scaling):
+    # Checkpoints reopen the exact manifest path for validation and resume.
+    inputs = scaling["batch_inference"]["inputs"]
+    data = CACHE / prepare_scaling_data.cache_name(inputs)
+    if data.exists():
+        marker = data / "splits.sha256"
+        if not marker.is_file() or marker.read_text() != prepare_scaling_data.split_digest(data):
+            raise ValueError(f"Cached benchmark inputs changed in {data}. Move it aside and rerun to rebuild.")
+        pins = prepare_scaling_data.verify_splits(data)
+        # A stopped trainer can leave a partial index. Start each run with fresh indices.
+        for index in prepare_scaling_data.trainer_caches(data):
+            index.unlink(missing_ok=True)
+    else:
+        archives = {name: cached_asset(LOCAL, url, name, sha)
+                    for name, (url, sha) in prepare_scaling_data.ARCHIVES.items()}
+        with tempfile.TemporaryDirectory(dir=CACHE) as scratch:
+            staged = Path(scratch) / "splits"
+            prepare_scaling_data.prepare_coco(staged, archives["val2017.zip"],
+                                              archives["annotations_trainval2017.zip"], inputs)
+            prepare_scaling_data.prepare_imagenette(staged, archives["imagenette2-320.tgz"], Path(scratch) / "raw")
+            pins = prepare_scaling_data.verify_splits(staged)
+            (staged / "splits.sha256").write_text(prepare_scaling_data.split_digest(staged))
+            staged.rename(data)
+    scaling["dataset_sources"]["pinned_inputs"] = pins
+    return data
 
 
 if __name__ == "__main__":

@@ -201,4 +201,6 @@ To run the full comparison on a CUDA-capable machine with Rust and uv installed,
 uv run --locked --project tools tools/benchmark_performance.py
 ```
 
-The command downloads checksum-pinned inputs, builds release binaries, checks reference outputs and gradients, then measures both frameworks. It regenerates the report, charts, CSV and JSON using the current checkout. The CSV records each trial’s build. Logs and `pr-performance.md` are under `.montgomery-local/performance-comparison/`.
+The command verifies pinned inputs, builds release binaries, checks outputs and gradients, then measures both frameworks. It regenerates the report, charts, CSV and JSON. The CSV records each trial’s build. Other CPU and GPU workloads can skew timings.
+
+Logs and `pr-performance.md` live under `.montgomery-local/performance-comparison/`. Keep its shared `splits-v1-*` directories while you need to validate or resume saved runs.

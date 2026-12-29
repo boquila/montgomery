@@ -2,9 +2,11 @@ import csv
 import json
 import re
 import statistics
+import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -240,20 +242,15 @@ class PerformanceReportTests(unittest.TestCase):
                   patch.object(benchmark.benchmark_scaling, "measure") as scaling,
                   patch.object(benchmark.subprocess, "run") as run,
                   patch.object(benchmark.subprocess, "check_output", return_value=json.dumps({"target_directory": work}))):
-                larger.side_effect = lambda data, _: (data / "sample.jpg").touch()
                 benchmark.main()
                 benchmark.main()
                 first, second = [call.args[0] for call in prepare.call_args_list]
                 self.assertNotEqual(first, second)
                 self.assertEqual([call.args[0] for call in publish.call_args_list], [first, second])
+                self.assertEqual(larger.call_count, 2)
+                self.assertEqual([call.args[3] for call in scaling.call_args_list], [larger.return_value] * 2)
                 for stage in (check, scaling):
                     self.assertEqual([call.args[0] for call in stage.call_args_list], [first, second])
-                for prepared, measured in zip(larger.call_args_list, scaling.call_args_list, strict=True):
-                    data = prepared.args[0]
-                    self.assertEqual(data, measured.args[3])
-                    self.assertEqual(data.parent, measured.args[0])
-                    self.assertTrue(data.parent.is_dir())
-                    self.assertFalse(data.exists())
                 for directory, start in ((first, 0), (second, 4)):
                     inference, training = [c.args[0] for c in run.call_args_list[start + 1:start + 3]]
                     self.assertEqual(inference[-1], directory / "inference.json")
@@ -261,6 +258,65 @@ class PerformanceReportTests(unittest.TestCase):
                     self.assertIn("--docs-matrix", training)
                     self.assertNotIn("--resume", inference + training)
                     self.assertEqual(run.call_args_list[start + 3].args[0][-2:], [directory, directory])
+
+
+class ScalingCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cache = self.work / "performance-comparison"
+        self.cache.mkdir()
+        self.scaling = {"dataset_sources": {}, "batch_inference": {"inputs": []}}
+        self.image = benchmark.ROOT / "docs/dog_bike_man.jpg"
+        with zipfile.ZipFile(self.work / "val2017.zip", "w") as archive:
+            archive.write(self.image, "val2017/1.jpg")
+        with zipfile.ZipFile(self.work / "annotations_trainval2017.zip", "w") as archive:
+            labels = {"categories": [{"id": 1, "name": "dog"}], "images": [], "annotations": []}
+            archive.writestr("annotations/instances_val2017.json", json.dumps(labels))
+
+        # Run the production COCO manifest writer on a single image in each split.
+        sample = [{"id": 1, "file_name": "1.jpg"}]
+        self.enterContext(patch.object(benchmark, "CACHE", self.cache))
+        self.assets = self.enterContext(patch.object(benchmark, "cached_asset",
+                                                    side_effect=lambda local, url, name, sha: self.work / name))
+        self.enterContext(patch.object(benchmark.prepare_scaling_data, "coco_splits", return_value=(sample,) * 4))
+        self.enterContext(patch.object(benchmark.prepare_scaling_data, "prepare_imagenette"))
+        self.enterContext(patch.object(benchmark.prepare_scaling_data, "verify_splits", return_value={}))
+
+    def test_interrupted_trial_keeps_a_reusable_manifest(self):
+        data = benchmark.prepare_larger_inputs(self.scaling)
+        stopped = subprocess.CompletedProcess(["train"], 1, "", "interrupted")
+        with patch.object(benchmark.benchmark_scaling, "run_observed", return_value=(stopped, 0, {})):
+            with self.assertRaises(subprocess.CalledProcessError):
+                benchmark.benchmark_scaling.training_trial(
+                    self.work, "montgomery", data, {}, "trial", ("detect", "yolo26n", 64, 2),
+                    "larger-datasets", "montgomery", 1)
+        command = json.loads(next(self.work.glob("scaling-runs/*/command.json")).read_bytes())
+        manifest = Path(command[command.index("--data") + 1])
+        index = manifest.parent / "labels/train.cache"
+        index.touch()
+        self.assets.side_effect = AssertionError("cache hit reloaded archives")
+        self.assertEqual(benchmark.prepare_larger_inputs(self.scaling), data)
+        self.assertFalse(index.exists())
+        spec = json.loads(manifest.read_bytes())
+        self.assertNotIn("path", spec)
+        for split in ("train", "val"):
+            self.assertTrue((manifest.parent / spec[split] / "1.jpg").is_file())
+
+    def test_extra_loader_input_blocks_reuse_without_deleting_it(self):
+        data = benchmark.prepare_larger_inputs(self.scaling)
+        extra = data / "coco-64/images/train/1.npy"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "Cached benchmark inputs changed"):
+            benchmark.prepare_larger_inputs(self.scaling)
+        self.assertTrue(extra.exists())
+
+    def test_bad_batch_image_is_rejected_before_publication(self):
+        self.scaling["batch_inference"]["inputs"] = [
+            {"image_id": "1", "source_sha256": benchmark.sha256(self.image), "png_sha256": "wrong"}
+        ]
+        with self.assertRaisesRegex(ValueError, "Unexpected batch PNG"):
+            benchmark.prepare_larger_inputs(self.scaling)
+        self.assertEqual(list(self.cache.iterdir()), [])
 
 
 if __name__ == "__main__":

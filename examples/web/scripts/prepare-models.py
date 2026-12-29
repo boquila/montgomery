@@ -9,23 +9,19 @@ uses Rust/Burn; Python is only needed to prepare a fresh set of artifacts.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from urllib.request import urlopen
 
 DEMO = Path(__file__).resolve().parents[1]
 REPO = DEMO.parents[1]
 TARGET = DEMO / "target"
 
-
-def digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+sys.path.insert(0, str(REPO / "tools"))
+from asset_cache import cached_asset
 
 
 def run(*args: object) -> None:
@@ -52,20 +48,8 @@ def main() -> None:
 
     for model in manifest["models"]:
         name = model["name"]
-        checkpoint = checkpoints / f"{name}.pt"
-        if not checkpoint.exists():
-            with tempfile.TemporaryDirectory(dir=checkpoints) as scratch:
-                temporary = Path(scratch) / checkpoint.name
-                url = f'{manifest["release_url"]}/{name}.pt'
-                print(f"Downloading {url}", flush=True)
-                with urlopen(url, timeout=120) as response, temporary.open("wb") as output:
-                    while chunk := response.read(1024 * 1024):
-                        output.write(chunk)
-                if digest(temporary) != model["sha256"]:
-                    raise ValueError(f"Checksum mismatch for {name} checkpoint")
-                temporary.replace(checkpoint)
-        if digest(checkpoint) != model["sha256"]:
-            raise ValueError(f"Checksum mismatch for cached {checkpoint}")
+        url = f'{manifest["release_url"]}/{name}.pt'
+        checkpoint = cached_asset(checkpoints, url, f"{name}.pt", model["sha256"])
 
         # Replace the old artifact only after a complete, successful pack.
         staged = artifacts / f"{name}.staging.bpk"

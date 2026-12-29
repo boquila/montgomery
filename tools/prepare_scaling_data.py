@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from asset_cache import sha256
 from prepare_training_benchmark_data import link_or_copy
 
 
@@ -33,6 +34,32 @@ SPLIT_HASHES = {
     "imagenette-320": "f857e992496b9119dca27178516073049698a0af88c5b9cbaaba87ebe3a40904",
     "imagenette-9440": "be5e3063069a4f7c6785cd12397c740823a2ac6e232e7c427b2073adfcf793d6",
 }
+
+
+def cache_name(batch_inputs):
+    """Keep checkpoint paths stable until the split recipe or pinned inputs change."""
+    pins = json.dumps([ARCHIVES, SPLIT_HASHES, batch_inputs], sort_keys=True).encode()
+    return "splits-v1-" + hashlib.sha256(pins).hexdigest()[:16]
+
+
+def trainer_caches(root):
+    """Ultralytics derives these files from labels or classification folders."""
+    for split in ("train", "val"):
+        yield from root.glob(f"coco-*/labels/{split}.cache")
+        yield from root.glob(f"photos-*/{split}.cache")
+
+
+def split_digest(root):
+    """Include class directories and any extra inputs a loader might select."""
+    ignored = {root / "splits.sha256", *trainer_caches(root)}
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path in ignored:
+            continue
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        if path.is_file():
+            digest.update(bytes.fromhex(sha256(path)))
+    return digest.hexdigest()
 
 
 def verify_splits(root):
@@ -103,18 +130,25 @@ def prepare_coco(root, images_zip, annotations_zip, batch_inputs):
                                       for i, v in enumerate(poly))
                             lines.append(f"{classes[obj['category_id']]} " + " ".join(f"{v:.8f}" for v in coords))
                     (labels / label).write_text("\n".join(lines) + "\n", encoding="utf-8")
-            spec = dict(path=dataset.as_posix(), train="images/val" if size in validation_sets else "images/train",
+            # Both loaders default to the YAML's parent, even after the staging directory moves.
+            spec = dict(train="images/val" if size in validation_sets else "images/train",
                         val="images/val", format="yolo", names=[c["name"] for c in categories])
             (dataset / "data.yaml").write_text(json.dumps(spec), encoding="utf-8")
         dest = root / "batch-images"
         dest.mkdir()
         for photo in batch_inputs:
             name = photo["image_id"]
-            with Image.open(BytesIO(archive.read(f"val2017/{name}.jpg"))) as im:
-                im.convert("RGB").save(dest / f"{name}.png")
+            source = archive.read(f"val2017/{name}.jpg")
+            if hashlib.sha256(source).hexdigest() != photo["source_sha256"]:
+                raise ValueError(f"Unexpected batch source image {name}")
+            output = dest / f"{name}.png"
+            with Image.open(BytesIO(source)) as im:
+                im.convert("RGB").save(output)
+            if sha256(output) != photo["png_sha256"]:
+                raise ValueError(f"Unexpected batch PNG {name}")
 
 
-def prepare_imagenette(root, archive_path):
+def prepare_imagenette(root, archive_path, scratch):
     with tarfile.open(archive_path) as archive:
         pools = defaultdict(lambda: defaultdict(list))
         for member in archive:
@@ -125,7 +159,7 @@ def prepare_imagenette(root, archive_path):
             _, split, category, name = path.parts
             if split not in ("train", "val"):
                 continue
-            destination = root / "imagenette" / split / category / name
+            destination = scratch / split / category / name
             destination.parent.mkdir(exist_ok=True, parents=True)
             destination.write_bytes(archive.extractfile(member).read())
             pools[split][category].append(destination)
