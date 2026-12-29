@@ -57,11 +57,16 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build optimized release
-        run: cargo build --release --all-features --target ${{ matrix.target }}
+        run: cargo build --locked --release --all-features --target ${{ matrix.target }}
 
-      - name: Smoke test
+      - name: Smoke test the release binary
         shell: bash
-        run: ./target/${{ matrix.target }}/release/${{ matrix.artifact }} --help
+        run: |
+          bin="./target/${{ matrix.target }}/release/${{ matrix.artifact }}"
+          "$bin" --version
+          "$bin" --help
+          "$bin" predict --device cpu --model tests/assets/hot-dog-classifier.bpk \
+            --source tests/assets/hot-dog.jpg --json | jq -e '.classes[0].class_name == "hot_dog"'
 
       - name: Stage executable and offline ONNX bridge
         shell: bash
