@@ -29,20 +29,10 @@ use burn::{
     tensor::{Device, Tensor},
 };
 
-#[cfg(feature = "pretrained")]
-use burn_pack::Error as BurnpackError;
-#[cfg(feature = "pretrained")]
-use burn_store::{
-    BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot, PytorchStore, PytorchStoreError,
-};
-
 use super::blocks::{Conv, ConvConfig};
 use super::body::{Yolo26BodyLarge, Yolo26BodySmall, Yolo26Features};
 #[cfg(feature = "pretrained")]
 use crate::models::PrepareForInference;
-
-#[cfg(feature = "pretrained")]
-use super::weights;
 
 /// Intermediate width of the depth fusion decoder. `parse_model` does not width-scale
 /// Depth's `c_mid`, so every scale shares this width; only the projection inputs vary.
@@ -173,73 +163,8 @@ impl DepthHeadConfig {
     }
 }
 
-/// Build the PyTorch-state store shared by every YOLO26-depth scale variant.
-///
-/// The body is layers 0-22 (identical indices to the detect checkpoint) and the head is
-/// `model.23`. The checkpoint's dead `refine.2` block is intentionally unmapped and ignored
-/// on import.
-#[cfg(feature = "pretrained")]
-fn pytorch_store(path: impl Into<std::path::PathBuf>) -> PytorchStore {
-    PytorchStore::from_file(path)
-        .with_top_level_key("model")
-        // Body layers retain their Ultralytics graph indices. The head is model.23, so this
-        // rule must not match it.
-        .with_key_remapping("model\\.([0-9]|1[0-9]|2[0-2])\\.(.+)", "body.model_$1.$2")
-        // model.23.proj.{level} are the 1x1 level projections.
-        .with_key_remapping("model\\.23\\.proj\\.0\\.conv\\.(.+)", "head.proj_0.conv.$1")
-        .with_key_remapping("model\\.23\\.proj\\.0\\.bn\\.(.+)", "head.proj_0.bn.$1")
-        .with_key_remapping("model\\.23\\.proj\\.1\\.conv\\.(.+)", "head.proj_1.conv.$1")
-        .with_key_remapping("model\\.23\\.proj\\.1\\.bn\\.(.+)", "head.proj_1.bn.$1")
-        .with_key_remapping("model\\.23\\.proj\\.2\\.conv\\.(.+)", "head.proj_2.conv.$1")
-        .with_key_remapping("model\\.23\\.proj\\.2\\.bn\\.(.+)", "head.proj_2.bn.$1")
-        // model.23.refine.{level}.{layer} are the two fusion refinements that execute.
-        .with_key_remapping(
-            "model\\.23\\.refine\\.0\\.0\\.conv\\.(.+)",
-            "head.refine_0_0.conv.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.0\\.0\\.bn\\.(.+)",
-            "head.refine_0_0.bn.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.0\\.1\\.conv\\.(.+)",
-            "head.refine_0_1.conv.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.0\\.1\\.bn\\.(.+)",
-            "head.refine_0_1.bn.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.1\\.0\\.conv\\.(.+)",
-            "head.refine_1_0.conv.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.1\\.0\\.bn\\.(.+)",
-            "head.refine_1_0.bn.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.1\\.1\\.conv\\.(.+)",
-            "head.refine_1_1.conv.$1",
-        )
-        .with_key_remapping(
-            "model\\.23\\.refine\\.1\\.1\\.bn\\.(.+)",
-            "head.refine_1_1.bn.$1",
-        )
-        // model.23.head.0/2 are Convs, head.1 the transposed convolution, head.3 the 1x1
-        // depth projection.
-        .with_key_remapping("model\\.23\\.head\\.0\\.conv\\.(.+)", "head.head_0.conv.$1")
-        .with_key_remapping("model\\.23\\.head\\.0\\.bn\\.(.+)", "head.head_0.bn.$1")
-        .with_key_remapping("model\\.23\\.head\\.1\\.(.+)", "head.head_1.$1")
-        .with_key_remapping("model\\.23\\.head\\.2\\.conv\\.(.+)", "head.head_2.conv.$1")
-        .with_key_remapping("model\\.23\\.head\\.2\\.bn\\.(.+)", "head.head_2.bn.$1")
-        .with_key_remapping("model\\.23\\.head\\.3\\.(.+)", "head.head_3.$1")
-        // Scalar log-affine calibration buffers.
-        .with_key_remapping("model\\.23\\.cal_a", "head.cal_a")
-        .with_key_remapping("model\\.23\\.cal_b", "head.cal_b")
-}
-
 macro_rules! depth_model {
-    ($model:ident, $config:ident, $body_struct:ident, $body_config:path, $p3:expr, $p4:expr, $p5:expr, $id:literal, $doc:expr) => {
+    ($model:ident, $config:ident, $body_struct:ident, $body_config:path, $p3:expr, $p4:expr, $p5:expr, $doc:expr) => {
         #[doc = $doc]
         #[derive(Module, Debug)]
         pub struct $model {
@@ -257,43 +182,13 @@ macro_rules! depth_model {
             pub fn forward(&self, input: Tensor<4>) -> DepthOutput {
                 self.head.forward(self.body.forward(input))
             }
+        }
 
-            /// Import tensor-only state exported from an official Ultralytics checkpoint.
-            #[cfg(feature = "pretrained")]
-            pub fn load_pytorch_weights(
-                &mut self,
-                path: impl Into<std::path::PathBuf>,
-            ) -> Result<(), PytorchStoreError> {
-                let mut store = pytorch_store(path);
-                self.load_from(&mut store).map(|_| ())
-            }
+        yolo_weights!($model, $config);
 
-            /// Load Montgomery's versioned, half-precision native Burnpack artifact.
-            #[cfg(feature = "pretrained")]
-            pub fn load_burnpack_weights(
-                &mut self,
-                path: impl Into<std::path::PathBuf>,
-            ) -> Result<(), BurnpackError> {
-                let mut store = BurnpackStore::from_file(path.into())
-                    .with_from_adapter(HalfPrecisionAdapter::new());
-                self.load_from(&mut store).map(|_| ())
-            }
-
-            /// Save a versioned native artifact. Existing files are deliberately not overwritten.
-            #[cfg(feature = "pretrained")]
-            pub fn save_burnpack_weights(
-                &self,
-                path: impl Into<std::path::PathBuf>,
-            ) -> Result<(), BurnpackError> {
-                let mut store = BurnpackStore::from_file(path.into())
-                    .metadata("montgomery.artifact-format", weights::artifact_format($id))
-                    .metadata("montgomery.model", $id)
-                    .metadata("montgomery.classes", "depth-1")
-                    .metadata("montgomery.precision", "f16")
-                    .metadata("montgomery.source", "ultralytics-v8.4")
-                    .metadata("montgomery.license", "AGPL-3.0")
-                    .with_to_adapter(HalfPrecisionAdapter::new());
-                self.save_into(&mut store)
+        impl crate::runtime::Dense for $model {
+            fn predict_map(&self, input: Tensor<4>) -> Tensor<4> {
+                self.forward(input).depth
             }
         }
 
@@ -329,7 +224,6 @@ depth_model!(
     64,
     128,
     256,
-    "yolo26n-depth",
     "Native Burn YOLO26n-depth monocular depth-estimation model."
 );
 depth_model!(
@@ -340,7 +234,6 @@ depth_model!(
     128,
     256,
     512,
-    "yolo26s-depth",
     "Native Burn YOLO26s-depth monocular depth-estimation model."
 );
 depth_model!(
@@ -351,7 +244,6 @@ depth_model!(
     256,
     512,
     512,
-    "yolo26m-depth",
     "Native Burn YOLO26m-depth monocular depth-estimation model."
 );
 depth_model!(
@@ -362,7 +254,6 @@ depth_model!(
     256,
     512,
     512,
-    "yolo26l-depth",
     "Native Burn YOLO26l-depth monocular depth-estimation model."
 );
 depth_model!(
@@ -373,7 +264,6 @@ depth_model!(
     384,
     768,
     768,
-    "yolo26x-depth",
     "Native Burn YOLO26x-depth monocular depth-estimation model."
 );
 
@@ -411,374 +301,64 @@ mod tests {
 #[cfg(all(test, feature = "pretrained"))]
 mod parity_tests {
     use super::*;
-    use burn::tensor::{ElementConversion, TensorData};
+    use crate::models::golden::GoldenFixture;
+    use crate::models::ultralytics::parity;
 
-    use serde::Deserialize;
-    use std::collections::BTreeMap;
+    fn assert_parity_tensors(features: Yolo26Features, head: &DepthHead, fixture: &GoldenFixture) {
+        let p3 = features.p3.clone();
+        let p4 = features.p4.clone();
+        let p5 = features.p5.clone();
+        let output = head.forward(features);
 
-    #[derive(Deserialize)]
-    struct GoldenFixture {
-        format: String,
-        model: String,
-        tensors: BTreeMap<String, GoldenTensor>,
+        fixture.check("body_p3", p3);
+        fixture.check("body_p4", p4);
+        fixture.check("body_p5", p5);
+        fixture.check("depth", output.depth);
     }
 
-    #[derive(Deserialize)]
-    struct GoldenTensor {
-        shape: Vec<usize>,
-        mean: f64,
-        rms: f64,
-        min: f64,
-        max: f64,
-        samples: Vec<(usize, f64)>,
-    }
-
-    fn assert_golden<const D: usize>(name: &str, actual: Tensor<D>, expected: &GoldenTensor) {
-        assert_eq!(actual.dims().to_vec(), expected.shape, "{name} shape");
-        let values: Vec<f64> = actual
-            .into_data()
-            .iter::<f32>()
-            .map(|value| value.elem::<f64>())
-            .collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let rms =
-            (values.iter().map(|value| value * value).sum::<f64>() / values.len() as f64).sqrt();
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let close =
-            |actual: f64, expected: f64| (actual - expected).abs() <= 2e-4 + expected.abs() * 2e-4;
-
-        assert!(
-            close(mean, expected.mean),
-            "{name} mean: {mean} != {}",
-            expected.mean
-        );
-        assert!(
-            close(rms, expected.rms),
-            "{name} rms: {rms} != {}",
-            expected.rms
-        );
-        assert!(
-            close(min, expected.min),
-            "{name} min: {min} != {}",
-            expected.min
-        );
-        assert!(
-            close(max, expected.max),
-            "{name} max: {max} != {}",
-            expected.max
-        );
-        for &(index, expected_value) in &expected.samples {
-            let actual_value = values[index];
-            assert!(
-                close(actual_value, expected_value),
-                "{name}[{index}]: {actual_value} != {expected_value}"
-            );
-        }
-    }
-
-    fn load_reference_image(id: &str, device: &Device) -> Tensor<4> {
-        let image = image::open(format!("target/{id}-preprocessed-reference.png"))
-            .unwrap()
-            .into_rgb8();
-        let shape = [image.height() as usize, image.width() as usize, 3];
-        Tensor::<3>::from_data(
-            TensorData::new(image.into_raw(), shape).convert::<f32>(),
-            device,
-        )
-        .permute([2, 0, 1])
-        .unsqueeze::<4>()
-            / 255.0
-    }
-
-    macro_rules! checkpoint_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Run manually after converting the official checkpoint. Kept ignored in CI because
-            /// the source checkpoint is an external AGPL asset.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(concat!("target/", $id, "-state.pt"));
-                assert!(
-                    checkpoint.exists(),
-                    "convert {}.pt with tools/export_checkpoint_state.py first",
-                    $id
-                );
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_pytorch_weights(checkpoint).unwrap();
-                        let output = model.forward(Tensor::zeros([1, 3, 64, 64], &device));
-                        assert_eq!(output.depth.dims(), [1, 1, 16, 16]);
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    macro_rules! golden_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolo26::weights::artifact_filename($id)
-                ));
-                let fixture: GoldenFixture = serde_json::from_slice(
-                    &std::fs::read(format!("target/{}-golden-v1.json", $id)).unwrap_or_else(|_| {
-                        panic!(
-                            "generate fixtures with tools/export_yolo26_depth_fixtures.py --model {}",
-                            $id
-                        )
-                    }),
-                )
-                .unwrap();
-                assert_eq!(fixture.format, "montgomery-ultralytics-golden-v1");
-                assert_eq!(fixture.model, $id);
-
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let features = model.body.forward(load_reference_image($id, &device));
-                        let p3 = features.p3.clone();
-                        let p4 = features.p4.clone();
-                        let p5 = features.p5.clone();
-                        let output = model.head.forward(features);
-
-                        assert_golden("body_p3", p3, fixture.tensors.get("body_p3").unwrap());
-                        assert_golden("body_p4", p4, fixture.tensors.get("body_p4").unwrap());
-                        assert_golden("body_p5", p5, fixture.tensors.get("body_p5").unwrap());
-                        assert_golden(
-                            "depth",
-                            output.depth,
-                            fixture.tensors.get("depth").unwrap(),
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    macro_rules! latency_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Measure single-image batch-1 inference latency with the packed native artifact on
-            /// the Flex CPU backend. Run with
-            /// `cargo test --release <id> -- --ignored --nocapture --test-threads 1` after the
-            /// weight-prep loop.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolo26::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = Tensor::<4>::zeros([1, 3, 768, 768], &device);
-                        const WARMUP_RUNS: usize = 3;
-                        const TIMED_RUNS: usize = 10;
-
-                        for _ in 0..WARMUP_RUNS {
-                            let output = model.forward(input.clone());
-                            let _ = output.depth.sum().into_data();
-                        }
-                        let mut samples = Vec::with_capacity(TIMED_RUNS);
-                        for _ in 0..TIMED_RUNS {
-                            let started = std::time::Instant::now();
-                            let output = model.forward(input.clone());
-                            let _ = output.depth.sum().into_data();
-                            samples.push(started.elapsed().as_secs_f64() * 1e3);
-                        }
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let median = samples[samples.len() / 2];
-                        let min = samples[0];
-                        println!(
-                            "{:>12}: {:>7.1} ms median, {:>7.1} ms min  (single image, batch 1, 768 px, {TIMED_RUNS} runs)",
-                            $id, median, min,
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    #[cfg(feature = "gpu")]
-    macro_rules! gpu_latency_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Measure single-image batch-1 inference latency with the packed native artifact on
-            /// the Wgpu GPU backend. Requires the gpu feature and a packed native artifact.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolo26::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let (device, adapter) = crate::default_wgpu_device();
-                println!("GPU adapter: {adapter}");
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = Tensor::<4>::zeros([1, 3, 768, 768], &device);
-                        const WARMUP_RUNS: usize = 3;
-                        const TIMED_RUNS: usize = 10;
-
-                        for _ in 0..WARMUP_RUNS {
-                            let output = model.forward(input.clone());
-                            let _ = output.depth.sum().into_data();
-                        }
-                        let mut samples = Vec::with_capacity(TIMED_RUNS);
-                        for _ in 0..TIMED_RUNS {
-                            let started = std::time::Instant::now();
-                            let output = model.forward(input.clone());
-                            let _ = output.depth.sum().into_data();
-                            samples.push(started.elapsed().as_secs_f64() * 1e3);
-                        }
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let median = samples[samples.len() / 2];
-                        let min = samples[0];
-                        println!(
-                            "{:>12}: {:>7.1} ms median, {:>7.1} ms min  (single image, batch 1, 768 px, {TIMED_RUNS} runs, Wgpu GPU)",
-                            $id, median, min,
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    checkpoint_test!(
+    parity::model_tests!(
+        "yolo26n-depth",
+        Yolo26DepthNConfig,
+        assert_parity_tensors,
         yolo26n_depth_imports_official_checkpoint_and_runs_forward,
-        Yolo26DepthNConfig,
-        "yolo26n-depth"
-    );
-    checkpoint_test!(
-        yolo26s_depth_imports_official_checkpoint_and_runs_forward,
-        Yolo26DepthSConfig,
-        "yolo26s-depth"
-    );
-    checkpoint_test!(
-        yolo26m_depth_imports_official_checkpoint_and_runs_forward,
-        Yolo26DepthMConfig,
-        "yolo26m-depth"
-    );
-    checkpoint_test!(
-        yolo26l_depth_imports_official_checkpoint_and_runs_forward,
-        Yolo26DepthLConfig,
-        "yolo26l-depth"
-    );
-    checkpoint_test!(
-        yolo26x_depth_imports_official_checkpoint_and_runs_forward,
-        Yolo26DepthXConfig,
-        "yolo26x-depth"
-    );
-
-    golden_test!(
         yolo26n_depth_matches_ultralytics_golden_tensors,
-        Yolo26DepthNConfig,
-        "yolo26n-depth"
-    );
-    golden_test!(
-        yolo26s_depth_matches_ultralytics_golden_tensors,
-        Yolo26DepthSConfig,
-        "yolo26s-depth"
-    );
-    golden_test!(
-        yolo26m_depth_matches_ultralytics_golden_tensors,
-        Yolo26DepthMConfig,
-        "yolo26m-depth"
-    );
-    golden_test!(
-        yolo26l_depth_matches_ultralytics_golden_tensors,
-        Yolo26DepthLConfig,
-        "yolo26l-depth"
-    );
-    golden_test!(
-        yolo26x_depth_matches_ultralytics_golden_tensors,
-        Yolo26DepthXConfig,
-        "yolo26x-depth"
-    );
-
-    latency_test!(
         yolo26n_depth_measures_single_inference_latency,
-        Yolo26DepthNConfig,
-        "yolo26n-depth"
-    );
-    latency_test!(
-        yolo26s_depth_measures_single_inference_latency,
-        Yolo26DepthSConfig,
-        "yolo26s-depth"
-    );
-    latency_test!(
-        yolo26m_depth_measures_single_inference_latency,
-        Yolo26DepthMConfig,
-        "yolo26m-depth"
-    );
-    latency_test!(
-        yolo26l_depth_measures_single_inference_latency,
-        Yolo26DepthLConfig,
-        "yolo26l-depth"
-    );
-    latency_test!(
-        yolo26x_depth_measures_single_inference_latency,
-        Yolo26DepthXConfig,
-        "yolo26x-depth"
-    );
-
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
         yolo26n_depth_measures_single_inference_latency_gpu,
-        Yolo26DepthNConfig,
-        "yolo26n-depth"
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26s_depth_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26s-depth",
         Yolo26DepthSConfig,
-        "yolo26s-depth"
+        assert_parity_tensors,
+        yolo26s_depth_imports_official_checkpoint_and_runs_forward,
+        yolo26s_depth_matches_ultralytics_golden_tensors,
+        yolo26s_depth_measures_single_inference_latency,
+        yolo26s_depth_measures_single_inference_latency_gpu,
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26m_depth_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26m-depth",
         Yolo26DepthMConfig,
-        "yolo26m-depth"
+        assert_parity_tensors,
+        yolo26m_depth_imports_official_checkpoint_and_runs_forward,
+        yolo26m_depth_matches_ultralytics_golden_tensors,
+        yolo26m_depth_measures_single_inference_latency,
+        yolo26m_depth_measures_single_inference_latency_gpu,
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26l_depth_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26l-depth",
         Yolo26DepthLConfig,
-        "yolo26l-depth"
+        assert_parity_tensors,
+        yolo26l_depth_imports_official_checkpoint_and_runs_forward,
+        yolo26l_depth_matches_ultralytics_golden_tensors,
+        yolo26l_depth_measures_single_inference_latency,
+        yolo26l_depth_measures_single_inference_latency_gpu,
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26x_depth_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26x-depth",
         Yolo26DepthXConfig,
-        "yolo26x-depth"
+        assert_parity_tensors,
+        yolo26x_depth_imports_official_checkpoint_and_runs_forward,
+        yolo26x_depth_matches_ultralytics_golden_tensors,
+        yolo26x_depth_measures_single_inference_latency,
+        yolo26x_depth_measures_single_inference_latency_gpu,
     );
 }

@@ -780,7 +780,7 @@ mod tests {
     #[ignore]
     fn measures_ultralytics_preprocessing_fixture_parity() {
         let source = image::open("docs/dog_bike_man.jpg").unwrap();
-        let expected_source = image::open("target/yolov3-tinyu-source-reference.png")
+        let expected_source = image::open(".montgomery-local/yolov3-tinyu-source-reference.png")
             .expect("generate the reference with tools/export_ultralytics_fixtures.py")
             .to_rgb8();
         let actual_source = source.to_rgb8();
@@ -799,7 +799,7 @@ mod tests {
         actual
             .save("target/yolov3-tinyu-preprocessed-rust.png")
             .unwrap();
-        let expected = image::open("target/yolov3-tinyu-preprocessed-reference.png")
+        let expected = image::open(".montgomery-local/yolov3-tinyu-preprocessed-reference.png")
             .expect("generate the reference with tools/export_ultralytics_fixtures.py")
             .to_rgb8();
         assert_eq!(actual.dimensions(), expected.dimensions());
@@ -956,7 +956,7 @@ mod tests {
                     "  fir-u16 vs current ultralytics canvas: max={max} mean={mean:.4} differing={fraction:.5}"
                 );
 
-                let fixture_path = "target/yolov3-tinyu-preprocessed-reference.png";
+                let fixture_path = ".montgomery-local/yolov3-tinyu-preprocessed-reference.png";
                 if std::path::Path::new(fixture_path).exists() {
                     let fixture = image::open(fixture_path).unwrap().to_rgb8();
                     for (name, canvas) in [

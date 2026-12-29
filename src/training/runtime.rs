@@ -15,27 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ModelId,
+    catalog::dispatch_model,
     data::augmentation::{
         AugSample, AugmentationError, AugmentationPipeline, ByteImage, ClassificationPipeline,
         ColorOrder, FormattedDetectionSample, SeedKey,
     },
-    detectors::{detector_ids, dispatch_detector},
-    models::{
-        yolo11::{
-            Yolo11ClsLConfig, Yolo11ClsMConfig, Yolo11ClsNConfig, Yolo11ClsSConfig,
-            Yolo11ClsXConfig,
-        },
-        yolo26::{
-            Yolo26ClsLConfig, Yolo26ClsMConfig, Yolo26ClsNConfig, Yolo26ClsSConfig,
-            Yolo26ClsXConfig, Yolo26LPointConfig, Yolo26MPointConfig, Yolo26NPointConfig,
-            Yolo26SPointConfig, Yolo26XPointConfig,
-        },
-        yolov8::{
-            Yolov8ClsLConfig, Yolov8ClsMConfig, Yolov8ClsNConfig, Yolov8ClsSConfig,
-            Yolov8ClsXConfig, Yolov8SegLConfig, Yolov8SegMConfig, Yolov8SegNConfig,
-            Yolov8SegSConfig, Yolov8SegXConfig,
-        },
-    },
+    runtime::{Detector, Segmenter},
     training::{
         ModelSpec, Trainer,
         checkpoint::{
@@ -53,7 +38,7 @@ use crate::{
             prefetch::{PrepareBatch, with_prefetch},
             sample::ImageMeta,
         },
-        dispatch::{ClassificationForward, classifier_ids, dispatch_classifier},
+        dispatch::ClassificationForward,
         engine::{BatchLoss, EpochBatchSource, TrainableTask},
         report::ResultsRow,
     },
@@ -939,6 +924,17 @@ struct SegmentationBatchSource<'a> {
 }
 
 impl<'a> SegmentationBatchSource<'a> {
+    fn validation(
+        config: &'a TrainingConfig,
+        dataset: &'a crate::training::data::ResolvedDataset,
+        device: &'a Device,
+        epoch: u64,
+    ) -> crate::Result<Self> {
+        let images = &dataset.val_images;
+        let loader = VisionSampleLoader::new(dataset, images, VisionDatasetSplit::Validation)?;
+        Self::new(config, images, device, epoch, loader, false, true)
+    }
+
     fn new(
         config: &'a TrainingConfig,
         images: &'a [PathBuf],
@@ -1099,7 +1095,7 @@ fn initialize_training_model<M: Module>(
         return Ok(build(class_names.len()));
     };
     let mut source = build(source_names.len());
-    let loaded = crate::load_burnpack_into(&mut source, store)?;
+    let loaded = crate::artifact::load_burnpack_into(&mut source, store)?;
     if source_names.as_slice() == class_names {
         return Ok(source);
     }
@@ -1291,7 +1287,7 @@ fn transfer_pretrained<M: Module>(
     }
     result
         .missing
-        .retain(|(path, container)| crate::keep_inference_tensor(path, container));
+        .retain(|(path, container)| crate::artifact::keep_inference_tensor(path, container));
     if !result.errors.is_empty() || !result.missing.is_empty() || !result.unused.is_empty() {
         return Err(format!(
             "pretrained transfer differed outside the documented class projections:\n{result}"
@@ -1518,19 +1514,11 @@ fn train_inner(
     let (model_id, pretrained, source_stride) = match &request.initialization {
         TrainingInitialization::Scratch(model) => (*model, None, None),
         TrainingInitialization::Pretrained(path) => {
-            crate::require_burnpack_path(path)?;
-            let metadata = crate::artifact_metadata(path)?;
-            let model_id = metadata
-                .model_id
-                .ok_or("Burnpack artifact is missing montgomery.model metadata")?;
-            let names = metadata
-                .class_names
-                .unwrap_or_else(|| crate::catalog_class_names(model_id));
-            (
-                model_id,
-                Some((burn_store::BurnpackStore::from_file(path), names)),
-                metadata.point_stride,
-            )
+            let metadata = crate::artifact::ArtifactMetadata::read(path)?;
+            let id = metadata.model_id;
+            let stride = metadata.point_stride;
+            let store = burn_store::BurnpackStore::from_file(path);
+            (id, Some((store, metadata.into_class_names())), stride)
         }
         TrainingInitialization::Resume(_) => (
             resume_manifest
@@ -1550,15 +1538,7 @@ fn train_inner(
         .ok_or("scratch and pretrained training require --data")?;
     let mut dataset = DatasetManifest::load(&dataset_path)?;
     let point_variant = if resume.is_none() && dataset.format == DatasetFormat::PointDetect {
-        match model_id {
-            ModelId::DinoEmbeddings(scale) => Some(ModelId::DinoPoints(scale)),
-            ModelId::Yolo26N => Some(ModelId::Yolo26NPoint),
-            ModelId::Yolo26S => Some(ModelId::Yolo26SPoint),
-            ModelId::Yolo26M => Some(ModelId::Yolo26MPoint),
-            ModelId::Yolo26L => Some(ModelId::Yolo26LPoint),
-            ModelId::Yolo26X => Some(ModelId::Yolo26XPoint),
-            _ => None,
-        }
+        model_id.point_variant()
     } else {
         None
     };
@@ -1591,17 +1571,7 @@ fn train_inner(
     if matches!(model_id, ModelId::DinoPoints(_)) && resume.is_none() && pretrained.is_none() {
         return Err("DINOv3 point training requires a pretrained encoder or point Burnpack".into());
     }
-    if spec.task == crate::training::TaskKind::Semantic {
-        return Err(
-            "semantic segmentation models are inference-only; native training is not supported"
-                .into(),
-        );
-    }
-    if spec.task == crate::training::TaskKind::Depth {
-        return Err(
-            "depth estimation models are inference-only; native training is not supported".into(),
-        );
-    }
+    spec.task.ensure_trainable()?;
     validate_dataset_task(spec.task, dataset.format)?;
     let mut config = resume_manifest
         .as_ref()
@@ -1701,7 +1671,15 @@ fn train_inner(
     let class_names = &config.model.class_names;
     let model_id = config.model.architecture;
 
-    macro_rules! run {
+    let options = RunTaskOptions {
+        dry_run: request.dry_run,
+        probe_only,
+        benchmark,
+        resume,
+        device: &device,
+    };
+
+    macro_rules! run_classify {
         ($config:expr) => {{
             let model = initialize_training_model(
                 |nc| $config.init_with_classes(nc, &device),
@@ -1709,9 +1687,7 @@ fn train_inner(
                 pretrained,
                 ReplacedProjection::Classifier { seed: config.seed },
             )?;
-            run_task(
-                model,
-                trainer,
+            let batches = |epoch| {
                 ClassificationBatchSource::new(
                     &config,
                     &dataset,
@@ -1719,17 +1695,13 @@ fn train_inner(
                     &device,
                     epoch,
                     true,
-                )?,
-                |epoch| {
-                    ClassificationBatchSource::new(
-                        &config,
-                        &dataset,
-                        &dataset.train_images,
-                        &device,
-                        epoch,
-                        true,
-                    )
-                },
+                )
+            };
+            run_task(
+                model,
+                trainer,
+                batches(epoch)?,
+                batches,
                 |model| {
                     validate_classification_loaded(
                         model,
@@ -1744,18 +1716,12 @@ fn train_inner(
                         model_id,
                     )
                 },
-                RunTaskOptions {
-                    dry_run: request.dry_run,
-                    probe_only,
-                    benchmark,
-                    resume,
-                    device: &device,
-                },
+                options,
             )
         }};
     }
     macro_rules! run_detect {
-        ($variant:ident, $projection:ident, $build:expr) => {{
+        ($projection:ident, $build:expr) => {{
             let model = initialize_training_model(
                 |nc| $build(nc, &device),
                 class_names,
@@ -1767,9 +1733,7 @@ fn train_inner(
                 &dataset.train_images,
                 VisionDatasetSplit::Train,
             )?;
-            run_task(
-                model,
-                trainer,
+            let batches = |epoch| {
                 DetectionBatchSource::new(
                     &config,
                     &dataset.train_images,
@@ -1777,17 +1741,13 @@ fn train_inner(
                     epoch,
                     loader.clone(),
                     true,
-                )?,
-                |epoch| {
-                    DetectionBatchSource::new(
-                        &config,
-                        &dataset.train_images,
-                        &device,
-                        epoch,
-                        loader.clone(),
-                        true,
-                    )
-                },
+                )
+            };
+            run_task(
+                model,
+                trainer,
+                batches(epoch)?,
+                batches,
                 |model| {
                     validate_detection_loaded(
                         model,
@@ -1796,13 +1756,7 @@ fn train_inner(
                         &config.validation,
                     )
                 },
-                RunTaskOptions {
-                    dry_run: request.dry_run,
-                    probe_only,
-                    benchmark,
-                    resume,
-                    device: &device,
-                },
+                options,
             )
         }};
     }
@@ -1827,9 +1781,7 @@ fn train_inner(
             let training_images = probe_images.as_deref().unwrap_or(&dataset.train_images);
             let loader =
                 VisionSampleLoader::new(&dataset, training_images, VisionDatasetSplit::Train)?;
-            run_task(
-                model,
-                trainer,
+            let batches = |epoch| {
                 SegmentationBatchSource::new(
                     &config,
                     training_images,
@@ -1838,45 +1790,27 @@ fn train_inner(
                     loader.clone(),
                     true,
                     !probe_only,
-                )?,
-                |epoch| {
-                    SegmentationBatchSource::new(
-                        &config,
-                        training_images,
-                        &device,
-                        epoch,
-                        loader.clone(),
-                        true,
-                        !probe_only,
-                    )
-                },
+                )
+            };
+            run_task(
+                model,
+                trainer,
+                batches(epoch)?,
+                batches,
                 |model| {
                     validate_segmentation_loaded(
                         model,
-                        SegmentationBatchSource::new(
+                        SegmentationBatchSource::validation(
                             &config,
-                            &dataset.val_images,
+                            &dataset,
                             &validation_device,
                             0,
-                            VisionSampleLoader::new(
-                                &dataset,
-                                &dataset.val_images,
-                                VisionDatasetSplit::Validation,
-                            )?,
-                            false,
-                            true,
                         )?,
                         model_id,
                         &config.validation,
                     )
                 },
-                RunTaskOptions {
-                    dry_run: request.dry_run,
-                    probe_only,
-                    benchmark,
-                    resume,
-                    device: &device,
-                },
+                options,
             )
         }};
     }
@@ -1892,7 +1826,7 @@ fn train_inner(
                     );
                     load_point_body(&mut model, store)?;
                 } else {
-                    model = crate::load_burnpack(model, store)?;
+                    model = crate::artifact::load_burnpack(model, store)?;
                 }
             }
             let batches =
@@ -1903,104 +1837,44 @@ fn train_inner(
                 batches(epoch),
                 |epoch| Ok(batches(epoch)),
                 |model| validate_point_loaded(model, &dataset, &config, &validation_device, None),
-                RunTaskOptions {
-                    dry_run: request.dry_run,
-                    probe_only,
-                    benchmark,
-                    resume,
-                    device: &device,
-                },
+                options,
             )
         }};
     }
-    let run = match model_id {
-        ModelId::DinoEmbeddings(_) => {
-            return Err("DINOv3 embeddings are inference-only".into());
-        }
-        ModelId::DinoPoints(scale) => run_point!(
-            crate::models::dinov3::DinoPointConfig(scale),
-            config.model.train_backbone.unwrap_or_default()
-        ),
-        ModelId::Yolo26NPoint => run_point!(Yolo26NPointConfig),
-        ModelId::Yolo26SPoint => run_point!(Yolo26SPointConfig),
-        ModelId::Yolo26MPoint => run_point!(Yolo26MPointConfig),
-        ModelId::Yolo26LPoint => run_point!(Yolo26LPointConfig),
-        ModelId::Yolo26XPoint => run_point!(Yolo26XPointConfig),
-        classifier_ids!() => dispatch_classifier!(model_id, run),
-        detector_ids!() => dispatch_detector!(model_id, run_detect),
-        ModelId::Yolo11NSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegNConfig,
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11SSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegSConfig,
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11MSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegMConfig,
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11LSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegLConfig,
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolo11XSeg => run_segment!(
-            crate::models::yolo11::Yolo11SegXConfig,
-            ReplacedProjection::Detector
-        ),
-        ModelId::Yolov8NSeg => run_segment!(Yolov8SegNConfig, ReplacedProjection::Detector),
-        ModelId::Yolov8SSeg => run_segment!(Yolov8SegSConfig, ReplacedProjection::Detector),
-        ModelId::Yolov8MSeg => run_segment!(Yolov8SegMConfig, ReplacedProjection::Detector),
-        ModelId::Yolov8LSeg => run_segment!(Yolov8SegLConfig, ReplacedProjection::Detector),
-        ModelId::Yolov8XSeg => run_segment!(Yolov8SegXConfig, ReplacedProjection::Detector),
-        ModelId::Yolo26NSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegNConfig,
-            ReplacedProjection::Yolo26Segment
-        ),
-        ModelId::Yolo26SSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegSConfig,
-            ReplacedProjection::Yolo26Segment
-        ),
-        ModelId::Yolo26MSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegMConfig,
-            ReplacedProjection::Yolo26Segment
-        ),
-        ModelId::Yolo26LSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegLConfig,
-            ReplacedProjection::Yolo26Segment
-        ),
-        ModelId::Yolo26XSeg => run_segment!(
-            crate::models::yolo26::Yolo26SegXConfig,
-            ReplacedProjection::Yolo26Segment
-        ),
-        // Unreachable: train_inner rejects semantic models before dispatch. The arms exist
-        // so an accidental removal of that gate fails closed instead of training a wrong loss.
-        ModelId::Yolo26NSem
-        | ModelId::Yolo26SSem
-        | ModelId::Yolo26MSem
-        | ModelId::Yolo26LSem
-        | ModelId::Yolo26XSem => {
-            return Err(
-                "semantic segmentation models are inference-only; native training is not supported"
-                    .into(),
-            );
-        }
-        // Unreachable for the same reason: depth estimation is inference-only.
-        ModelId::Yolo26NDepth
-        | ModelId::Yolo26SDepth
-        | ModelId::Yolo26MDepth
-        | ModelId::Yolo26LDepth
-        | ModelId::Yolo26XDepth => {
-            return Err(
-                "depth estimation models are inference-only; native training is not supported"
-                    .into(),
-            );
-        }
-    }?;
-    if !benchmarking && !request.dry_run && !probe_only && request.export_artifacts {
-        export_run_artifacts(&run)?;
+    macro_rules! train {
+        (Yolox, Detection, $build:expr) => {
+            run_detect!(Yolox, $build)
+        };
+        (Yolov3Tiny, Detection, $config:expr) => {
+            run_detect!(Yolov3, |nc, device| $config.init_with_classes(nc, device))
+        };
+        ($family:ident, Detection, $config:expr) => {
+            run_detect!(Detector, |nc, device| $config.init_with_classes(nc, device))
+        };
+        (Yolo26, Segmentation, $config:expr) => {
+            run_segment!($config, ReplacedProjection::Yolo26Segment)
+        };
+        ($family:ident, Segmentation, $config:expr) => {
+            run_segment!($config, ReplacedProjection::Detector)
+        };
+        ($family:ident, Classification, $config:expr) => {
+            run_classify!($config)
+        };
+        (Dinov3, PointDetection, $config:expr) => {
+            run_point!($config, config.model.train_backbone.unwrap_or_default())
+        };
+        (Yolo26, PointDetection, $config:expr) => {
+            run_point!($config)
+        };
+        ($family:ident, $other:ident, $config:expr) => {
+            return Err(format!("{model_id} is inference-only").into())
+        };
     }
+    let run = dispatch_model!(model_id, train)?;
     if !benchmarking && !request.dry_run && !probe_only {
+        if request.export_artifacts {
+            export_run_artifacts(&run)?;
+        }
         write_run_summary(&run)?;
     }
     Ok(run)
@@ -2673,7 +2547,7 @@ where
             Ok(model.load_record(decode_record(bytes, device)?))
         }
         ValidationWeights::Burnpack(path) => {
-            crate::load_burnpack(model, burn_store::BurnpackStore::from_file(path))
+            crate::artifact::load_burnpack(model, burn_store::BurnpackStore::from_file(path))
         }
     }
 }
@@ -2682,16 +2556,15 @@ fn burnpack_validation_config(
     model: &std::path::Path,
     data: PathBuf,
 ) -> crate::Result<TrainingConfig> {
-    let model_id = ModelId::from_burnpack(model)?;
-    let metadata = crate::artifact_metadata(model)?;
-    let class_names = metadata
-        .class_names
-        .unwrap_or_else(|| crate::catalog_class_names(model_id));
-    let input_size = metadata
-        .input_size
-        .unwrap_or_else(|| model_id.default_input_size());
-    let mut spec = ModelSpec::new(model_id, class_names, Some([input_size, input_size]))?;
-    spec.point_stride = metadata.point_stride.or(spec.point_stride);
+    let metadata = crate::artifact::ArtifactMetadata::read(model)?;
+    let stride = metadata.point_stride;
+    let size = metadata.input_size();
+    let mut spec = ModelSpec::new(
+        metadata.model_id,
+        metadata.into_class_names(),
+        Some([size; 2]),
+    )?;
+    spec.point_stride = stride.or(spec.point_stride);
     spec.validate()?;
     Ok(TrainingConfig::yolox(spec, data, PathBuf::from("runs")))
 }
@@ -2731,141 +2604,59 @@ fn validate_resolved(
     let (device, adapter) = crate::default_wgpu_device();
     eprintln!("Validation adapter: {adapter}");
     let classes = config.model.num_classes;
-    if config.model.task == crate::training::TaskKind::PointDetect {
-        macro_rules! validate_point {
-            ($config:expr) => {{
-                let model = load_validation_model(
-                    $config
-                        .init_with_stride(config.model.point_stride.unwrap_or_default(), &device),
-                    weights,
-                    &device,
-                )?;
-                validate_point_loaded(model, &dataset, &config, &device, tiling)
-            }};
-        }
-        return match config.model.architecture {
-            ModelId::DinoPoints(scale) => {
-                validate_point!(crate::models::dinov3::DinoPointConfig(scale))
-            }
-            ModelId::Yolo26NPoint => validate_point!(Yolo26NPointConfig),
-            ModelId::Yolo26SPoint => validate_point!(Yolo26SPointConfig),
-            ModelId::Yolo26MPoint => validate_point!(Yolo26MPointConfig),
-            ModelId::Yolo26LPoint => validate_point!(Yolo26LPointConfig),
-            ModelId::Yolo26XPoint => validate_point!(Yolo26XPointConfig),
-            _ => Err("unsupported point architecture".into()),
+    let id = config.model.architecture;
+    macro_rules! validate_detector {
+        ($model:expr) => {{
+            let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
+            let model = load_validation_model($model, weights, &device)?;
+            validate_detection_loaded(model, batches, id, &config.validation)
+        }};
+    }
+    macro_rules! validate {
+        (Yolox, Detection, $build:expr) => {
+            validate_detector!($build(classes, &device))
         };
-    }
-    if config.model.task == crate::training::TaskKind::Detect {
-        let batches = DetectionBatchSource::validation(&config, &dataset, &device, epoch)?;
-        macro_rules! run_detect {
-            ($variant:ident, $projection:ident, $build:expr) => {{
-                let model = load_validation_model($build(classes, &device), weights, &device)?;
-                validate_detection_loaded(
-                    model,
-                    batches,
-                    config.model.architecture,
-                    &config.validation,
-                )
-            }};
-        }
-        return dispatch_detector!(config.model.architecture, run_detect);
-    }
-    if config.model.task == crate::training::TaskKind::Segment {
-        let batches = SegmentationBatchSource::new(
-            &config,
-            &dataset.val_images,
-            &device,
-            epoch,
-            VisionSampleLoader::new(
-                &dataset,
-                &dataset.val_images,
-                VisionDatasetSplit::Validation,
-            )?,
-            false,
-            true,
-        )?;
-        macro_rules! run_segment {
-            ($model:expr) => {{
-                let model = load_validation_model($model, weights, &device)?;
-                validate_segmentation_loaded(
-                    model,
-                    batches,
-                    config.model.architecture,
-                    &config.validation,
-                )
-            }};
-        }
-        return match config.model.architecture {
-            ModelId::Yolo11NSeg => run_segment!(
-                crate::models::yolo11::Yolo11SegNConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11SSeg => run_segment!(
-                crate::models::yolo11::Yolo11SegSConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11MSeg => run_segment!(
-                crate::models::yolo11::Yolo11SegMConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11LSeg => run_segment!(
-                crate::models::yolo11::Yolo11SegLConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo11XSeg => run_segment!(
-                crate::models::yolo11::Yolo11SegXConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolov8NSeg => {
-                run_segment!(Yolov8SegNConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov8SSeg => {
-                run_segment!(Yolov8SegSConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov8MSeg => {
-                run_segment!(Yolov8SegMConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov8LSeg => {
-                run_segment!(Yolov8SegLConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolov8XSeg => {
-                run_segment!(Yolov8SegXConfig.init_with_classes(classes, &device))
-            }
-            ModelId::Yolo26NSeg => run_segment!(
-                crate::models::yolo26::Yolo26SegNConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo26SSeg => run_segment!(
-                crate::models::yolo26::Yolo26SegSConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo26MSeg => run_segment!(
-                crate::models::yolo26::Yolo26SegMConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo26LSeg => run_segment!(
-                crate::models::yolo26::Yolo26SegLConfig.init_with_classes(classes, &device)
-            ),
-            ModelId::Yolo26XSeg => run_segment!(
-                crate::models::yolo26::Yolo26SegXConfig.init_with_classes(classes, &device)
-            ),
-            _ => Err("model is not a supported segmenter".into()),
+        ($family:ident, Detection, $config:expr) => {
+            validate_detector!($config.init_with_classes(classes, &device))
         };
-    }
-    if config.model.task != crate::training::TaskKind::Classify {
-        return Err("model task is not supported by native validation".into());
-    }
-    let batches = ClassificationBatchSource::new(
-        &config,
-        &dataset,
-        &dataset.val_images,
-        &device,
-        epoch,
-        false,
-    )?;
-    macro_rules! run {
-        ($config:expr) => {{
+        ($family:ident, PointDetection, $config:expr) => {{
+            let model = load_validation_model(
+                $config.init_with_stride(config.model.point_stride.unwrap_or_default(), &device),
+                weights,
+                &device,
+            )?;
+            validate_point_loaded(model, &dataset, &config, &device, tiling)
+        }};
+        ($family:ident, Segmentation, $config:expr) => {{
+            let batches = SegmentationBatchSource::validation(&config, &dataset, &device, epoch)?;
             let model = load_validation_model(
                 $config.init_with_classes(classes, &device),
                 weights,
                 &device,
             )?;
-            validate_classification_loaded(model, batches, config.model.architecture)
+            validate_segmentation_loaded(model, batches, id, &config.validation)
         }};
+        ($family:ident, Classification, $config:expr) => {{
+            let batches = ClassificationBatchSource::new(
+                &config,
+                &dataset,
+                &dataset.val_images,
+                &device,
+                epoch,
+                false,
+            )?;
+            let model = load_validation_model(
+                $config.init_with_classes(classes, &device),
+                weights,
+                &device,
+            )?;
+            validate_classification_loaded(model, batches, id)
+        }};
+        ($family:ident, $task:ident, $config:expr) => {
+            Err("model task is not supported by native validation".into())
+        };
     }
-    dispatch_classifier!(config.model.architecture, run)
+    dispatch_model!(id, validate)
 }
 
 fn validate_point_loaded(
@@ -2976,59 +2767,6 @@ where
     })
 }
 
-trait DetectionForward {
-    fn validation_detections(
-        &self,
-        images: Tensor<4>,
-        validation: &crate::training::config::ValidationConfig,
-    ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>>;
-}
-
-impl<M: crate::ClassicDetector> DetectionForward for M {
-    fn validation_detections(
-        &self,
-        images: Tensor<4>,
-        validation: &crate::training::config::ValidationConfig,
-    ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-        let (boxes, scores) = self.detect(images);
-        crate::postprocess::nms(boxes, scores, validation.iou, validation.confidence)
-    }
-}
-
-macro_rules! end_to_end_detection_forward {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl DetectionForward for $model {
-            fn validation_detections(
-                &self,
-                images: Tensor<4>,
-                validation: &crate::training::config::ValidationConfig,
-            ) -> Vec<Vec<Vec<crate::postprocess::BoundingBox>>> {
-                let output = self.forward(images);
-                crate::end2end_topk_detections(
-                    output.boxes,
-                    output.scores,
-                    validation.max_detections,
-                    validation.confidence,
-                )
-            }
-        }
-    )+ };
-}
-
-end_to_end_detection_forward!(
-    crate::models::yolov10::Yolov10N,
-    crate::models::yolov10::Yolov10S,
-    crate::models::yolov10::Yolov10M,
-    crate::models::yolov10::Yolov10B,
-    crate::models::yolov10::Yolov10L,
-    crate::models::yolov10::Yolov10X,
-    crate::models::yolo26::Yolo26N,
-    crate::models::yolo26::Yolo26S,
-    crate::models::yolo26::Yolo26M,
-    crate::models::yolo26::Yolo26L,
-    crate::models::yolo26::Yolo26X,
-);
-
 fn validate_detection_loaded<M, S>(
     model: M,
     mut batches: S,
@@ -3036,7 +2774,7 @@ fn validate_detection_loaded<M, S>(
     validation: &crate::training::config::ValidationConfig,
 ) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>
 where
-    M: burn::module::Module + DetectionForward,
+    M: Detector,
     S: EpochBatchSource<DetectionBatch>,
 {
     let mut boxes = crate::training::metrics::detection::ValidationBoxes::default();
@@ -3046,7 +2784,14 @@ where
         .map_err(Box::<dyn Error + Send + Sync>::from)?
     {
         let batch_size = batch.images.dims()[0];
-        let grouped = model.validation_detections(batch.images, validation);
+        let grouped = model_id
+            .box_selection()
+            .with_limit(validation.max_detections)
+            .boxes(
+                model.detect(batch.images),
+                validation.iou,
+                validation.confidence,
+            );
         if grouped.len() != batch.metadata.len() {
             return Err("detector output batch size differs from validation metadata".into());
         }
@@ -3093,73 +2838,6 @@ where
     })
 }
 
-trait SegmentationForward {
-    fn validation_segmentations(
-        &self,
-        image: Tensor<4>,
-        validation: &crate::training::config::ValidationConfig,
-    ) -> crate::SegmentationOutputCpu;
-}
-
-macro_rules! classic_segmentation_forward {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl SegmentationForward for $model {
-            fn validation_segmentations(
-                &self,
-                image: Tensor<4>,
-                validation: &crate::training::config::ValidationConfig,
-            ) -> crate::SegmentationOutputCpu {
-                crate::run_classic_segmentations(
-                    self,
-                    image,
-                    validation.iou,
-                    validation.confidence,
-                )
-            }
-        }
-    )+ };
-}
-
-classic_segmentation_forward!(
-    crate::models::yolo11::Yolo11SegN,
-    crate::models::yolo11::Yolo11SegS,
-    crate::models::yolo11::Yolo11SegM,
-    crate::models::yolo11::Yolo11SegL,
-    crate::models::yolo11::Yolo11SegX,
-    crate::models::yolov8::Yolov8SegN,
-    crate::models::yolov8::Yolov8SegS,
-    crate::models::yolov8::Yolov8SegM,
-    crate::models::yolov8::Yolov8SegL,
-    crate::models::yolov8::Yolov8SegX,
-);
-
-macro_rules! end_to_end_segmentation_forward {
-    ($($model:ty),+ $(,)?) => {$ (
-        impl SegmentationForward for $model {
-            fn validation_segmentations(
-                &self,
-                image: Tensor<4>,
-                validation: &crate::training::config::ValidationConfig,
-            ) -> crate::SegmentationOutputCpu {
-                crate::run_end_to_end_segmentations(
-                    self,
-                    image,
-                    validation.max_detections,
-                    validation.confidence,
-                )
-            }
-        }
-    )+ };
-}
-
-end_to_end_segmentation_forward!(
-    crate::models::yolo26::Yolo26SegN,
-    crate::models::yolo26::Yolo26SegS,
-    crate::models::yolo26::Yolo26SegM,
-    crate::models::yolo26::Yolo26SegL,
-    crate::models::yolo26::Yolo26SegX,
-);
-
 fn validate_segmentation_loaded<M>(
     model: M,
     mut batches: SegmentationBatchSource<'_>,
@@ -3167,7 +2845,7 @@ fn validate_segmentation_loaded<M>(
     validation: &crate::training::config::ValidationConfig,
 ) -> Result<ValidationSummary, Box<dyn Error + Send + Sync>>
 where
-    M: Module + SegmentationForward,
+    M: Segmenter,
 {
     let mut boxes = crate::training::metrics::detection::ValidationBoxes::default();
     let mut mask_evaluator =
@@ -3192,7 +2870,15 @@ where
         {
             return Err("segmentation target tensors disagree on batch/object shape".into());
         }
-        let output = model.validation_segmentations(detection.images, validation);
+        let selection = model_id
+            .box_selection()
+            .with_limit(validation.max_detections);
+        let output = crate::decode_segmentation(
+            model.segment(detection.images),
+            selection,
+            validation.iou,
+            validation.confidence,
+        );
         let raster = crate::instance_mask::Raster::new(&output, image_width, image_height);
         for (image, metadata) in detection.metadata.iter().enumerate() {
             let prediction_grid = crate::instance_mask::SourceGrid::for_validation(
@@ -3308,78 +2994,30 @@ fn export_inner(
     let (device, _) = crate::default_wgpu_device();
     let bytes = std::fs::read(checkpoint.join("ema.bin"))
         .or_else(|_| std::fs::read(checkpoint.join("model.bin")))?;
-    let classes = manifest.config.model.num_classes;
-    macro_rules! save {
-        ($config:expr) => {
-            save_model!($config.init_with_classes(classes, &device))
-        };
-        (point $config:expr) => {
-            save_model!($config.init_with_stride(
-                manifest.config.model.point_stride.unwrap_or_default(),
-                &device
-            ))
-        };
-    }
+    let spec = &manifest.config.model;
+    spec.task.ensure_trainable()?;
     macro_rules! save_model {
         ($model:expr) => {{
             let model = $model.load_record(decode_record(bytes, &device)?);
-            save_training_artifact(&model, &manifest.config.model, &output)?;
-            Ok(output)
+            save_training_artifact(&model, spec, &output)?;
         }};
     }
-    macro_rules! save_detector {
-        ($variant:ident, $projection:ident, $build:expr) => {
-            save_model!($build(classes, &device))
+    macro_rules! save {
+        (Yolox, Detection, $build:expr) => {
+            save_model!($build(spec.num_classes, &device))
+        };
+        ($family:ident, PointDetection, $config:expr) => {
+            save_model!($config.init_with_stride(spec.point_stride.unwrap_or_default(), &device))
+        };
+        ($family:ident, Embeddings, $config:expr) => {
+            return Err("DINOv3 embeddings are inference-only".into())
+        };
+        ($family:ident, $task:ident, $config:expr) => {
+            save_model!($config.init_with_classes(spec.num_classes, &device))
         };
     }
-    let model_id = manifest.config.model.architecture;
-    let exported: Result<PathBuf, Box<dyn Error + Send + Sync>> = match model_id {
-        detector_ids!() => dispatch_detector!(model_id, save_detector),
-        ModelId::Yolo11NSeg => save!(crate::models::yolo11::Yolo11SegNConfig),
-        ModelId::Yolo11SSeg => save!(crate::models::yolo11::Yolo11SegSConfig),
-        ModelId::Yolo11MSeg => save!(crate::models::yolo11::Yolo11SegMConfig),
-        ModelId::Yolo11LSeg => save!(crate::models::yolo11::Yolo11SegLConfig),
-        ModelId::Yolo11XSeg => save!(crate::models::yolo11::Yolo11SegXConfig),
-        classifier_ids!() => dispatch_classifier!(model_id, save),
-        ModelId::Yolov8NSeg => save!(Yolov8SegNConfig),
-        ModelId::Yolov8SSeg => save!(Yolov8SegSConfig),
-        ModelId::Yolov8MSeg => save!(Yolov8SegMConfig),
-        ModelId::Yolov8LSeg => save!(Yolov8SegLConfig),
-        ModelId::Yolov8XSeg => save!(Yolov8SegXConfig),
-        ModelId::DinoEmbeddings(_) => Err("DINOv3 embeddings are inference-only".into()),
-        ModelId::DinoPoints(scale) => {
-            save!(point crate::models::dinov3::DinoPointConfig(scale))
-        }
-        ModelId::Yolo26NPoint => save!(point Yolo26NPointConfig),
-        ModelId::Yolo26SPoint => save!(point Yolo26SPointConfig),
-        ModelId::Yolo26MPoint => save!(point Yolo26MPointConfig),
-        ModelId::Yolo26LPoint => save!(point Yolo26LPointConfig),
-        ModelId::Yolo26XPoint => save!(point Yolo26XPointConfig),
-        ModelId::Yolo26NSeg => save!(crate::models::yolo26::Yolo26SegNConfig),
-        ModelId::Yolo26SSeg => save!(crate::models::yolo26::Yolo26SegSConfig),
-        ModelId::Yolo26MSeg => save!(crate::models::yolo26::Yolo26SegMConfig),
-        ModelId::Yolo26LSeg => save!(crate::models::yolo26::Yolo26SegLConfig),
-        ModelId::Yolo26XSeg => save!(crate::models::yolo26::Yolo26SegXConfig),
-        // Unreachable: semantic checkpoints can never exist because native training
-        // rejects semantic models. Kept explicit so the match fails closed.
-        ModelId::Yolo26NSem
-        | ModelId::Yolo26SSem
-        | ModelId::Yolo26MSem
-        | ModelId::Yolo26LSem
-        | ModelId::Yolo26XSem => Err(
-            "semantic segmentation models are inference-only; native training is not supported"
-                .into(),
-        ),
-        // Unreachable for the same reason: depth estimation is inference-only.
-        ModelId::Yolo26NDepth
-        | ModelId::Yolo26SDepth
-        | ModelId::Yolo26MDepth
-        | ModelId::Yolo26LDepth
-        | ModelId::Yolo26XDepth => Err(
-            "depth estimation models are inference-only; native training is not supported".into(),
-        ),
-    };
-    let exported = exported?;
+    dispatch_model!(spec.architecture, save);
+    let exported = output;
     let predictor = crate::Predictor::from_trained_artifact_on_device(
         manifest.config.model.architecture,
         &exported,
@@ -3429,7 +3067,7 @@ where
             serde_json::to_string(&spec.input_size)?,
         )
         .metadata("montgomery.precision", "f16")
-        .with_filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
+        .with_filter(PathFilter::new().with_predicate(crate::artifact::keep_inference_tensor))
         .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
     if matches!(spec.architecture, ModelId::DinoPoints(_)) {
         store = store.metadata("montgomery.encoder-license", "DINOv3 License");
@@ -3480,7 +3118,7 @@ mod tests {
                 .with_filter(filter)
                 .with_to_adapter(HalfPrecisionAdapter::new());
             model(7.0).save_into(&mut store).unwrap();
-            crate::load_burnpack(
+            crate::artifact::load_burnpack(
                 model(0.0),
                 BurnpackStore::from_bytes(Some(store.get_bytes().unwrap())),
             )
@@ -3493,7 +3131,7 @@ mod tests {
         );
 
         let inference =
-            load(PathFilter::new().with_predicate(crate::keep_inference_tensor)).unwrap();
+            load(PathFilter::new().with_predicate(crate::artifact::keep_inference_tensor)).unwrap();
         assert_eq!(inference.head.o2m_p3.val().into_scalar::<f32>(), 0.0);
         assert_eq!(
             inference.head.bn.running_mean.value().into_scalar::<f32>(),

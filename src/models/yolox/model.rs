@@ -195,89 +195,11 @@ pub struct YoloxConfig {
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
-    use burn::tensor::{ElementConversion, TensorData};
-
-    use serde::Deserialize;
-    use std::collections::BTreeMap;
-
-    #[derive(Deserialize)]
-    struct GoldenFixture {
-        format: String,
-        model: String,
-        tensors: BTreeMap<String, GoldenTensor>,
-    }
-
-    #[derive(Deserialize)]
-    struct GoldenTensor {
-        shape: Vec<usize>,
-        mean: f64,
-        rms: f64,
-        min: f64,
-        max: f64,
-        samples: Vec<(usize, f64)>,
-    }
-
-    fn assert_golden<const D: usize>(name: &str, actual: Tensor<D>, expected: &GoldenTensor) {
-        assert_eq!(actual.dims().to_vec(), expected.shape, "{name} shape");
-        let values: Vec<f64> = actual
-            .into_data()
-            .iter::<f32>()
-            .map(|value| value.elem::<f64>())
-            .collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let rms =
-            (values.iter().map(|value| value * value).sum::<f64>() / values.len() as f64).sqrt();
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let close =
-            |actual: f64, expected: f64| (actual - expected).abs() <= 2e-4 + expected.abs() * 2e-4;
-
-        assert!(
-            close(mean, expected.mean),
-            "{name} mean: {mean} != {}",
-            expected.mean
-        );
-        assert!(
-            close(rms, expected.rms),
-            "{name} rms: {rms} != {}",
-            expected.rms
-        );
-        assert!(
-            close(min, expected.min),
-            "{name} min: {min} != {}",
-            expected.min
-        );
-        assert!(
-            close(max, expected.max),
-            "{name} max: {max} != {}",
-            expected.max
-        );
-        for &(index, expected_value) in &expected.samples {
-            let actual_value = values[index];
-            assert!(
-                close(actual_value, expected_value),
-                "{name}[{index}]: {actual_value} != {expected_value}"
-            );
-        }
-    }
-
-    /// Load the raw RGB letterboxed fixture used by the released YOLOX checkpoints.
-    fn load_reference_input(id: &str, device: &Device) -> Tensor<4> {
-        let image = image::open(format!("target/{id}-preprocessed-reference.png"))
-            .unwrap()
-            .into_rgb8();
-        let shape = [image.height() as usize, image.width() as usize, 3];
-        Tensor::<3>::from_data(
-            TensorData::new(image.into_raw(), shape).convert::<f32>(),
-            device,
-        )
-        .permute([2, 0, 1])
-        .unsqueeze::<4>()
-    }
+    use crate::models::golden::{self, GoldenFixture};
 
     fn official_checkpoint_path(id: &str) -> PathBuf {
         let checkpoint = weights::official_checkpoint(id).expect("registered YOLOX checkpoint");
-        let path = PathBuf::from("target/checkpoints").join(checkpoint.filename);
+        let path = golden::path("checkpoints").join(checkpoint.filename);
         assert!(
             path.exists(),
             "download the official checkpoint from {} to {} (SHA-256 {})",
@@ -298,7 +220,7 @@ mod tests {
                 let worker = std::thread::Builder::new()
                     .stack_size(64 * 1024 * 1024)
                     .spawn(move || {
-                        let device = <Device>::default();
+                        let device = Device::flex();
                         let mut model: Yolox = Yolox::$constructor(80, &device);
                         model.load_pytorch_weights(checkpoint).unwrap();
                         let output = model.forward(Tensor::zeros([1, 3, 64, 64], &device));
@@ -314,44 +236,33 @@ mod tests {
         ($fn_name:ident, $constructor:ident, $id:literal) => {
             /// Compare Burn's graph numerics against the official YOLOX PyTorch forward on the
             /// same preprocessed input. Requires tools/export_yolox_fixtures.py output under
-            /// target/. Kept ignored because the fixtures derive from the external checkpoint.
+            /// .montgomery-local/. Kept ignored because the fixtures derive from the external checkpoint.
             #[test]
             #[ignore]
             fn $fn_name() {
-                let fixture_path = format!("target/{}-golden-v1.json", $id);
-                let fixture: GoldenFixture =
-                    serde_json::from_slice(&std::fs::read(&fixture_path).unwrap_or_else(|err| {
-                        panic!(
-                            "generate fixtures with tools/export_yolox_fixtures.py (path \
-                             {fixture_path}, cwd {}, {err})",
-                            std::env::current_dir().unwrap().display()
-                        )
-                    }))
-                    .unwrap();
-                assert_eq!(fixture.format, "montgomery-yolox-golden-v1");
-                assert_eq!(fixture.model, $id);
+                let fixture = GoldenFixture::load($id);
 
                 let checkpoint = official_checkpoint_path($id);
                 let worker = std::thread::Builder::new()
                     .stack_size(64 * 1024 * 1024)
                     .spawn(move || {
-                        let device = <Device>::default();
+                        let device = Device::flex();
                         let mut model: Yolox = Yolox::$constructor(80, &device);
                         model.load_pytorch_weights(checkpoint).unwrap();
-                        let input = load_reference_input($id, &device);
+                        let input = fixture.input(&device);
 
                         let dark = model.backbone.backbone().forward(input.clone());
-                        assert_golden("backbone_dark3", dark.0, &fixture.tensors["backbone_dark3"]);
-                        assert_golden("backbone_dark4", dark.1, &fixture.tensors["backbone_dark4"]);
-                        assert_golden("backbone_dark5", dark.2, &fixture.tensors["backbone_dark5"]);
+                        fixture.check("backbone_dark3", dark.0);
+                        fixture.check("backbone_dark4", dark.1);
+                        fixture.check("backbone_dark5", dark.2);
 
                         let fpn = model.backbone.forward(input.clone());
-                        assert_golden("pafpn_p3", fpn.0, &fixture.tensors["pafpn_p3"]);
-                        assert_golden("pafpn_p4", fpn.1, &fixture.tensors["pafpn_p4"]);
-                        assert_golden("pafpn_p5", fpn.2, &fixture.tensors["pafpn_p5"]);
+                        fixture.check("pafpn_p3", fpn.0);
+                        fixture.check("pafpn_p4", fpn.1);
+                        fixture.check("pafpn_p5", fpn.2);
 
                         let decoded = model.forward(input);
-                        assert_golden("head_decoded", decoded, &fixture.tensors["head_decoded"]);
+                        fixture.check("head_decoded", decoded);
                     })
                     .unwrap();
                 worker.join().unwrap();

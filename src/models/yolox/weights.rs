@@ -1,17 +1,6 @@
 //! Official checkpoint provenance and native artifact metadata for YOLOX.
 
-/// Schema suffix of native YOLOX artifacts written by `montgomery pack-weights`.
-const ARTIFACT_SCHEMA: &str = "v1";
-
-/// Native artifact schema string for one scale variant.
-pub fn artifact_format(model: &str) -> String {
-    format!("{model}-{ARTIFACT_SCHEMA}")
-}
-
-/// Conventional filename for a model artifact.
-pub fn coco_artifact_filename(model: &str) -> String {
-    format!("{model}.bpk")
-}
+pub use crate::models::weights::{artifact_format, coco_artifact_filename};
 
 /// Immutable provenance for one official upstream checkpoint.
 pub struct OfficialCheckpoint {

@@ -1,6 +1,5 @@
 use super::*;
 use crate::{ModelId, PredictOptions, Predictor, image_to_tensor};
-use std::path::PathBuf;
 
 #[test]
 fn small_classifier_accepts_a_dataset_sized_head() {
@@ -51,7 +50,7 @@ fn check<const D: usize>(label: &str, actual: Tensor<D>, expected: &[f32], sampl
 
 fn parity(config: EfficientConfig) {
     let id = ModelId::EfficientNet(config);
-    let path = |suffix: &str| PathBuf::from(format!("target/{id}{suffix}"));
+    let path = |suffix: &str| crate::models::golden::path(format!("{id}{suffix}"));
     let reference: Reference =
         serde_json::from_slice(&std::fs::read(path("-reference.json")).unwrap()).unwrap();
     let device = Device::flex();

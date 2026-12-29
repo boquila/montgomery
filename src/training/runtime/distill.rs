@@ -56,17 +56,15 @@ impl Distill {
     }
 
     fn run_inner(self) -> crate::Result<()> {
-        let metadata = crate::Predictor::model_metadata(&self.teacher)?;
-        let id = metadata.model_id.unwrap();
+        let metadata = crate::artifact::ArtifactMetadata::read(&self.teacher)?;
+        let id = metadata.model_id;
         if [id, self.student]
             .iter()
             .any(|id| id.task() != crate::ModelTask::Classification)
         {
             return Err("distill requires a classification teacher and student".into());
         }
-        let names = metadata
-            .class_names
-            .unwrap_or_else(|| crate::catalog_class_names(id));
+        let names = metadata.into_class_names();
         let size = self
             .imgsz
             .unwrap_or_else(|| self.student.default_input_size());
@@ -86,7 +84,7 @@ impl Distill {
             .output
             .clone()
             .unwrap_or_else(|| self.student.artifact_filename().into());
-        crate::require_burnpack_path(&output)?;
+        crate::artifact::require_burnpack_path(&output)?;
         if output.try_exists()? {
             return Err(format!("refusing to overwrite {}", output.display()).into());
         }
@@ -118,22 +116,28 @@ impl Distill {
         let device = device.autodiff();
         device.seed(self.seed);
         macro_rules! load {
-            ($config:expr) => {{
+            ($family:ident, Classification, $config:expr) => {{
                 let model = $config.init_with_classes(classes, &device);
                 let store = burn_store::BurnpackStore::from_file(&self.teacher);
-                Box::new(crate::load_burnpack(model, store)?.freeze())
+                Box::new(crate::artifact::load_burnpack(model, store)?.freeze())
                     as Box<dyn ClassificationForward>
             }};
+            ($family:ident, $task:ident, $cfg:expr) => {
+                return Err("model is not a supported classifier".into())
+            };
         }
-        let teacher = dispatch_classifier!(id, load);
+        let teacher = dispatch_model!(id, load);
         macro_rules! train {
-            ($config:expr) => {{
+            ($family:ident, Classification, $config:expr) => {{
                 let model = $config.init_with_classes(classes, &device);
                 let student = self.fit(&*teacher, model, &spec, &device, replay)?;
                 save_training_artifact(&student.valid(), &spec, &output)
             }};
+            ($family:ident, $task:ident, $cfg:expr) => {
+                return Err("model is not a supported classifier".into())
+            };
         }
-        dispatch_classifier!(self.student, train)?;
+        dispatch_model!(self.student, train)?;
         eprintln!("Saved {}", output.display());
         Ok(())
     }
@@ -269,6 +273,9 @@ fn distillation_loss(teacher: Tensor<2>, student: Tensor<2>) -> Tensor<1> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{
+        yolo11::Yolo11ClsNConfig, yolo26::Yolo26ClsNConfig, yolov8::Yolov8ClsNConfig,
+    };
 
     #[test]
     fn disagreement_is_bounded_and_distillation_moves_towards_teacher() {

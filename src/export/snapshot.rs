@@ -79,7 +79,7 @@ pub(crate) fn write_snapshot(
     let mut store = SafetensorsStore::from_file(path)
         .with_to_adapter(BurnToPyTorchAdapter)
         .skip_enum_variants(true)
-        .filter(PathFilter::new().with_predicate(crate::keep_inference_tensor))
+        .filter(PathFilter::new().with_predicate(crate::artifact::keep_inference_tensor))
         .metadata("montgomery.schema", "onnx-parameter-snapshot-v1")
         .metadata("montgomery.model_id", spec.model_id.as_str())
         .metadata("montgomery.key_map_version", spec.key_map_version);
@@ -87,86 +87,7 @@ pub(crate) fn write_snapshot(
         store = store.with_key_remapping(from, to);
     }
 
-    macro_rules! save {
-        ($model:expr) => {
-            $model
-                .save_into(&mut store)
-                .map_err(|error| format!("snapshot materialization failed: {error}"))?
-        };
-    }
-    match &predictor.model {
-        RuntimeModel::EfficientNet(model) => save!(model.as_ref()),
-        RuntimeModel::Embeddings(model) => save!(model.as_ref()),
-        RuntimeModel::PointDetection(model) => model.save_snapshot(&mut store)?,
-        RuntimeModel::Yolox(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov3Tiny(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov10N(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov10S(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov10M(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov10B(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov10L(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov10X(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11N(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11S(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11M(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11L(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11X(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11SegN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11SegS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11SegM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11SegL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11SegX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11ClsN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11ClsS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11ClsM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11ClsL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo11ClsX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8N(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8S(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8M(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8L(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8X(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8SegN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8SegS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8SegM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8SegL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8SegX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8ClsN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8ClsS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8ClsM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8ClsL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolov8ClsX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo12N(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo12S(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo12M(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo12L(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo12X(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26N(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26S(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26M(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26L(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26X(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SegN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SegS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SegM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SegL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SegX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SemN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SemS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SemM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SemL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26SemX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26DepthN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26DepthS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26DepthM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26DepthL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26DepthX(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26ClsN(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26ClsS(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26ClsM(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26ClsL(model) => save!(model.as_ref()),
-        RuntimeModel::Yolo26ClsX(model) => save!(model.as_ref()),
-    }
+    predictor.model.snapshot().save_snapshot(&mut store)?;
 
     let mut read_store = SafetensorsStore::from_file(path);
     let tensors = read_store
@@ -271,46 +192,51 @@ pub(crate) fn write_references(
         let input = reference_input(case, input_shape, &predictor.device);
         let filename = format!("burn-reference-{case}.safetensors");
         let path = directory.join(&filename);
-        macro_rules! save_detect {
-            ($output:expr) => {{
-                let output = $output;
-                let module = DetectReference {
-                    boxes: Param::from_tensor(output.boxes),
-                    scores: Param::from_tensor(output.scores),
-                };
-                save_reference(&module, &path)?;
-            }};
-        }
-        macro_rules! save_classify {
-            ($output:expr) => {{
-                let output = $output;
-                let module = ClassifyReference {
-                    logits: Param::from_tensor(output.logits),
-                    probabilities: Param::from_tensor(output.probs),
-                };
-                save_reference(&module, &path)?;
-            }};
-        }
-        macro_rules! save_semantic {
-            ($output:expr) => {{
-                let output = $output;
-                let module = SemanticReference {
-                    logits: Param::from_tensor(output.logits),
-                };
-                save_reference(&module, &path)?;
-            }};
-        }
-        macro_rules! save_depth {
-            ($output:expr) => {{
-                let output = $output;
-                let module = DepthReference {
-                    depth: Param::from_tensor(output.depth),
-                };
-                save_reference(&module, &path)?;
-            }};
-        }
         match &predictor.model {
-            RuntimeModel::EfficientNet(model) => save_classify!(model.forward(input)),
+            RuntimeModel::Detection(model) => {
+                let (boxes, scores) = model.reference(input);
+                save_reference(
+                    &DetectReference {
+                        boxes: Param::from_tensor(boxes),
+                        scores: Param::from_tensor(scores),
+                    },
+                    &path,
+                )?;
+            }
+            RuntimeModel::Segmentation(model) => {
+                let output = model.segment(input);
+                save_reference(
+                    &SegmentReference {
+                        boxes: Param::from_tensor(output.boxes),
+                        scores: Param::from_tensor(output.scores),
+                        coefficients: Param::from_tensor(output.coefficients),
+                        prototypes: Param::from_tensor(output.prototypes),
+                    },
+                    &path,
+                )?;
+            }
+            RuntimeModel::Classification(model) => {
+                let output = model.classify(input);
+                save_reference(
+                    &ClassifyReference {
+                        logits: Param::from_tensor(output.logits),
+                        probabilities: Param::from_tensor(output.probs),
+                    },
+                    &path,
+                )?;
+            }
+            RuntimeModel::Semantic(model) => save_reference(
+                &SemanticReference {
+                    logits: Param::from_tensor(model.predict_map(input)),
+                },
+                &path,
+            )?,
+            RuntimeModel::Depth(model) => save_reference(
+                &DepthReference {
+                    depth: Param::from_tensor(model.predict_map(input)),
+                },
+                &path,
+            )?,
             RuntimeModel::Embeddings(model) => {
                 let (image, patches) = model.forward(input);
                 save_reference(
@@ -331,245 +257,10 @@ pub(crate) fn write_references(
                     &path,
                 )?;
             }
-            RuntimeModel::Yolox(model) => {
-                let output = model.forward(input);
-                let [batch, anchors, channels] = output.dims();
-                let boxes = output.clone().slice([0..batch, 0..anchors, 0..4]);
-                let center = boxes.clone().slice([0..batch, 0..anchors, 0..2]);
-                let half = boxes.slice([0..batch, 0..anchors, 2..4]) / 2.0;
-                let objectness = output.clone().slice([0..batch, 0..anchors, 4..5]);
-                let scores = output.slice([0..batch, 0..anchors, 5..channels]) * objectness;
-                let module = DetectReference {
-                    boxes: Param::from_tensor(Tensor::cat(
-                        vec![center.clone() - half.clone(), center + half],
-                        2,
-                    )),
-                    scores: Param::from_tensor(scores),
-                };
-                save_reference(&module, &path)?;
-            }
-            RuntimeModel::Yolov3Tiny(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov10N(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov10S(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov10M(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov10B(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov10L(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov10X(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo11N(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo11S(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo11M(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo11L(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo11X(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov8N(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov8S(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov8M(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov8L(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolov8X(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo12N(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo12S(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo12M(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo12L(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo12X(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo26N(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo26S(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo26M(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo26L(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo26X(model) => save_detect!(model.forward(input)),
-            RuntimeModel::Yolo11SegN(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo11SegS(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo11SegM(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo11SegL(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo11SegX(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolov8SegN(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolov8SegS(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolov8SegM(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolov8SegL(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolov8SegX(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.boxes,
-                    output.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo26SegN(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.decoded.boxes,
-                    output.decoded.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo26SegS(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.decoded.boxes,
-                    output.decoded.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo26SegM(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.decoded.boxes,
-                    output.decoded.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo26SegL(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.decoded.boxes,
-                    output.decoded.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo26SegX(model) => {
-                let output = model.forward(input);
-                save_segment(
-                    output.decoded.boxes,
-                    output.decoded.scores,
-                    output.coefficients,
-                    output.prototypes,
-                    &path,
-                )?;
-            }
-            RuntimeModel::Yolo26SemN(model) => save_semantic!(model.forward(input)),
-            RuntimeModel::Yolo26SemS(model) => save_semantic!(model.forward(input)),
-            RuntimeModel::Yolo26SemM(model) => save_semantic!(model.forward(input)),
-            RuntimeModel::Yolo26SemL(model) => save_semantic!(model.forward(input)),
-            RuntimeModel::Yolo26SemX(model) => save_semantic!(model.forward(input)),
-            RuntimeModel::Yolo26DepthN(model) => save_depth!(model.forward(input)),
-            RuntimeModel::Yolo26DepthS(model) => save_depth!(model.forward(input)),
-            RuntimeModel::Yolo26DepthM(model) => save_depth!(model.forward(input)),
-            RuntimeModel::Yolo26DepthL(model) => save_depth!(model.forward(input)),
-            RuntimeModel::Yolo26DepthX(model) => save_depth!(model.forward(input)),
-            RuntimeModel::Yolo11ClsN(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo11ClsS(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo11ClsM(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo11ClsL(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo11ClsX(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolov8ClsN(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolov8ClsS(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolov8ClsM(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolov8ClsL(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolov8ClsX(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo26ClsN(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo26ClsS(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo26ClsM(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo26ClsL(model) => save_classify!(model.forward(input)),
-            RuntimeModel::Yolo26ClsX(model) => save_classify!(model.forward(input)),
         }
         written.push((case.into(), filename));
     }
     Ok(written)
-}
-
-fn save_segment(
-    boxes: Tensor<3>,
-    scores: Tensor<3>,
-    coefficients: Tensor<3>,
-    prototypes: Tensor<4>,
-    path: &Path,
-) -> Result<()> {
-    let module = SegmentReference {
-        boxes: Param::from_tensor(boxes),
-        scores: Param::from_tensor(scores),
-        coefficients: Param::from_tensor(coefficients),
-        prototypes: Param::from_tensor(prototypes),
-    };
-    save_reference(&module, path)
 }
 
 fn save_reference<M: Module + ModuleSnapshot>(module: &M, path: &Path) -> Result<()> {

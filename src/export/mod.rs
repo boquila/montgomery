@@ -12,15 +12,16 @@ pub mod spec;
 
 use std::{
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use sha2::{Digest, Sha256};
-
-use crate::{LoadMode, ModelId, PredictOptions, Predictor, Result};
+use crate::{
+    ModelId, PredictOptions, Predictor, Result,
+    artifact::{ArtifactMetadata, LoadMode, sha256_file},
+    models::efficientnetv2::EfficientConfig,
+};
 
 pub use manifest::PublishedArtifact as OnnxArtifact;
 pub use spec::{ExternalDataPolicy, OnnxPrecision, OnnxProfile};
@@ -60,10 +61,8 @@ pub enum CheckpointState {
 impl OnnxExportOptions {
     /// Resolve the model identity and trained input size from the artifact before exporting.
     pub fn from_burnpack(path: &Path, output: PathBuf) -> Result<(ModelId, Self)> {
-        let metadata = Predictor::model_metadata(path)?;
-        let model = metadata
-            .model_id
-            .expect("model_metadata requires a model ID");
+        let metadata = ArtifactMetadata::read(path)?;
+        let model = metadata.model_id;
         let mut options = Self::for_model(model, output);
         if (model.task() != crate::ModelTask::Classification
             || matches!(model, ModelId::EfficientNet(_)))
@@ -139,7 +138,7 @@ fn export_onnx_inner(
     let yolox_repo = options
         .yolox_repo
         .clone()
-        .unwrap_or_else(|| repository.join("target/yolox-ref/YOLOX-0.1.1rc0"));
+        .unwrap_or_else(|| repository.join(".montgomery-local/yolox-ref/YOLOX-0.1.1rc0"));
 
     run_python(
         &python,
@@ -264,13 +263,13 @@ fn export_staged(
     let (git_commit, git_dirty) = git_identity(repository);
     let preprocessing = match spec.family {
         ExportFamily::Efficientnetv2 => match model_id {
-            ModelId::EfficientNet(crate::EfficientConfig::SpeciesCrop) => {
+            ModelId::EfficientNet(EfficientConfig::SpeciesCrop) => {
                 "caller-supplied crop resized bilinearly to the square input without antialiasing; RGB in [0,1]"
             }
-            ModelId::EfficientNet(crate::EfficientConfig::SpeciesFull) => {
+            ModelId::EfficientNet(EfficientConfig::SpeciesFull) => {
                 "trim 30 percent of height (up to 400 pixels), centered; resize bilinearly without antialiasing; RGB in [0,1]"
             }
-            ModelId::EfficientNet(crate::EfficientConfig::Large) => {
+            ModelId::EfficientNet(EfficientConfig::Large) => {
                 "bicubic shortest-edge resize and center crop to input size; unit RGB; normalization inside graph"
             }
             _ => {
@@ -552,7 +551,7 @@ fn resolve_python(repository: &Path, explicit: Option<&Path>) -> Result<PathBuf>
         .map(Path::to_owned)
         .or_else(|| env::var_os("MONTGOMERY_ONNX_PYTHON").map(PathBuf::from))
         .unwrap_or_else(|| {
-            let root = repository.join("target/.venv");
+            let root = repository.join(".montgomery-local/.venv");
             if cfg!(windows) {
                 root.join("Scripts/python.exe")
             } else {
@@ -561,7 +560,7 @@ fn resolve_python(repository: &Path, explicit: Option<&Path>) -> Result<PathBuf>
         });
     if !candidate.is_file() {
         return Err(format!(
-            "Python environment preflight: {} is missing. Create the export environment with:\n  uv venv --python 3.13 target/.venv\n  uv pip install --python {} -r tools/onnx/requirements.lock.txt\nNo packages were installed automatically.",
+            "Python environment preflight: {} is missing. Create the export environment with:\n  uv venv --python 3.13 .montgomery-local/.venv\n  uv pip install --python {} -r tools/onnx/requirements.lock.txt\nNo packages were installed automatically.",
             candidate.display(),
             candidate.display()
         )
@@ -645,20 +644,6 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
     } else {
         Ok(env::current_dir()?.join(path))
     }
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn git_identity(root: &Path) -> (String, bool) {
