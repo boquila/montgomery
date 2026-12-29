@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Download verified official checkpoints and pack the demo's five nano models.
 
-All intermediates, models, and the native packer build stay in examples/web/target.
+Reuse verified checkpoints in .montgomery-local/. Cargo's target/ holds only build output.
 The CPU-only Python environment is defined beside this script. Runtime inference
 uses Rust/Burn; Python is only needed to prepare a fresh set of artifacts.
 """
@@ -9,22 +9,19 @@ uses Rust/Burn; Python is only needed to prepare a fresh set of artifacts.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from urllib.request import urlopen
+import tempfile
 
 DEMO = Path(__file__).resolve().parents[1]
 REPO = DEMO.parents[1]
 TARGET = DEMO / "target"
 
-
-def digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+sys.path.insert(0, str(REPO / "tools"))
+from asset_cache import cached_asset
 
 
 def run(*args: object) -> None:
@@ -36,7 +33,7 @@ def main() -> None:
     parser.add_argument("--packer", type=Path, help="Use an already-built montgomery executable")
     args = parser.parse_args()
     manifest = json.loads((DEMO / "models.json").read_text())
-    checkpoints = TARGET / "checkpoints"
+    checkpoints = REPO / ".montgomery-local"
     artifacts = TARGET / "models"
     checkpoints.mkdir(parents=True, exist_ok=True)
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -51,30 +48,17 @@ def main() -> None:
 
     for model in manifest["models"]:
         name = model["name"]
-        checkpoint = checkpoints / f"{name}.pt"
-        if not checkpoint.exists():
-            temporary = checkpoint.with_suffix(".download")
-            try:
-                url = f'{manifest["release_url"]}/{name}.pt'
-                print(f"Downloading {url}", flush=True)
-                with urlopen(url, timeout=120) as response, temporary.open("wb") as output:
-                    while chunk := response.read(1024 * 1024):
-                        output.write(chunk)
-                if digest(temporary) != model["sha256"]:
-                    raise ValueError(f"Checksum mismatch for {name}; refusing to load the checkpoint")
-                temporary.replace(checkpoint)
-            finally:
-                temporary.unlink(missing_ok=True)
-        if digest(checkpoint) != model["sha256"]:
-            raise ValueError(f"Checksum mismatch for cached {checkpoint}")
+        url = f'{manifest["release_url"]}/{name}.pt'
+        checkpoint = cached_asset(checkpoints, url, f"{name}.pt", model["sha256"])
 
-        state = checkpoints / f"{name}-state.pt"
-        run(sys.executable, REPO / "tools/export_checkpoint_state.py", checkpoint, state)
         # Replace the old artifact only after a complete, successful pack.
         staged = artifacts / f"{name}.staging.bpk"
         staged.unlink(missing_ok=True)
         try:
-            run(packer, "pack-weights", "--architecture", name, "--state", state, "--output", staged)
+            with tempfile.TemporaryDirectory(dir=checkpoints) as scratch:
+                state = Path(scratch) / f"{name}-state.pt"
+                run(sys.executable, REPO / "tools/export_checkpoint_state.py", checkpoint, state)
+                run(packer, "pack-weights", "--architecture", name, "--state", state, "--output", staged)
             staged.replace(artifacts / f"{name}.bpk")
         finally:
             staged.unlink(missing_ok=True)

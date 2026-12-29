@@ -2,7 +2,7 @@
 
 ``batch`` is a torch file containing ``images`` ([B,3,H,W], raw 0..255 RGB) and ``targets``
 ([B,M,5], class/cx/cy/w/h pixels). The official source checkout is assembled through the same
-Apache-2.0 shim as ``export_yolox_fixtures.py``. Generated output belongs under ``target/``.
+Apache-2.0 shim as ``export_yolox_fixtures.py``. Generated output belongs under ``.montgomery-local/``.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def main() -> None:
     parser.add_argument("batch", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--model", default="yolox-nano", choices=sorted(SCALE_CONFIGS))
-    parser.add_argument("--yolox-repo", type=Path, default=Path("target/yolox-ref/YOLOX-0.1.1rc0"))
+    parser.add_argument("--yolox-repo", type=Path, default=Path(".montgomery-local/yolox-ref/YOLOX-0.1.1rc0"))
     args = parser.parse_args()
     shim = args.output.parent / "yolox-training-ref-shim"
     build_shim(args.yolox_repo, shim)

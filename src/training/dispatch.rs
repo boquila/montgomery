@@ -102,131 +102,53 @@ macro_rules! classification_task {
     )+ };
 }
 
-// One table for exhaustive task matches and concrete classifier construction.
-// EfficientNetV2 carries its config directly in the model ID.
-macro_rules! classifiers {
-    ($($id:ident => $model:ident, $config:ident;)+) => {
-        macro_rules! classifier_ids {
-            () => { ModelId::EfficientNet(_) $(| ModelId::$id)+ };
-        }
-        macro_rules! dispatch_classifier {
-            ($architecture:expr, $run:ident) => {
-                match $architecture {
-                    ModelId::EfficientNet(config) => $run!(config),
-                    $(ModelId::$id => $run!($config),)+
-                    _ => return Err("model is not a supported classifier".into()),
-                }
-            };
-        }
-        classification_task!(crate::models::efficientnetv2::EfficientNet, $($model),+);
-    };
-}
+classification_task!(
+    crate::models::efficientnetv2::EfficientNet,
+    Yolo11ClsN,
+    Yolo11ClsS,
+    Yolo11ClsM,
+    Yolo11ClsL,
+    Yolo11ClsX,
+    Yolo26ClsN,
+    Yolo26ClsS,
+    Yolo26ClsM,
+    Yolo26ClsL,
+    Yolo26ClsX,
+    Yolov8ClsN,
+    Yolov8ClsS,
+    Yolov8ClsM,
+    Yolov8ClsL,
+    Yolov8ClsX,
+);
 
-classifiers! {
-    Yolo11NCls => Yolo11ClsN, Yolo11ClsNConfig;
-    Yolo11SCls => Yolo11ClsS, Yolo11ClsSConfig;
-    Yolo11MCls => Yolo11ClsM, Yolo11ClsMConfig;
-    Yolo11LCls => Yolo11ClsL, Yolo11ClsLConfig;
-    Yolo11XCls => Yolo11ClsX, Yolo11ClsXConfig;
-    Yolo26NCls => Yolo26ClsN, Yolo26ClsNConfig;
-    Yolo26SCls => Yolo26ClsS, Yolo26ClsSConfig;
-    Yolo26MCls => Yolo26ClsM, Yolo26ClsMConfig;
-    Yolo26LCls => Yolo26ClsL, Yolo26ClsLConfig;
-    Yolo26XCls => Yolo26ClsX, Yolo26ClsXConfig;
-    Yolov8NCls => Yolov8ClsN, Yolov8ClsNConfig;
-    Yolov8SCls => Yolov8ClsS, Yolov8ClsSConfig;
-    Yolov8MCls => Yolov8ClsM, Yolov8ClsMConfig;
-    Yolov8LCls => Yolov8ClsL, Yolov8ClsLConfig;
-    Yolov8XCls => Yolov8ClsX, Yolov8ClsXConfig;
-}
-pub(super) use {classifier_ids, dispatch_classifier};
-
-/// Resolve architecture semantics once before entering a monomorphized family-specific loop.
+/// Architecture semantics shared by all scales. Inference-only tasks expose geometry only.
 pub const fn recipe_for(model: ModelId) -> TrainingRecipe {
-    use ModelId::*;
-    match model {
-        YoloxNano | YoloxTiny | YoloxS | YoloxM | YoloxL | YoloxX => TrainingRecipe {
-            loss: LossFamily::YoloxSimOta,
-            levels: 3,
-            reg_max: 1,
-            end_to_end: false,
-        },
-        DinoEmbeddings(_) => TrainingRecipe {
-            loss: LossFamily::Embeddings,
-            levels: 1,
-            reg_max: 0,
-            end_to_end: false,
-        },
-        DinoPoints(_) | Yolo26NPoint | Yolo26SPoint | Yolo26MPoint | Yolo26LPoint
-        | Yolo26XPoint => TrainingRecipe {
-            loss: LossFamily::PointHeatmap,
-            levels: 1,
-            reg_max: 0,
-            end_to_end: false,
-        },
-        Yolov3TinyU => TrainingRecipe {
-            loss: LossFamily::TalDfl,
-            levels: 2,
-            reg_max: 16,
-            end_to_end: false,
-        },
-        Yolov10N | Yolov10S | Yolov10M | Yolov10B | Yolov10L | Yolov10X => TrainingRecipe {
-            loss: LossFamily::Yolov10DualDfl,
-            levels: 3,
-            reg_max: 16,
-            end_to_end: true,
-        },
-        Yolo11N | Yolo11S | Yolo11M | Yolo11L | Yolo11X | Yolov8N | Yolov8S | Yolov8M | Yolov8L
-        | Yolov8X | Yolo12N | Yolo12S | Yolo12M | Yolo12L | Yolo12X => TrainingRecipe {
-            loss: LossFamily::TalDfl,
-            levels: 3,
-            reg_max: 16,
-            end_to_end: false,
-        },
-        Yolo11NSeg | Yolo11SSeg | Yolo11MSeg | Yolo11LSeg | Yolo11XSeg | Yolov8NSeg
-        | Yolov8SSeg | Yolov8MSeg | Yolov8LSeg | Yolov8XSeg => TrainingRecipe {
-            loss: LossFamily::TalDflSegment,
-            levels: 3,
-            reg_max: 16,
-            end_to_end: false,
-        },
-        Yolo26N | Yolo26S | Yolo26M | Yolo26L | Yolo26X => TrainingRecipe {
-            loss: LossFamily::Yolo26DualDirect,
-            levels: 3,
-            reg_max: 1,
-            end_to_end: true,
-        },
-        Yolo26NSeg | Yolo26SSeg | Yolo26MSeg | Yolo26LSeg | Yolo26XSeg => TrainingRecipe {
-            loss: LossFamily::Yolo26DualSegment,
-            levels: 3,
-            reg_max: 1,
-            end_to_end: true,
-        },
-        // Semantic models are inference-only: the native trainer rejects them before any
-        // loss is built, so this recipe is unreachable. It carries the family's real
-        // geometry (three backbone levels feeding a stride-8 head) for introspection.
-        Yolo26NSem | Yolo26SSem | Yolo26MSem | Yolo26LSem | Yolo26XSem => TrainingRecipe {
-            loss: LossFamily::Semantic,
-            levels: 3,
-            reg_max: 0,
-            end_to_end: false,
-        },
-        // Depth models are inference-only for the same reason (three backbone levels
-        // feeding a stride-4 head).
-        Yolo26NDepth | Yolo26SDepth | Yolo26MDepth | Yolo26LDepth | Yolo26XDepth => {
-            TrainingRecipe {
-                loss: LossFamily::Depth,
-                levels: 3,
-                reg_max: 0,
-                end_to_end: false,
-            }
-        }
-        classifier_ids!() => TrainingRecipe {
-            loss: LossFamily::Classification,
-            levels: 0,
-            reg_max: 0,
-            end_to_end: false,
-        },
+    use crate::{ModelFamily as Family, ModelTask as Task};
+
+    let (loss, levels, reg_max) = match (model.task(), model.family()) {
+        (Task::Detection, Family::Yolox) => (LossFamily::YoloxSimOta, 3, 1),
+        (Task::Detection, Family::Yolov3Tiny) => (LossFamily::TalDfl, 2, 16),
+        (Task::Detection, Family::Yolov10) => (LossFamily::Yolov10DualDfl, 3, 16),
+        (Task::Detection, Family::Yolo26) => (LossFamily::Yolo26DualDirect, 3, 1),
+        (Task::Detection, _) => (LossFamily::TalDfl, 3, 16),
+        (Task::Segmentation, Family::Yolo26) => (LossFamily::Yolo26DualSegment, 3, 1),
+        (Task::Segmentation, _) => (LossFamily::TalDflSegment, 3, 16),
+        (Task::Classification, _) => (LossFamily::Classification, 0, 0),
+        (Task::PointDetection, _) => (LossFamily::PointHeatmap, 1, 0),
+        (Task::Embeddings, _) => (LossFamily::Embeddings, 1, 0),
+        (Task::Semantic, _) => (LossFamily::Semantic, 3, 0),
+        (Task::Depth, _) => (LossFamily::Depth, 3, 0),
+    };
+    TrainingRecipe {
+        loss,
+        levels,
+        reg_max,
+        end_to_end: matches!(
+            loss,
+            LossFamily::Yolov10DualDfl
+                | LossFamily::Yolo26DualDirect
+                | LossFamily::Yolo26DualSegment
+        ),
     }
 }
 
@@ -297,7 +219,7 @@ impl TrainableTask for Yolov3Tiny {
     }
 }
 
-macro_rules! yolo11_detect_task {
+macro_rules! dfl_detect_task {
     ($($model:ty),+ $(,)?) => {$ (
         impl TrainableTask for $model {
             type Batch = DetectionBatch;
@@ -323,7 +245,7 @@ macro_rules! yolo11_detect_task {
     )+ };
 }
 
-yolo11_detect_task!(
+dfl_detect_task!(
     Yolo11N, Yolo11S, Yolo11M, Yolo11L, Yolo11X, Yolov8N, Yolov8S, Yolov8M, Yolov8L, Yolov8X,
     Yolo12N, Yolo12S, Yolo12M, Yolo12L, Yolo12X,
 );
@@ -443,7 +365,7 @@ macro_rules! segment_batch_adapters {
     };
 }
 
-macro_rules! yolo11_segment_task {
+macro_rules! dfl_segment_task {
     ($($model:ty),+ $(,)?) => {$ (
         segment_batch_adapters!($model);
         impl $model {
@@ -477,7 +399,7 @@ macro_rules! yolo11_segment_task {
     )+ };
 }
 
-yolo11_segment_task!(
+dfl_segment_task!(
     Yolo11SegN, Yolo11SegS, Yolo11SegM, Yolo11SegL, Yolo11SegX, Yolov8SegN, Yolov8SegS, Yolov8SegM,
     Yolov8SegL, Yolov8SegX,
 );

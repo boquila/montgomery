@@ -25,13 +25,6 @@ use burn::{
     tensor::{Device, Tensor},
 };
 
-#[cfg(feature = "pretrained")]
-use burn_pack::Error as BurnpackError;
-#[cfg(feature = "pretrained")]
-use burn_store::{
-    BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot, PytorchStore, PytorchStoreError,
-};
-
 use super::blocks::{
     C2Psa, C2PsaConfig, C3k2, C3k2C3k, C3k2C3kConfig, C3k2Config, Conv, ConvConfig, Sppf,
     SppfConfig, upsample_nearest_2x,
@@ -45,9 +38,6 @@ fold_children!(Yolo26SemanticBodySmall, Yolo26SemanticBodyLarge => [
     model_0, model_1, model_2, model_3, model_4, model_5, model_6,
     model_7, model_8, model_9, model_10, model_13, model_16
 ]);
-
-#[cfg(feature = "pretrained")]
-use super::weights;
 
 /// Number of Cityscapes classes the official YOLO26-sem checkpoints were trained on.
 ///
@@ -216,32 +206,8 @@ macro_rules! p3_body_forward {
 p3_body_forward!(Yolo26SemanticBodySmall);
 p3_body_forward!(Yolo26SemanticBodyLarge);
 
-/// Build the PyTorch-state store shared by every YOLO26-sem scale variant.
-///
-/// The body is layers 0-16 (identical indices to the detect checkpoint; layers 11/12/14/15
-/// carry no tensors) and the head is `model.17.classifier`. The training-only `aux_head`
-/// keys are intentionally unmapped and ignored on import.
-#[cfg(feature = "pretrained")]
-fn pytorch_store(path: impl Into<std::path::PathBuf>) -> PytorchStore {
-    PytorchStore::from_file(path)
-        .with_top_level_key("model")
-        // Body layers retain their Ultralytics graph indices. The head is model.17, so this
-        // rule must not match it.
-        .with_key_remapping("model\\.([0-9]|1[0-6])\\.(.+)", "body.model_$1.$2")
-        // model.17.classifier.0 is the 3x3 Conv, model.17.classifier.1 the 1x1 projection.
-        .with_key_remapping(
-            "model\\.17\\.classifier\\.0\\.conv\\.(.+)",
-            "head.classifier_0.conv.$1",
-        )
-        .with_key_remapping(
-            "model\\.17\\.classifier\\.0\\.bn\\.(.+)",
-            "head.classifier_0.bn.$1",
-        )
-        .with_key_remapping("model\\.17\\.classifier\\.1\\.(.+)", "head.classifier_1.$1")
-}
-
 macro_rules! sem_model {
-    ($model:ident, $config:ident, $body_struct:ident, $body_config:ident, $p3_channels:expr, $id:literal, $doc:expr) => {
+    ($model:ident, $config:ident, $body_struct:ident, $body_config:ident, $p3_channels:expr, $doc:expr) => {
         #[doc = $doc]
         #[derive(Module, Debug)]
         pub struct $model {
@@ -259,43 +225,13 @@ macro_rules! sem_model {
             pub fn forward(&self, input: Tensor<4>) -> SemanticOutput {
                 self.head.forward(self.body.forward(input))
             }
+        }
 
-            /// Import tensor-only state exported from an official Ultralytics checkpoint.
-            #[cfg(feature = "pretrained")]
-            pub fn load_pytorch_weights(
-                &mut self,
-                path: impl Into<std::path::PathBuf>,
-            ) -> Result<(), PytorchStoreError> {
-                let mut store = pytorch_store(path);
-                self.load_from(&mut store).map(|_| ())
-            }
+        yolo_weights!($model, $config);
 
-            /// Load Montgomery's versioned, half-precision native Burnpack artifact.
-            #[cfg(feature = "pretrained")]
-            pub fn load_burnpack_weights(
-                &mut self,
-                path: impl Into<std::path::PathBuf>,
-            ) -> Result<(), BurnpackError> {
-                let mut store = BurnpackStore::from_file(path.into())
-                    .with_from_adapter(HalfPrecisionAdapter::new());
-                self.load_from(&mut store).map(|_| ())
-            }
-
-            /// Save a versioned native artifact. Existing files are deliberately not overwritten.
-            #[cfg(feature = "pretrained")]
-            pub fn save_burnpack_weights(
-                &self,
-                path: impl Into<std::path::PathBuf>,
-            ) -> Result<(), BurnpackError> {
-                let mut store = BurnpackStore::from_file(path.into())
-                    .metadata("montgomery.artifact-format", weights::artifact_format($id))
-                    .metadata("montgomery.model", $id)
-                    .metadata("montgomery.classes", "cityscapes-19")
-                    .metadata("montgomery.precision", "f16")
-                    .metadata("montgomery.source", "ultralytics-v8.4")
-                    .metadata("montgomery.license", "AGPL-3.0")
-                    .with_to_adapter(HalfPrecisionAdapter::new());
-                self.save_into(&mut store)
+        impl crate::runtime::Dense for $model {
+            fn predict_map(&self, input: Tensor<4>) -> Tensor<4> {
+                self.forward(input).logits
             }
         }
 
@@ -325,7 +261,6 @@ sem_model!(
     Yolo26SemanticBodySmall,
     Yolo26SemanticBodyNConfig,
     64,
-    "yolo26n-sem",
     "Native Burn YOLO26n-sem semantic-segmentation model."
 );
 sem_model!(
@@ -334,7 +269,6 @@ sem_model!(
     Yolo26SemanticBodySmall,
     Yolo26SemanticBodySConfig,
     128,
-    "yolo26s-sem",
     "Native Burn YOLO26s-sem semantic-segmentation model."
 );
 sem_model!(
@@ -343,7 +277,6 @@ sem_model!(
     Yolo26SemanticBodyLarge,
     Yolo26SemanticBodyMConfig,
     256,
-    "yolo26m-sem",
     "Native Burn YOLO26m-sem semantic-segmentation model."
 );
 sem_model!(
@@ -352,7 +285,6 @@ sem_model!(
     Yolo26SemanticBodyLarge,
     Yolo26SemanticBodyLConfig,
     256,
-    "yolo26l-sem",
     "Native Burn YOLO26l-sem semantic-segmentation model."
 );
 sem_model!(
@@ -361,7 +293,6 @@ sem_model!(
     Yolo26SemanticBodyLarge,
     Yolo26SemanticBodyXConfig,
     384,
-    "yolo26x-sem",
     "Native Burn YOLO26x-sem semantic-segmentation model."
 );
 
@@ -537,376 +468,66 @@ mod tests {
 #[cfg(all(test, feature = "pretrained"))]
 mod parity_tests {
     use super::*;
-    use burn::tensor::{ElementConversion, TensorData};
+    use crate::models::golden::GoldenFixture;
+    use crate::models::ultralytics::parity;
 
-    use serde::Deserialize;
-    use std::collections::BTreeMap;
+    fn assert_parity_tensors(
+        features: Yolo26SemanticFeatures,
+        head: &SemanticHead,
+        fixture: &GoldenFixture,
+    ) {
+        let p3 = features.p3.clone();
+        let p4_aux = features.p4_aux.clone();
+        let output = head.forward(features);
 
-    #[derive(Deserialize)]
-    struct GoldenFixture {
-        format: String,
-        model: String,
-        tensors: BTreeMap<String, GoldenTensor>,
+        fixture.check("body_p3", p3);
+        fixture.check("body_p4_aux", p4_aux);
+        fixture.check("logits", output.logits);
     }
 
-    #[derive(Deserialize)]
-    struct GoldenTensor {
-        shape: Vec<usize>,
-        mean: f64,
-        rms: f64,
-        min: f64,
-        max: f64,
-        samples: Vec<(usize, f64)>,
-    }
-
-    fn assert_golden<const D: usize>(name: &str, actual: Tensor<D>, expected: &GoldenTensor) {
-        assert_eq!(actual.dims().to_vec(), expected.shape, "{name} shape");
-        let values: Vec<f64> = actual
-            .into_data()
-            .iter::<f32>()
-            .map(|value| value.elem::<f64>())
-            .collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let rms =
-            (values.iter().map(|value| value * value).sum::<f64>() / values.len() as f64).sqrt();
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let close =
-            |actual: f64, expected: f64| (actual - expected).abs() <= 2e-4 + expected.abs() * 2e-4;
-
-        assert!(
-            close(mean, expected.mean),
-            "{name} mean: {mean} != {}",
-            expected.mean
-        );
-        assert!(
-            close(rms, expected.rms),
-            "{name} rms: {rms} != {}",
-            expected.rms
-        );
-        assert!(
-            close(min, expected.min),
-            "{name} min: {min} != {}",
-            expected.min
-        );
-        assert!(
-            close(max, expected.max),
-            "{name} max: {max} != {}",
-            expected.max
-        );
-        for &(index, expected_value) in &expected.samples {
-            let actual_value = values[index];
-            assert!(
-                close(actual_value, expected_value),
-                "{name}[{index}]: {actual_value} != {expected_value}"
-            );
-        }
-    }
-
-    fn load_reference_image(id: &str, device: &Device) -> Tensor<4> {
-        let image = image::open(format!("target/{id}-preprocessed-reference.png"))
-            .unwrap()
-            .into_rgb8();
-        let shape = [image.height() as usize, image.width() as usize, 3];
-        Tensor::<3>::from_data(
-            TensorData::new(image.into_raw(), shape).convert::<f32>(),
-            device,
-        )
-        .permute([2, 0, 1])
-        .unsqueeze::<4>()
-            / 255.0
-    }
-
-    macro_rules! checkpoint_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Run manually after converting the official checkpoint. Kept ignored in CI because
-            /// the source checkpoint is an external AGPL asset.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(concat!("target/", $id, "-state.pt"));
-                assert!(
-                    checkpoint.exists(),
-                    "convert {}.pt with tools/export_checkpoint_state.py first",
-                    $id
-                );
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_pytorch_weights(checkpoint).unwrap();
-                        let output = model.forward(Tensor::zeros([1, 3, 64, 64], &device));
-                        assert_eq!(output.logits.dims(), [1, NUM_CLASSES, 8, 8]);
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    macro_rules! golden_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolo26::weights::artifact_filename($id)
-                ));
-                let fixture: GoldenFixture = serde_json::from_slice(
-                    &std::fs::read(format!("target/{}-golden-v1.json", $id)).unwrap_or_else(|_| {
-                        panic!(
-                            "generate fixtures with tools/export_yolo26_sem_fixtures.py --model {}",
-                            $id
-                        )
-                    }),
-                )
-                .unwrap();
-                assert_eq!(fixture.format, "montgomery-ultralytics-golden-v1");
-                assert_eq!(fixture.model, $id);
-
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let features = model.body.forward(load_reference_image($id, &device));
-                        let p3 = features.p3.clone();
-                        let p4_aux = features.p4_aux.clone();
-                        let output = model.head.forward(features);
-
-                        assert_golden("body_p3", p3, fixture.tensors.get("body_p3").unwrap());
-                        assert_golden(
-                            "body_p4_aux",
-                            p4_aux,
-                            fixture.tensors.get("body_p4_aux").unwrap(),
-                        );
-                        assert_golden(
-                            "logits",
-                            output.logits,
-                            fixture.tensors.get("logits").unwrap(),
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    macro_rules! latency_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Measure single-image batch-1 inference latency with the packed native artifact on
-            /// the Flex CPU backend. Run with
-            /// `cargo test --release <id> -- --ignored --nocapture --test-threads 1` after the
-            /// weight-prep loop.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolo26::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = Tensor::<4>::zeros([1, 3, 640, 640], &device);
-                        const WARMUP_RUNS: usize = 3;
-                        const TIMED_RUNS: usize = 10;
-
-                        for _ in 0..WARMUP_RUNS {
-                            let output = model.forward(input.clone());
-                            let _ = output.logits.sum().into_data();
-                        }
-                        let mut samples = Vec::with_capacity(TIMED_RUNS);
-                        for _ in 0..TIMED_RUNS {
-                            let started = std::time::Instant::now();
-                            let output = model.forward(input.clone());
-                            let _ = output.logits.sum().into_data();
-                            samples.push(started.elapsed().as_secs_f64() * 1e3);
-                        }
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let median = samples[samples.len() / 2];
-                        let min = samples[0];
-                        println!(
-                            "{:>11}: {:>7.1} ms median, {:>7.1} ms min  (single image, batch 1, 640 px, {TIMED_RUNS} runs)",
-                            $id, median, min,
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    #[cfg(feature = "gpu")]
-    macro_rules! gpu_latency_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Measure single-image batch-1 inference latency with the packed native artifact on
-            /// the Wgpu GPU backend. Requires the gpu feature and a packed native artifact.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolo26::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let (device, adapter) = crate::default_wgpu_device();
-                println!("GPU adapter: {adapter}");
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = Tensor::<4>::zeros([1, 3, 640, 640], &device);
-                        const WARMUP_RUNS: usize = 3;
-                        const TIMED_RUNS: usize = 10;
-
-                        for _ in 0..WARMUP_RUNS {
-                            let output = model.forward(input.clone());
-                            let _ = output.logits.sum().into_data();
-                        }
-                        let mut samples = Vec::with_capacity(TIMED_RUNS);
-                        for _ in 0..TIMED_RUNS {
-                            let started = std::time::Instant::now();
-                            let output = model.forward(input.clone());
-                            let _ = output.logits.sum().into_data();
-                            samples.push(started.elapsed().as_secs_f64() * 1e3);
-                        }
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let median = samples[samples.len() / 2];
-                        let min = samples[0];
-                        println!(
-                            "{:>11}: {:>7.1} ms median, {:>7.1} ms min  (single image, batch 1, 640 px, {TIMED_RUNS} runs, Wgpu GPU)",
-                            $id, median, min,
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    checkpoint_test!(
+    parity::model_tests!(
+        "yolo26n-sem",
+        Yolo26SemNConfig,
+        assert_parity_tensors,
         yolo26n_sem_imports_official_checkpoint_and_runs_forward,
-        Yolo26SemNConfig,
-        "yolo26n-sem"
-    );
-    checkpoint_test!(
-        yolo26s_sem_imports_official_checkpoint_and_runs_forward,
-        Yolo26SemSConfig,
-        "yolo26s-sem"
-    );
-    checkpoint_test!(
-        yolo26m_sem_imports_official_checkpoint_and_runs_forward,
-        Yolo26SemMConfig,
-        "yolo26m-sem"
-    );
-    checkpoint_test!(
-        yolo26l_sem_imports_official_checkpoint_and_runs_forward,
-        Yolo26SemLConfig,
-        "yolo26l-sem"
-    );
-    checkpoint_test!(
-        yolo26x_sem_imports_official_checkpoint_and_runs_forward,
-        Yolo26SemXConfig,
-        "yolo26x-sem"
-    );
-
-    golden_test!(
         yolo26n_sem_matches_ultralytics_golden_tensors,
-        Yolo26SemNConfig,
-        "yolo26n-sem"
-    );
-    golden_test!(
-        yolo26s_sem_matches_ultralytics_golden_tensors,
-        Yolo26SemSConfig,
-        "yolo26s-sem"
-    );
-    golden_test!(
-        yolo26m_sem_matches_ultralytics_golden_tensors,
-        Yolo26SemMConfig,
-        "yolo26m-sem"
-    );
-    golden_test!(
-        yolo26l_sem_matches_ultralytics_golden_tensors,
-        Yolo26SemLConfig,
-        "yolo26l-sem"
-    );
-    golden_test!(
-        yolo26x_sem_matches_ultralytics_golden_tensors,
-        Yolo26SemXConfig,
-        "yolo26x-sem"
-    );
-
-    latency_test!(
         yolo26n_sem_measures_single_inference_latency,
-        Yolo26SemNConfig,
-        "yolo26n-sem"
-    );
-    latency_test!(
-        yolo26s_sem_measures_single_inference_latency,
-        Yolo26SemSConfig,
-        "yolo26s-sem"
-    );
-    latency_test!(
-        yolo26m_sem_measures_single_inference_latency,
-        Yolo26SemMConfig,
-        "yolo26m-sem"
-    );
-    latency_test!(
-        yolo26l_sem_measures_single_inference_latency,
-        Yolo26SemLConfig,
-        "yolo26l-sem"
-    );
-    latency_test!(
-        yolo26x_sem_measures_single_inference_latency,
-        Yolo26SemXConfig,
-        "yolo26x-sem"
-    );
-
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
         yolo26n_sem_measures_single_inference_latency_gpu,
-        Yolo26SemNConfig,
-        "yolo26n-sem"
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26s_sem_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26s-sem",
         Yolo26SemSConfig,
-        "yolo26s-sem"
+        assert_parity_tensors,
+        yolo26s_sem_imports_official_checkpoint_and_runs_forward,
+        yolo26s_sem_matches_ultralytics_golden_tensors,
+        yolo26s_sem_measures_single_inference_latency,
+        yolo26s_sem_measures_single_inference_latency_gpu,
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26m_sem_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26m-sem",
         Yolo26SemMConfig,
-        "yolo26m-sem"
+        assert_parity_tensors,
+        yolo26m_sem_imports_official_checkpoint_and_runs_forward,
+        yolo26m_sem_matches_ultralytics_golden_tensors,
+        yolo26m_sem_measures_single_inference_latency,
+        yolo26m_sem_measures_single_inference_latency_gpu,
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26l_sem_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26l-sem",
         Yolo26SemLConfig,
-        "yolo26l-sem"
+        assert_parity_tensors,
+        yolo26l_sem_imports_official_checkpoint_and_runs_forward,
+        yolo26l_sem_matches_ultralytics_golden_tensors,
+        yolo26l_sem_measures_single_inference_latency,
+        yolo26l_sem_measures_single_inference_latency_gpu,
     );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolo26x_sem_measures_single_inference_latency_gpu,
+    parity::model_tests!(
+        "yolo26x-sem",
         Yolo26SemXConfig,
-        "yolo26x-sem"
+        assert_parity_tensors,
+        yolo26x_sem_imports_official_checkpoint_and_runs_forward,
+        yolo26x_sem_matches_ultralytics_golden_tensors,
+        yolo26x_sem_measures_single_inference_latency,
+        yolo26x_sem_measures_single_inference_latency_gpu,
     );
 }

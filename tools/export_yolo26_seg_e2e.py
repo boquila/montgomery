@@ -3,8 +3,8 @@
 Runs the official ``<model>.pt`` checkpoint on the reference image with Montgomery's default
 predict settings (conf 0.25, IoU 0.45, CPU) and writes:
 
-- ``target/<model>-e2e-expected.json``: boxes, confidences, and classes in source-image pixels.
-- ``target/<model>-e2e-mask-<i>.png``: each instance mask resampled onto the source-image grid
+- ``.montgomery-local/<model>-e2e-expected.json``: boxes, confidences, and classes in source-image pixels.
+- ``.montgomery-local/<model>-e2e-mask-<i>.png``: each instance mask resampled onto the source-image grid
   with the same letterbox-geometry mapping the Rust runtime uses, so the ignored Rust test can
   compare boolean coverage directly (mask IoU).
 

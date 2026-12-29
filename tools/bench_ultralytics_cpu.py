@@ -54,7 +54,7 @@ def benchmark(checkpoint: str, warmup_runs: int, timed_runs: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("checkpoints", nargs="+", help="official .pt checkpoints under target/")
+    parser.add_argument("checkpoints", nargs="+", help="official .pt checkpoints under .montgomery-local/")
     parser.add_argument("--warmup-runs", type=int, default=3)
     parser.add_argument("--timed-runs", type=int, default=10)
     args = parser.parse_args()

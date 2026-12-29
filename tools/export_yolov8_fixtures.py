@@ -2,7 +2,7 @@
 
 Covers every detect scale (n/s/m/l/x) and the segmentation variants (``yolov8n-seg`` ..
 ``yolov8x-seg``): pass ``--model yolov8s`` with the matching checkpoint. The generated files
-belong in ``target/`` and are intentionally not committed: they are derived from an external
+belong in ``.montgomery-local/`` and are intentionally not committed: they are derived from an external
 Ultralytics checkpoint. The Rust ignored tests consume them to distinguish image preprocessing
 drift from model-graph drift.
 """

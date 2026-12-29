@@ -38,6 +38,21 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    pub(crate) fn ensure_trainable(self) -> crate::Result<()> {
+        match self {
+            Self::Embeddings => Err("DINOv3 embeddings are inference-only".into()),
+            Self::Semantic => Err(
+                "semantic segmentation models are inference-only; native training is not supported"
+                    .into(),
+            ),
+            Self::Depth => Err(
+                "depth estimation models are inference-only; native training is not supported"
+                    .into(),
+            ),
+            Self::Detect | Self::Segment | Self::Classify | Self::PointDetect => Ok(()),
+        }
+    }
+
     pub const fn for_model(model: ModelId) -> Self {
         use crate::ModelTask;
         match model.task() {

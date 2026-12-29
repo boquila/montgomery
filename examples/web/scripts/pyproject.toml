@@ -3,6 +3,7 @@ name = "montgomery-web-models"
 version = "0.0.0"
 requires-python = "==3.11.*"
 dependencies = [
+    "filelock",
     "torch==2.11.0",
     "torchvision==0.26.0",
     "ultralytics==8.4.117",

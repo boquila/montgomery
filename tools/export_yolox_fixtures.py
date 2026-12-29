@@ -4,10 +4,10 @@ Covers every YOLOX scale (nano/tiny/s/m/l/x): pass ``--model yolox-s`` with the 
 checkpoint from the Megvii-BaseDetection/YOLOX release. Unlike the Ultralytics families, the
 reference forward runs the *official* YOLOX PyTorch module sources (Apache-2.0): the script
 assembles a small importable package from a plain YOLOX repository checkout (see ``--yolox-repo``)
-under ``target/`` instead of pip-installing the project, which would require building its C++
+under ``.montgomery-local/`` instead of pip-installing the project, which would require building its C++
 extensions.
 
-The generated files belong in ``target/`` and are intentionally not committed: they are derived
+The generated files belong in ``.montgomery-local/`` and are intentionally not committed: they are derived
 from an external checkpoint. The Rust ignored tests consume them to verify Burn's graph numerics
 against the official implementation at the same preprocessed input.
 """
@@ -160,7 +160,7 @@ def main() -> None:
     parser.add_argument(
         "--yolox-repo",
         type=Path,
-        default=Path("target/yolox-ref/YOLOX-0.1.1rc0"),
+        default=Path(".montgomery-local/yolox-ref/YOLOX-0.1.1rc0"),
         help="plain checkout of the official YOLOX repository matching the checkpoint",
     )
     args = parser.parse_args()

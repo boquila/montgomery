@@ -26,8 +26,8 @@ The released OWL-D uses ViT-H+/16. That is the direct encoder-capacity match. Vi
 Obtain the chosen Meta encoder checkpoint under its DINOv3 License. The conversion tool consumes the original Meta PyTorch tensor dictionary. Runtime inference consumes the resulting Burnpack. The optional state digest identifies the converted FP32 tensors. [DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md)
 
 ```console
-uv run --project tools tools/export_checkpoint_state.py target/dinov3_vits16_pretrain_lvd1689m-08c60483.pth target/dino-state.pt --state-sha256 target/dino-state.sha256
-montgomery pack-weights --architecture dinov3-vits16 --state target/dino-state.pt
+uv run --project tools tools/export_checkpoint_state.py .montgomery-local/dinov3_vits16_pretrain_lvd1689m-08c60483.pth .montgomery-local/dino-state.pt --state-sha256 .montgomery-local/dino-state.sha256
+montgomery pack-weights --architecture dinov3-vits16 --state .montgomery-local/dino-state.pt
 montgomery predict --model dinov3-vits16.bpk --source image.jpg --patch-embeddings --json
 ```
 

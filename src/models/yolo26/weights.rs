@@ -1,18 +1,6 @@
 //! Versioned metadata and simple names for native YOLO26 artifacts.
 
-const ARTIFACT_SCHEMA: &str = "v1";
-
-pub fn artifact_format(model: &str) -> String {
-    format!("{model}-{ARTIFACT_SCHEMA}")
-}
-
-pub fn coco_artifact_filename(model: &str) -> String {
-    format!("{model}.bpk")
-}
-
-pub fn artifact_filename(model: &str) -> String {
-    format!("{model}.bpk")
-}
+pub use crate::models::weights::{artifact_filename, artifact_format, coco_artifact_filename};
 
 /// Import weights named like the point export graph. The backbone uses the upstream
 /// YOLO26 layer indices and the point layers retain their native names.
@@ -24,13 +12,10 @@ pub(crate) fn pack_point_state<M: burn::module::Module + crate::models::point::P
     model_id: crate::ModelId,
     input_size: usize,
 ) -> crate::Result<()> {
-    use burn_store::{BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot, PytorchStore};
+    use burn_store::{BurnpackStore, HalfPrecisionAdapter, ModuleSnapshot};
 
     let stride = model.point_stride();
-    let mut store = PytorchStore::from_file(input)
-        .with_top_level_key("model")
-        .with_key_remapping(r"^model\.([0-9]|1[0-6])\.(.+)$", "body.model_$1.$2");
-    let result = model.load_from(&mut store)?;
+    let result = crate::models::ultralytics::weights::import(model, input.into(), model_id)?;
     if !result.errors.is_empty()
         || !result.missing.is_empty()
         || result

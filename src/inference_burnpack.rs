@@ -15,12 +15,12 @@ pub(super) fn load<M: Module>(
     prepare: impl FnOnce(&mut M),
 ) -> crate::Result<M> {
     if device.is_autodiff() || device.settings().float_dtype != FloatDType::F32 {
-        return crate::load_burnpack(model, store);
+        return crate::artifact::load_burnpack(model, store);
     }
 
     let guard = FoldGuard::default();
     let adapter = HalfPrecisionAdapter::new().chain(guard.clone());
-    crate::apply_burnpack(&mut model, store.with_from_adapter(adapter))?;
+    crate::artifact::apply_burnpack(&mut model, store.with_from_adapter(adapter))?;
     if !guard.unsafe_to_fold.load(Ordering::Relaxed) {
         prepare(&mut model);
     }

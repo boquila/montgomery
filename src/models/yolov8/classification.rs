@@ -16,9 +16,6 @@ use burn::{
     tensor::{Device, Tensor},
 };
 
-#[cfg(feature = "pretrained")]
-use burn_store::{ModuleSnapshot, PytorchStore};
-
 use super::blocks::{BnFlavor, C2f, C2fConfig, Conv, ConvConfig};
 use crate::models::yolo26::classification::{
     ClassificationOutput, ClassifyHead, ClassifyHeadConfig,
@@ -164,569 +161,68 @@ impl Yolov8ClassifyBodyXConfig {
     }
 }
 
-classify_model!(
-    Yolov8ClsN,
-    Yolov8ClsNConfig,
-    Yolov8ClassifyBody,
-    Yolov8ClassifyBodyNConfig,
-    256,
-    "yolov8n-cls",
-    "Native Burn YOLOv8n-cls model.",
-    "Import tensor-only state exported from an official Ultralytics checkpoint."
-);
-
-classify_model!(
-    Yolov8ClsS,
-    Yolov8ClsSConfig,
-    Yolov8ClassifyBody,
-    Yolov8ClassifyBodySConfig,
-    512,
-    "yolov8s-cls",
-    "Native Burn YOLOv8s-cls model.",
-    "Import tensor-only state exported from an official Ultralytics checkpoint."
-);
-
-classify_model!(
-    Yolov8ClsM,
-    Yolov8ClsMConfig,
-    Yolov8ClassifyBody,
-    Yolov8ClassifyBodyMConfig,
-    768,
-    "yolov8m-cls",
-    "Native Burn YOLOv8m-cls model.",
-    "Import tensor-only state exported from an official Ultralytics checkpoint."
-);
-
-classify_model!(
-    Yolov8ClsL,
-    Yolov8ClsLConfig,
-    Yolov8ClassifyBody,
-    Yolov8ClassifyBodyLConfig,
-    1024,
-    "yolov8l-cls",
-    "Native Burn YOLOv8l-cls model.",
-    "Import tensor-only state exported from an official Ultralytics checkpoint."
-);
-
-classify_model!(
-    Yolov8ClsX,
-    Yolov8ClsXConfig,
-    Yolov8ClassifyBody,
-    Yolov8ClassifyBodyXConfig,
-    1280,
-    "yolov8x-cls",
-    "Native Burn YOLOv8x-cls model.",
-    "Import tensor-only state exported from an official Ultralytics checkpoint."
-);
-
-/// Build the PyTorch-state store shared by every YOLOv8-cls scale variant.
-///
-/// The backbone is layers 0-8 and the `Classify` head is model.9: one `Conv` (conv+bn) and one
-/// `nn.Linear` per scale.
-#[cfg(feature = "pretrained")]
-fn pytorch_store(path: impl Into<std::path::PathBuf>) -> PytorchStore {
-    PytorchStore::from_file(path)
-        .with_top_level_key("model")
-        // Backbone layers 0-8 keep their Ultralytics graph indices. The head is model.9, so the
-        // single-digit rule must not match it.
-        .with_key_remapping("model\\.([0-8])\\.(.+)", "body.model_$1.$2")
-        // model.9.conv.{conv,bn}.* is the 1x1 classification convolution.
-        .with_key_remapping("model\\.9\\.conv\\.conv\\.(.+)", "head.conv.conv.$1")
-        .with_key_remapping("model\\.9\\.conv\\.bn\\.(.+)", "head.conv.bn.$1")
-        // model.9.linear.* is the final classifier.
-        .with_key_remapping("model\\.9\\.linear\\.(.+)", "head.linear.$1")
+yolo_models! {
+    classify: ClassifyHead(ClassifyHeadConfig) -> ClassificationOutput, crate::models::yolo26::classification::NUM_CLASSES;
+    Yolov8ClsN(Yolov8ClsNConfig) => Yolov8ClassifyBody(Yolov8ClassifyBodyNConfig) [256];
+    Yolov8ClsS(Yolov8ClsSConfig) => Yolov8ClassifyBody(Yolov8ClassifyBodySConfig) [512];
+    Yolov8ClsM(Yolov8ClsMConfig) => Yolov8ClassifyBody(Yolov8ClassifyBodyMConfig) [768];
+    Yolov8ClsL(Yolov8ClsLConfig) => Yolov8ClassifyBody(Yolov8ClassifyBodyLConfig) [1024];
+    Yolov8ClsX(Yolov8ClsXConfig) => Yolov8ClassifyBody(Yolov8ClassifyBodyXConfig) [1280];
 }
 
 #[cfg(all(test, feature = "pretrained"))]
 mod tests {
     use super::*;
-    use burn::tensor::{ElementConversion, TensorData};
+    use crate::models::ultralytics::parity;
 
-    use serde::Deserialize;
-    use std::collections::BTreeMap;
-
-    #[derive(Deserialize)]
-    struct GoldenFixture {
-        format: String,
-        model: String,
-        tensors: BTreeMap<String, GoldenTensor>,
-    }
-
-    #[derive(Deserialize)]
-    struct GoldenTensor {
-        shape: Vec<usize>,
-        mean: f64,
-        rms: f64,
-        min: f64,
-        max: f64,
-        samples: Vec<(usize, f64)>,
-    }
-
-    fn assert_golden<const D: usize>(name: &str, actual: Tensor<D>, expected: &GoldenTensor) {
-        assert_eq!(actual.dims().to_vec(), expected.shape, "{name} shape");
-        let values: Vec<f64> = actual
-            .into_data()
-            .iter::<f32>()
-            .map(|value| value.elem::<f64>())
-            .collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let rms =
-            (values.iter().map(|value| value * value).sum::<f64>() / values.len() as f64).sqrt();
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let close =
-            |actual: f64, expected: f64| (actual - expected).abs() <= 2e-4 + expected.abs() * 2e-4;
-
-        assert!(
-            close(mean, expected.mean),
-            "{name} mean: {mean} != {}",
-            expected.mean
-        );
-        assert!(
-            close(rms, expected.rms),
-            "{name} rms: {rms} != {}",
-            expected.rms
-        );
-        assert!(
-            close(min, expected.min),
-            "{name} min: {min} != {}",
-            expected.min
-        );
-        assert!(
-            close(max, expected.max),
-            "{name} max: {max} != {}",
-            expected.max
-        );
-        for &(index, expected_value) in &expected.samples {
-            let actual_value = values[index];
-            assert!(
-                close(actual_value, expected_value),
-                "{name}[{index}]: {actual_value} != {expected_value}"
-            );
-        }
-    }
-
-    fn load_reference_image(id: &str, device: &Device) -> Tensor<4> {
-        let image = image::open(format!("target/{id}-preprocessed-reference.png"))
-            .unwrap()
-            .into_rgb8();
-        let shape = [image.height() as usize, image.width() as usize, 3];
-        Tensor::<3>::from_data(
-            TensorData::new(image.into_raw(), shape).convert::<f32>(),
-            device,
-        )
-        .permute([2, 0, 1])
-        .unsqueeze::<4>()
-            / 255.0
-    }
-
-    macro_rules! checkpoint_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Run manually after converting the official checkpoint. Kept ignored in CI because
-            /// the source checkpoint is an external AGPL asset.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(concat!("target/", $id, "-state.pt"));
-                assert!(
-                    checkpoint.exists(),
-                    "convert {}.pt with tools/export_checkpoint_state.py first",
-                    $id
-                );
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_pytorch_weights(checkpoint).unwrap();
-                        let output = model.forward(Tensor::zeros([1, 3, 64, 64], &device));
-                        assert_eq!(
-                            output.probs.dims(),
-                            [1, crate::models::yolo26::classification::NUM_CLASSES]
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    macro_rules! golden_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolov8::weights::artifact_filename($id)
-                ));
-                let fixture: GoldenFixture = serde_json::from_slice(
-                    &std::fs::read(format!("target/{}-golden-v1.json", $id)).unwrap_or_else(|_| {
-                        panic!(
-                            "generate fixtures with tools/export_yolov8_cls_fixtures.py --model {}",
-                            $id
-                        )
-                    }),
-                )
-                .unwrap();
-                assert_eq!(fixture.format, "montgomery-ultralytics-golden-v1");
-                assert_eq!(fixture.model, $id);
-
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = load_reference_image($id, &device);
-                        let backbone = model.body.forward(input);
-                        let output = model.head.forward(backbone.clone());
-
-                        assert_golden(
-                            "backbone_p5",
-                            backbone,
-                            fixture.tensors.get("backbone_p5").unwrap(),
-                        );
-                        assert_golden(
-                            "logits",
-                            output.logits,
-                            fixture.tensors.get("logits").unwrap(),
-                        );
-                        assert_golden("probs", output.probs, fixture.tensors.get("probs").unwrap());
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    macro_rules! latency_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Measure single-image batch-1 inference latency with the packed native artifact on
-            /// the Flex CPU backend at the family's 224 px classify input. Run with
-            /// `cargo test --release <id> -- --ignored --nocapture --test-threads 1` after the
-            /// weight-prep loop.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolov8::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let device = Device::flex();
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = Tensor::<4>::zeros([1, 3, 224, 224], &device);
-                        const WARMUP_RUNS: usize = 3;
-                        const TIMED_RUNS: usize = 10;
-
-                        for _ in 0..WARMUP_RUNS {
-                            let output = model.forward(input.clone());
-                            let _ = output.probs.sum().into_data();
-                        }
-                        let mut samples = Vec::with_capacity(TIMED_RUNS);
-                        for _ in 0..TIMED_RUNS {
-                            let started = std::time::Instant::now();
-                            let output = model.forward(input.clone());
-                            let _ = output.probs.sum().into_data();
-                            samples.push(started.elapsed().as_secs_f64() * 1e3);
-                        }
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let median = samples[samples.len() / 2];
-                        let min = samples[0];
-                        println!(
-                            "{:>11}: {:>7.1} ms median, {:>7.1} ms min  (single image, batch 1, 224 px, {TIMED_RUNS} runs)",
-                            $id, median, min,
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    /// Compare the classification runtime end to end against the official Ultralytics prediction
-    /// on the reference image (top-5 classes and probabilities). Run the generator first:
-    /// `uv run --project tools tools/export_yolov8_cls_fixtures.py target/<id>.pt
-    /// docs/dog_bike_man.jpg target --model <id>`
-    macro_rules! cls_e2e_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                use std::str::FromStr;
-                let expected_path =
-                    std::path::PathBuf::from(format!("target/{}-e2e-expected.json", $id));
-                assert!(
-                    expected_path.exists(),
-                    "generate the official expectation with tools/export_yolov8_cls_fixtures.py first"
-                );
-                #[derive(Deserialize)]
-                struct Expected {
-                    top5: Vec<ExpectedClass>,
-                }
-                #[derive(Deserialize)]
-                struct ExpectedClass {
-                    class_id: usize,
-                    name: String,
-                    confidence: f32,
-                }
-
-                let expected: Expected =
-                    serde_json::from_slice(&std::fs::read(&expected_path).unwrap()).unwrap();
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolov8::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let predictor = crate::Predictor::from_checkpoint(
-                    crate::ModelId::from_str($id).unwrap(),
-                    checkpoint,
-                    Default::default(),
-                )
-                .unwrap();
-                let (image, classifications) = predictor
-                    .predict_classification_path("docs/dog_bike_man.jpg")
-                    .unwrap();
-                let _ = image;
-                assert_eq!(
-                    classifications.len(),
-                    expected.top5.len(),
-                    "top-5 count differs from Ultralytics"
-                );
-                // Flat distributions (near-tied probabilities) can swap adjacent ranks when the
-                // anti-aliased resize rounds differently (PIL vs the Rust transform), so compare
-                // the top-5 class set and per-class probabilities rather than rank order.
-                let mut expected_ids: Vec<usize> =
-                    expected.top5.iter().map(|entry| entry.class_id).collect();
-                expected_ids.sort_unstable();
-                let mut actual_ids: Vec<usize> =
-                    classifications.iter().map(|entry| entry.class_id).collect();
-                actual_ids.sort_unstable();
-                assert_eq!(
-                    actual_ids, expected_ids,
-                    "top-5 class set differs from Ultralytics"
-                );
-                for actual in &classifications {
-                    let expected = expected
-                        .top5
-                        .iter()
-                        .find(|entry| entry.class_id == actual.class_id)
-                        .unwrap();
-                    assert_eq!(actual.class_name, expected.name, "class name table");
-                    let delta = (actual.confidence - expected.confidence).abs();
-                    // The 1000-way softmax is sensitive to the +-1 per-channel rounding of any
-                    // anti-aliased bilinear resize; the golden test pins the graph at 2e-4 on the
-                    // shared canvas, so this delta is preprocessing rounding, not graph drift.
-                    assert!(
-                        delta <= 4.5e-2,
-                        "{} confidence: {} vs {}",
-                        actual.class_name,
-                        actual.confidence,
-                        expected.confidence
-                    );
-                }
-            }
-        };
-    }
-
-    #[cfg(feature = "gpu")]
-    macro_rules! gpu_latency_test {
-        ($fn_name:ident, $config:ty, $id:literal) => {
-            /// Measure single-image batch-1 inference latency with the packed native artifact on
-            /// the Wgpu GPU backend. Requires the gpu feature and a packed native artifact.
-            #[test]
-            #[ignore]
-            fn $fn_name() {
-                let checkpoint = std::path::PathBuf::from(format!(
-                    "target/{}",
-                    crate::models::yolov8::weights::artifact_filename($id)
-                ));
-                assert!(
-                    checkpoint.exists(),
-                    "pack the {} artifact with pack-weights first",
-                    $id
-                );
-                let (device, adapter) = crate::default_wgpu_device();
-                println!("GPU adapter: {adapter}");
-                let worker = std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn(move || {
-                        let mut model = <$config>::default().init(&device);
-                        model.load_burnpack_weights(checkpoint).unwrap();
-                        let input = Tensor::<4>::zeros([1, 3, 224, 224], &device);
-                        const WARMUP_RUNS: usize = 3;
-                        const TIMED_RUNS: usize = 10;
-
-                        for _ in 0..WARMUP_RUNS {
-                            let output = model.forward(input.clone());
-                            let _ = output.probs.sum().into_data();
-                        }
-                        let mut samples = Vec::with_capacity(TIMED_RUNS);
-                        for _ in 0..TIMED_RUNS {
-                            let started = std::time::Instant::now();
-                            let output = model.forward(input.clone());
-                            let _ = output.probs.sum().into_data();
-                            samples.push(started.elapsed().as_secs_f64() * 1e3);
-                        }
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let median = samples[samples.len() / 2];
-                        let min = samples[0];
-                        println!(
-                            "{:>11}: {:>7.1} ms median, {:>7.1} ms min  (single image, batch 1, 224 px, {TIMED_RUNS} runs, Wgpu GPU)",
-                            $id, median, min,
-                        );
-                    })
-                    .unwrap();
-                worker.join().unwrap();
-            }
-        };
-    }
-
-    checkpoint_test!(
+    parity::model_tests!(
+        "yolov8n-cls",
+        Yolov8ClsNConfig,
+        parity::classification_tensors,
         yolov8n_cls_imports_official_checkpoint_and_runs_forward,
-        Yolov8ClsNConfig,
-        "yolov8n-cls"
-    );
-    checkpoint_test!(
-        yolov8s_cls_imports_official_checkpoint_and_runs_forward,
-        Yolov8ClsSConfig,
-        "yolov8s-cls"
-    );
-    checkpoint_test!(
-        yolov8m_cls_imports_official_checkpoint_and_runs_forward,
-        Yolov8ClsMConfig,
-        "yolov8m-cls"
-    );
-    checkpoint_test!(
-        yolov8l_cls_imports_official_checkpoint_and_runs_forward,
-        Yolov8ClsLConfig,
-        "yolov8l-cls"
-    );
-    checkpoint_test!(
-        yolov8x_cls_imports_official_checkpoint_and_runs_forward,
-        Yolov8ClsXConfig,
-        "yolov8x-cls"
-    );
-
-    golden_test!(
         yolov8n_cls_matches_ultralytics_golden_tensors,
-        Yolov8ClsNConfig,
-        "yolov8n-cls"
-    );
-    golden_test!(
-        yolov8s_cls_matches_ultralytics_golden_tensors,
-        Yolov8ClsSConfig,
-        "yolov8s-cls"
-    );
-    golden_test!(
-        yolov8m_cls_matches_ultralytics_golden_tensors,
-        Yolov8ClsMConfig,
-        "yolov8m-cls"
-    );
-    golden_test!(
-        yolov8l_cls_matches_ultralytics_golden_tensors,
-        Yolov8ClsLConfig,
-        "yolov8l-cls"
-    );
-    golden_test!(
-        yolov8x_cls_matches_ultralytics_golden_tensors,
-        Yolov8ClsXConfig,
-        "yolov8x-cls"
-    );
-
-    latency_test!(
         yolov8n_cls_measures_single_inference_latency,
-        Yolov8ClsNConfig,
-        "yolov8n-cls"
-    );
-    latency_test!(
-        yolov8s_cls_measures_single_inference_latency,
-        Yolov8ClsSConfig,
-        "yolov8s-cls"
-    );
-    latency_test!(
-        yolov8m_cls_measures_single_inference_latency,
-        Yolov8ClsMConfig,
-        "yolov8m-cls"
-    );
-    latency_test!(
-        yolov8l_cls_measures_single_inference_latency,
-        Yolov8ClsLConfig,
-        "yolov8l-cls"
-    );
-    latency_test!(
-        yolov8x_cls_measures_single_inference_latency,
-        Yolov8ClsXConfig,
-        "yolov8x-cls"
-    );
-
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
         yolov8n_cls_measures_single_inference_latency_gpu,
-        Yolov8ClsNConfig,
-        "yolov8n-cls"
-    );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolov8s_cls_measures_single_inference_latency_gpu,
-        Yolov8ClsSConfig,
-        "yolov8s-cls"
-    );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolov8m_cls_measures_single_inference_latency_gpu,
-        Yolov8ClsMConfig,
-        "yolov8m-cls"
-    );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolov8l_cls_measures_single_inference_latency_gpu,
-        Yolov8ClsLConfig,
-        "yolov8l-cls"
-    );
-    #[cfg(feature = "gpu")]
-    gpu_latency_test!(
-        yolov8x_cls_measures_single_inference_latency_gpu,
-        Yolov8ClsXConfig,
-        "yolov8x-cls"
-    );
-
-    cls_e2e_test!(
         yolov8n_cls_matches_ultralytics_end_to_end,
-        Yolov8ClsNConfig,
-        "yolov8n-cls"
     );
-    cls_e2e_test!(
-        yolov8s_cls_matches_ultralytics_end_to_end,
+    parity::model_tests!(
+        "yolov8s-cls",
         Yolov8ClsSConfig,
-        "yolov8s-cls"
+        parity::classification_tensors,
+        yolov8s_cls_imports_official_checkpoint_and_runs_forward,
+        yolov8s_cls_matches_ultralytics_golden_tensors,
+        yolov8s_cls_measures_single_inference_latency,
+        yolov8s_cls_measures_single_inference_latency_gpu,
+        yolov8s_cls_matches_ultralytics_end_to_end,
     );
-    cls_e2e_test!(
-        yolov8m_cls_matches_ultralytics_end_to_end,
+    parity::model_tests!(
+        "yolov8m-cls",
         Yolov8ClsMConfig,
-        "yolov8m-cls"
+        parity::classification_tensors,
+        yolov8m_cls_imports_official_checkpoint_and_runs_forward,
+        yolov8m_cls_matches_ultralytics_golden_tensors,
+        yolov8m_cls_measures_single_inference_latency,
+        yolov8m_cls_measures_single_inference_latency_gpu,
+        yolov8m_cls_matches_ultralytics_end_to_end,
     );
-    cls_e2e_test!(
-        yolov8l_cls_matches_ultralytics_end_to_end,
+    parity::model_tests!(
+        "yolov8l-cls",
         Yolov8ClsLConfig,
-        "yolov8l-cls"
+        parity::classification_tensors,
+        yolov8l_cls_imports_official_checkpoint_and_runs_forward,
+        yolov8l_cls_matches_ultralytics_golden_tensors,
+        yolov8l_cls_measures_single_inference_latency,
+        yolov8l_cls_measures_single_inference_latency_gpu,
+        yolov8l_cls_matches_ultralytics_end_to_end,
     );
-    cls_e2e_test!(
-        yolov8x_cls_matches_ultralytics_end_to_end,
+    parity::model_tests!(
+        "yolov8x-cls",
         Yolov8ClsXConfig,
-        "yolov8x-cls"
+        parity::classification_tensors,
+        yolov8x_cls_imports_official_checkpoint_and_runs_forward,
+        yolov8x_cls_matches_ultralytics_golden_tensors,
+        yolov8x_cls_measures_single_inference_latency,
+        yolov8x_cls_measures_single_inference_latency_gpu,
+        yolov8x_cls_matches_ultralytics_end_to_end,
     );
 }

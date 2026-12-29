@@ -22,7 +22,7 @@ Orientation first:
   packs that state into the native `.bpk` consumed at runtime. YOLOX's
   golden fixtures come from the *official YOLOX repository sources* instead of the Ultralytics
   package: `tools/export_yolox_fixtures.py` assembles a small import package from a plain YOLOX
-  checkout under `target/yolox-ref/`, loads the checkpoint with `strict=True`, and dumps per-stage
+  checkout under `.montgomery-local/yolox-ref/`, loads the checkpoint with `strict=True`, and dumps per-stage
   tensor statistics (backbone dark3/4/5, PAFPN outputs, decoded head) that the Rust ignored tests
   compare at 2e-4.
 
@@ -47,12 +47,12 @@ Orientation first:
 
 ## 2. Get ground truth from the checkpoint
 
-1. Put the official `.pt` under `target/` (external AGPL asset; never commit it) and dump the
+1. Put the official `.pt` under `.montgomery-local/` (external AGPL asset; never commit it) and dump the
    state dict keys and shapes:
 
    ```python
    import torch, re
-   state = torch.load("target/<id>.pt", map_location="cpu", weights_only=False)["model"].state_dict()
+   state = torch.load(".montgomery-local/<id>.pt", map_location="cpu", weights_only=False)["model"].state_dict()
    for k, v in state.items(): print(k, tuple(v.shape))
    ```
 
@@ -85,30 +85,23 @@ existing templates. Hard rules:
 - Head: `make_anchors` uses 0.5-cell offsets and per-level strides; decode depends on `reg_max` —
   softmax/DFL projection when `reg_max > 1` (v10), direct left-top/right-bottom distances when
   `reg_max == 1` (v26); end-to-end heads decode XYXY.
-- `model.rs` gates weight loading behind `#[cfg(feature = "pretrained")]`: `load_pytorch_weights`
-  with regex remaps (body layers in one rule, head towers one rule per path segment pattern; default
-  builds map only the inference branch of the head — `--features training` also maps one2many into
-  `o2m_*` fields),
-  `load_burnpack_weights`/`save_burnpack_weights` with the `HalfPrecisionAdapter` and
-  `montgomery.*` metadata, plus the ignored checkpoint-import and golden-tensor tests (2e-4
-  tolerance, fixture JSON per step 5).
-- `weights.rs`: `artifact_format(<id>)` returning `<id>-v1` and artifact filename helpers returning
-  `<id>.bpk`; keep dataset, upstream version, format version, precision, and licensing in metadata.
-- Keep the graph independent of CLI, filesystem, rendering, and image decoding.
+- Use `yolo_models!` in `model.rs` for standard YOLO bodies and heads. List each scale's concrete
+  body, configuration and widths. Custom heads can reuse `yolo_weights!`.
+- Pair PyTorch and Burn paths in `src/models/ultralytics/keys.rs`. Imports include one-to-many
+  towers with `training`. Export skips them. Register checkpoint and timing tests with
+  `parity::model_tests!` and keep per-stage comparisons beside the graph.
+- `src/models/weights.rs` names native artifacts `<id>.bpk` with format `<id>-v1`. Record dataset,
+  upstream version, precision and license in metadata. Keep I/O out of the graph.
 
 ## 4. Wire into the crate
 
-- `src/models/mod.rs`: add the module.
-- In `src/lib.rs`, add the `ModelId` variant, canonical name, and aliases to `model_catalog!`.
-  Preserve the order of existing variants for binary checkpoint compatibility. Update the
-  unknown-model message, preprocessing profile, `RuntimeModel`, and task dispatch.
-- For object detection, register each scale in `src/detectors.rs` with its runtime variant,
-  class projection for fine-tuning, and constructor. This supplies the same graph to the
-  loader, weight packer, trainer, validator, and checkpoint exporter.
-- For other tasks, extend the existing task's loader and weight packer in `src/lib.rs`.
-- `tests/integration.rs`: the `ModelId::ALL` count and the model-name, input-size, and
-  packer-extension checks that run over it.
-- `src/main.rs`: keep `--architecture` for catalog identifiers and `--model` for `.bpk` paths.
+- Register the family in `src/models/mod.rs` and add its IDs to `model_catalog!` in `src/catalog.rs`.
+  Preserve serialized names and indices. Rows bind a scale, constructor, CLI name and aliases.
+- `dispatch_model!` supplies the constructor to packing, loading, training, validation and export.
+  Extend `src/runtime.rs` for new forward contracts. Check preprocessing, box selection, training
+  recipes and export metadata when adding a family.
+- Check the catalog and wire tests in `tests/integration.rs`. Keep `--architecture` for IDs
+  and `--model` for native artifacts.
 
 ## 5. Conversion tooling
 
@@ -116,7 +109,7 @@ existing templates. Hard rules:
 - Copy `tools/export_yolo26_fixtures.py` to `tools/export_<id>_fixtures.py` and adjust: the hooked
   body layer indices, the head index, the `preds["one2one"]` (or plain-tensor) access, and all
   `<id>` filenames. It writes the source/preprocessed reference PNGs and the golden JSON under
-  `target/`.
+  `.montgomery-local/`.
 
 ## 6. Verify
 
@@ -135,12 +128,12 @@ cargo test --features training --lib
 
 New shape tests use `Device::flex()` and N-scale inputs. CI runs the full matrix.
 
-Then the parity loop (checkpoint and fixtures live under `target/`):
+Then the parity loop (checkpoint and fixtures live under `.montgomery-local/`):
 
 ```console
-uv run --project tools tools/export_checkpoint_state.py target/<id>.pt target/<id>-state.pt
-montgomery pack-weights --architecture <id> --state target/<id>-state.pt --output target/<id>.bpk
-uv run --project tools tools/export_<id>_fixtures.py target/<id>.pt docs/dog_bike_man.jpg target
+uv run --project tools tools/export_checkpoint_state.py .montgomery-local/<id>.pt .montgomery-local/<id>-state.pt
+montgomery pack-weights --architecture <id> --state .montgomery-local/<id>-state.pt --output .montgomery-local/<id>.bpk
+uv run --project tools tools/export_<id>_fixtures.py .montgomery-local/<id>.pt docs/dog_bike_man.jpg .montgomery-local
 cargo test <id> -- --ignored --skip latency
 ```
 
@@ -192,9 +185,8 @@ YOLO26-cls bring-up (n/s/m/l/x) is the classification template.
    one place — `Yolo11SegHead` wraps `Yolo11Head`) and add the task head modules with checkpoint
    key names as field names. The mask tensors join the model output (`SegmentOutput`); the decode,
    NMS, and mask assembly stay in the runtime.
-5. **Weights path** is unchanged: `tools/export_checkpoint_state.py` is model-agnostic (it dumps
-   whatever `state_dict()` holds), so only the Rust key remaps need the new head rules (one per
-   path-segment pattern), plus `ModelId` arms and packer arms.
+5. **Weight import** uses the same tensor-only state. Add paired paths in
+   `src/models/ultralytics/keys.rs` and register the constructor in `src/catalog.rs`.
 6. **Fixtures and parity**: extend the family's fixture exporter for the task (the seg fixture adds
    `protos` and `mask_coeffs` tensors at the same 2e-4 tolerance), and add an end-to-end fixture
    tool (`tools/export_yolo11_seg_e2e.py`) that records the official prediction — boxes plus masks
@@ -234,5 +226,5 @@ difference between PIL and the Rust resize.
   deviation: one f16-flipped DFL distribution shifts one box edge by a couple of pixels while every
   statistic stays green. Only the end-to-end comparison against the official runtime catches that
   class of drift.
-- Development checkpoints, states, fixtures, and images stay under `target/`. User-facing native
+- Development checkpoints, states, fixtures, and images stay under `.montgomery-local/`. User-facing native
   artifacts use `<id>.bpk` in the working directory and remain uncommitted.

@@ -168,12 +168,11 @@ fn classification_families_run_complete_public_graphs() {
 
 #[test]
 fn model_ids_preserve_serde_variant_indices_and_names() {
-    use montgomery::models::dinov3::DinoScale;
+    use montgomery::models::{dinov3::DinoScale, efficientnetv2::EfficientConfig};
     use serde::Deserialize;
     use serde::de::value::{Error, U32Deserializer};
 
-    // Binary formats may supply only a variant index. The earlier YOLO releases already
-    // assigned indices 0 through 77; DINOv3 scales extend that catalog.
+    // Binary variant order predates the public catalog's iteration order.
     for (index, model, name) in [
         (0, ModelId::YoloxNano, "yolox-nano"),
         (6, ModelId::Yolov3TinyU, "yolov3-tiny-u"),
@@ -188,6 +187,16 @@ fn model_ids_preserve_serde_variant_indices_and_names() {
             97,
             ModelId::DinoPoints(DinoScale::ConvNextLarge),
             "dinov3-convnext-large-point",
+        ),
+        (
+            98,
+            ModelId::EfficientNet(EfficientConfig::Small),
+            "efficientnetv2-s",
+        ),
+        (
+            102,
+            ModelId::EfficientNet(EfficientConfig::SpeciesFull),
+            "speciesnet-full",
         ),
     ] {
         assert_eq!(

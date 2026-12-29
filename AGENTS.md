@@ -1,61 +1,43 @@
 # Montgomery agent guide
 
-This directory is the active Rust/Burn crate. Work from the repository root unless a task
-explicitly targets a sibling vendored project. Use `target/` for disposable build and test output.
-Store local worktrees, datasets, fixtures, benchmark results, and review drafts that must survive
-`cargo clean` in the gitignored `.montgomery-local/` directory. User-facing Burnpacks use the
-short `<model>.bpk` name in the repository root and are gitignored.
+Work from the Rust/Burn crate root unless the task targets a vendored sibling.
+For performance work, read `.montgomery-local/HANDOFF.md` when present.
+For new models, scales or tasks, follow [MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md).
 
-For ongoing performance work in this checkout, start with `.montgomery-local/HANDOFF.md` when present.
+## Keep `cargo clean` safe
 
-For a new family, scale, or task, follow [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) end to end.
+- Every `target/` is disposable. Never put worktrees, checkpoints, datasets, fixtures, reports,
+  drafts or the only copy of anything there. Check older worktrees separately before cleaning them.
+- Reuse gitignored `.montgomery-local/` for persistent inputs and results. Keep one copy.
+  Check free space before large runs. Use temporary directories for scratch files. Reuse Cargo
+  builds and disable incremental compilation for one-off checks. Remove your own scratch files
+  after verification. Leave other work intact.
+- User-facing Burnpacks stay at `<model>.bpk` in the root. Python is for development and conversion.
+  Use `uv run --locked --project tools` with the pinned environment.
 
-## Code reuse
+## Where to edit
 
-Before fixing a bug or optimizing an operation, trace its callers across model families, scales,
-and tasks. Make the change in the shared implementation. If several callers duplicate the affected
-logic, route them through one implementation so they all receive the fix. Keep family-specific
-math explicit where the architecture or checkpoint requires it.
+Trace callers across families, scales and tasks. Fix shared behavior once. Keep checkpoint-specific
+math explicit and graphs independent of CLI, filesystems, rendering and image decoding.
 
-## Repository map
+| Change | Start here |
+| --- | --- |
+| IDs, names, aliases, sizes, constructors | `src/catalog.rs` · preserve serialized names and variant indices |
+| Graphs and heads | `src/models/<family>/` · shared YOLO wrappers in `src/models/ultralytics.rs` |
+| PyTorch ↔ Burn paths | `src/models/ultralytics/keys.rs` · inference export omits training towers |
+| Burnpack metadata, loading and packing | `src/artifact.rs` |
+| Task dispatch and prediction | `src/runtime.rs`, `src/lib.rs`, `src/postprocess/` |
+| Geometry and augmentation | `src/data/letterbox.rs`, `src/data/augmentation/` |
+| Losses, validation and resume | `src/training/` · start with `dispatch.rs` and `runtime.rs` |
+| CLI and public names | `src/main.rs`, [supported models](README.md#supported-models) |
 
-- `src/models/`: model graphs, checkpoint import, and native Burnpack loaders by architecture.
-  See [Supported models](README.md#supported-models) for families, scales, and tasks.
-- `src/detectors.rs`: detector constructors shared by inference, packing, training, validation,
-  and checkpoint export.
-- `src/data/letterbox.rs`: inference preprocessing and reversible source-image geometry.
-- `src/data/augmentation/`: feature-gated, traceable detect/segment/classify augmentation pinned
-  to Ultralytics `v8.4.117-2-g461196cf0`. Parity lives in the `augmentation` module of
-  `tests/integration.rs`.
-- `src/training/`: WGPU-only native training, validation, checkpointing, and reporting.
-- `src/lib.rs`: `ModelId`, `Predictor`, result types, postprocessing, masks, and weight packing.
-- `src/main.rs`: CLI dispatch.
-- `tools/`: Python conversion, fixture, ONNX, and benchmark utilities. Its Python environment is
-  defined by `tools/pyproject.toml`, `tools/uv.lock`, and `tools/.python-version`.
+Keep IDs, loaders, CLI and docs in sync. Describe architecture, scale and task. Add a task to its
+family and append only its name to that family's README Tasks cell.
 
-Keep graph code independent of CLI, filesystems, rendering, and image decoding. Keep `ModelId`, CLI
-names, loaders, and documentation synchronized. Describe models by architecture, scale, and task.
-Add new tasks to the existing model family and use its task dispatch. In the README, append only
-the task name to that family's existing Tasks cell.
+## Checks
 
-## Common workflows
-
-Run Python tools from the repository root with the tools project selected. Convert the upstream
-checkpoint to a tensor state, pack it into a native Burnpack, then run inference.
-
-```console
-uv run --project tools tools/export_checkpoint_state.py target/yolo26n.pt target/yolo26n-state.pt
-montgomery pack-weights --architecture yolo26n --state target/yolo26n-state.pt
-montgomery predict --model yolo26n.bpk --source docs/dog_bike_man.jpg
-```
-
-Python/PyTorch is conversion- and development-time only; normal inference is Rust/Burn.
-
-## Verification
-
-CI runs the full set when a pull request changes `src/**` or any of the root files
-`Cargo.toml`, `Cargo.lock`, and `Burn.toml`. Keep local checks light.
-Don't run the whole CI matrix locally unless the user asks. Before handing off a change, run:
+Keep local checks light. CI runs the full matrix on PRs touching `src/**` or the root
+`Cargo.toml`, `Cargo.lock` or `Burn.toml`. Run the matrix locally only on request.
 
 ```console
 cargo fmt --check
@@ -63,108 +45,45 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Add the training checks only when the change touches `src/training/`, `src/data/augmentation/`, or
-code under `cfg(feature = "training")`. Drop `--lib` when it touches the training CLI:
+- Training, augmentation or training-gated edits also need
+  `cargo clippy --features training --all-targets -- -D warnings` and
+  `cargo test --features training --lib`. Drop `--lib` for training CLI changes.
+- For feature gates, optional dependencies or library re-exports, also run
+  `cargo clippy --no-default-features --lib -- -D warnings`.
+- Pin tests to `Device::flex()`. Default devices can trigger WGPU autotuning. Use small N-scale
+  inputs. Mark multi-graph tests `#[ignore]` and give them a CI step. With external fixtures,
+  use `cargo test -- --ignored --skip latency`.
+- Use `--release` for training runs, hardware smoke tests and latency. Single-image timings require
+  `--test-threads 1`. For runtime/backend edits compare CPU and GPU JSON on `docs/dog_bike_man.jpg`.
 
-```console
-cargo clippy --features training --all-targets -- -D warnings
-cargo test --features training --lib
-```
+## Contracts
 
-Run `cargo clippy --no-default-features --lib -- -D warnings` only when the change touches feature
-gates, optional dependencies, or `src/lib.rs` re-exports.
-
-CI installs the current stable Rust toolchain on every run. A Linux lint job runs formatting, all
-three Clippy passes, and `cargo doc` with warnings as errors. `cargo test` runs on Linux, Windows,
-and macOS; Windows and macOS also run `cargo clippy --all-features`, which matches the release
-build. Linux runs the ignored `every_scale` tests, `cargo test --features training`, and the WGPU
-training smoke test on a software Vulkan driver.
-
-Tests pin their device with `Device::flex()`. Don't use `Default::default()` or
-`Device::default()` for a test device: with the `gpu` or `training` feature it resolves to WGPU,
-which compiles and autotunes kernels in every test process. Keep default tests at N scale with
-small inputs. Mark tests that build several large graphs `#[ignore]` and give them a CI step.
-
-Checkpoint-backed parity tests are ignored too. When external checkpoints and fixtures are
-available:
-
-```console
-cargo test -- --ignored --skip latency
-```
-
-Real training, hardware smoke tests, and latency measurements must use `--release`. Single-image
-latency tests must use `--test-threads 1` to avoid CPU contention. When touching a runtime/backend
-boundary, compare CPU and GPU JSON detections on the reference image.
-
-## Inference contracts
-
-- Public detections are continuous, unnormalized source-image `XYXY` edges in pixels. They are not
-  `XYWH`; `xmax == width` and `ymax == height` are valid.
-- YOLO26 point detection takes normalized XY labels and returns source-image XY pixels.
-  A `point-detect` manifest selects the head for the requested YOLO26 scale. Its saved output
-  stride is 1, 2, 4, 8 (default), or 16. The default matching radius is 8 source pixels.
-- YOLOX uses top-left letterboxing and raw RGB pixels. Ultralytics detection/segmentation models use
-  stride-aligned rectangular letterboxing and RGB values in `[0, 1]`. Semantic models reuse that
-  letterbox at a 1024 px default input.
-- YOLOX batch norm uses eps `1e-3`, momentum `0.03`. Classification checkpoints use plain PyTorch
-  defaults (eps `1e-5`, momentum `0.1`) through `BnFlavor::Pytorch`.
-- YOLOv10 and YOLO26 are NMS-free end-to-end heads with top-300 selection. YOLO26 is also DFL-free.
-- YOLOv8, YOLO11, and YOLO12 use classic DFL (`reg_max = 16`) plus class-aware NMS. YOLOv8 uses
-  legacy full-3x3 `cv3` classification towers; YOLO11/12 use the light DWConv flavor.
-- End-to-end heads intentionally retain near-duplicates. Do not apply classic NMS to them.
-- Runtime artifacts are native `.bpk` files. Upstream `.pth`/`.pt` files are conversion and parity
-  inputs only.
-
-Checkpoint behavior wins over current upstream source. Important known examples: YOLOv8/YOLO11
-SPPF input projections retain SiLU; YOLO26 SPPF has no projection activation and adds its residual;
-YOLO12 attention checkpoints include the positional-convolution bias. Scale-specific YAML module
-choices are explicit for YOLOv10, YOLO12, and YOLO26 and must not be reduced to blind width/depth
-rescaling. Golden tensor tests are the authority for these quirks.
-
-## Segmentation and classification
-
-- Segmentation mask coefficients are 32 raw values per anchor. Carry them through the family's
-  existing postprocess: NMS for YOLOv8/11, end-to-end top-k for YOLO26.
-- Assemble masks as `coefficients @ prototypes`, bilinear-upsample to the letterboxed canvas with
-  `align_corners = false`, threshold logits at `> 0`, crop to the box, and drop empty masks.
-- `InstanceMask` is boolean source-image coverage. Map pixels through the same retained letterbox
-  geometry used for boxes. `predict()` returns the box branch; `predict_segmentation()` returns
-  masks.
-- YOLO classification uses the Ultralytics 224 px anti-aliased shortest-edge resize, centered crop, RGB
-  `[0, 1]`, and a 1000-way softmax. End-to-end parity compares the top-5 set and probabilities,
-  since near-tied class order is resize-rounding sensitive.
-- Semantic segmentation (`yolo26n/s/m/l/x-sem`, inference-only) reuses the stride-32
-  rectangular letterbox and RGB `[0, 1]` input, emits stride-8 logits from the P3-only
-  `SemanticSegment` tower, and returns a dense source-image class map (`SemanticMask`) via
-  bilinear upsample plus per-pixel argmax. `predict_semantic()` is the only entry point;
-  `predict()` exposes no boxes for these models. Training rejects `-sem` architectures.
-- Monocular depth estimation (`yolo26n/s/m/l/x-depth`, inference-only) reuses the same
-  letterbox at a 768 px default input, fuses P3/P4/P5 through the 256-wide `Depth` tower
-  with corner-aligned bilinear steps, and returns a dense source-image float map in meters
-  (`DepthMap`) via bilinear upsample plus letterbox inversion. `predict_depth()` is the
-  only entry point. The checkpoint's `refine.2` block is dead weight (never executed
-  upstream) and stays unmapped; the `cal_a`/`cal_b` buffers are load-bearing. Training
-  rejects `-depth` architectures.
-
-## Augmentation and training
-
-- Detection/segmentation augmentation stays HWC BGR `u8` until Format; default Format emits CHW
-  RGB `u8`. Classification converts to RGB before policy transforms and emits normalized CHW
-  `f32` after RandomErasing.
-- Native seeded output is a Montgomery contract. Cross-language parity uses injected parameters or
-  traces, not equal seed values.
-- Training is opt-in through `--features training` and WGPU-only; inference graphs and prediction
-  output must remain unchanged.
-- Losses consume raw logits. YOLOX uses SimOTA and objectness. Other box detectors use TAL.
-  YOLOv10 and YOLO26 train one-to-many and detached-feature one-to-one branches.
-  YOLO26 remains DFL-free.
-- Assignment may synchronize detached values to the host, but loss totals must remain connected to
-  the model graph and empty batches must stay finite.
-- Resume checkpoints are full precision and include model, optimizer, EMA, schedules, progress,
-  model specification, ordered class names, and payload hashes. Lossy inference Burnpacks are never
-  resume inputs.
-
-## Licensing
-
-Montgomery is AGPL-3.0. Keep the repository `LICENSE` and user-facing licensing statements current
-when redistributing checkpoints or derived artifacts.
+- Native inference uses `.bpk`. Upstream `.pt` and `.pth` are conversion and parity inputs.
+  Checkpoint behavior and golden tensors take precedence over newer upstream code.
+- Boxes are continuous source-pixel XYXY edges. Width and height are valid maxima. YOLOX uses
+  top-left letterboxing and raw RGB. Ultralytics uses stride-aligned rectangles and RGB in [0, 1].
+- YOLOv10 and YOLO26 keep top 300 including near-duplicates, without NMS. YOLO26 is DFL-free.
+  YOLOv8/11/12 use DFL (`reg_max = 16`) and class-aware NMS. YOLOv8 uses full 3×3 class towers,
+  YOLO11/12 use DWConv. Preserve explicit scale choices for v10/12/26.
+- YOLOv8/11 SPPF inputs retain SiLU. YOLO26 omits it and adds a residual. YOLO12 attention
+  keeps positional-convolution bias. YOLOX BN uses eps 1e-3 and momentum 0.03. Classification
+  uses `BnFlavor::Pytorch`, a 224 px antialiased shortest-edge resize, center crop and 1000-way
+  softmax for YOLO. Compare top-five sets and probabilities.
+- Instance masks carry 32 coefficients per selected anchor. Multiply by prototypes, upsample
+  bilinearly with `align_corners = false`, threshold logits at > 0, crop and drop empty masks.
+  Use the box letterbox geometry for boolean source coverage. `predict()` returns boxes only.
+- YOLO26 semantic (1024 px, P3 stride 8) and depth (768 px, P3–P5, 256 channels) are inference-only.
+  Use `predict_semantic()` or `predict_depth()`. Undo letterboxing before argmax or reporting meters.
+  Depth fusion aligns corners. Skip dead `refine.2`, retain `cal_a` and `cal_b`.
+- A `point-detect` manifest selects the matching point head. Labels are normalized XY, predictions
+  are source-pixel XY. Saved stride is 1, 2, 4, 8 (default) or 16. Default match radius is 8 px.
+- Augmentation follows Ultralytics `v8.4.117-2-g461196cf0`. Detection and segmentation stay HWC BGR
+  u8 until Format emits CHW RGB u8. Classification converts before policy transforms and normalizes
+  to CHW f32 after RandomErasing. Compare traces or injected parameters in `tests/integration.rs`.
+  Equal seeds guarantee only native reproducibility.
+- Training is opt-in and WGPU-only. Preserve inference. Losses use raw logits, SimOTA and objectness
+  for YOLOX, TAL for other box models, dual branches with detached one-to-one features for v10/26.
+  Assignment may sync detached values. Keep totals differentiable and empty batches finite.
+- Resume requires full-precision model, optimizer, EMA, schedules, progress, model specification,
+  ordered classes and payload hashes. Inference Burnpacks cannot resume training.
+- Preserve AGPL-3.0, `LICENSE` and redistribution notices for checkpoints and derived artifacts.
