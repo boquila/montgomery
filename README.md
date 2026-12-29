@@ -160,8 +160,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-See the [verification guide](AGENTS.md#verification) for training and augmentation checks,
-and the [model bring-up guide](docs/MODEL_BRINGUP.md) for new model families.
+See the [verification guide](AGENTS.md#checks) for training and augmentation checks,
+the [model bring-up guide](docs/MODEL_BRINGUP.md) for new model families, and the
+[CUDA design](docs/CUDA_PLAN.md) for the proposed NVIDIA training backend.
 
 ![Source image plus classification, detection, instance segmentation, semantic segmentation, and depth estimation of the same image with YOLO26n](docs/tasks-grid.png)
 
