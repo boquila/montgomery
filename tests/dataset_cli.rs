@@ -300,8 +300,10 @@ fn dinov3_embeddings_finetune_on_native_xy_and_reload() {
         "2",
         "--workers",
         "1",
+        // Keep the stride-32 grid at 2x2. On a 1x1 grid, the convolution
+        // backward pass exhausts the CI runner's memory on SwiftShader.
         "--imgsz",
-        "32",
+        "64",
         "--point-stride",
         "2",
         "--train-backbone",
