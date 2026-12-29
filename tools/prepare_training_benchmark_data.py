@@ -2,7 +2,7 @@
 
 The source fixtures are intentionally small. This script repeats their real images and labels with
 hard links (copy fallback) so each timed run performs enough optimizer steps to measure training
-rather than only process startup. Generated data belongs under target/ and is not committed.
+rather than only process startup. Generated data belongs under .montgomery-local/ and is not committed.
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "target" / "training-quality"
-OUTPUT = ROOT / "target" / "performance-comparison" / "data"
+SOURCE = ROOT / ".montgomery-local" / "training-quality"
+OUTPUT = ROOT / ".montgomery-local" / "performance-comparison" / "data"
 
 
 def link_or_copy(source: Path, destination: Path) -> None:

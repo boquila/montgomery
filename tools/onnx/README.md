@@ -15,14 +15,14 @@ The Ultralytics checkout belongs next to the Montgomery checkout. Its revision m
 `461196cf09175b64c9b9bd8babebf081c0540520`.
 
 ```powershell
-uv venv --python 3.13 target/.venv
-uv pip install --python target/.venv/Scripts/python.exe -r tools/onnx/requirements.lock.txt ../ultralytics
+uv venv --python 3.13 .montgomery-local/.venv
+uv pip install --python .montgomery-local/.venv/Scripts/python.exe -r tools/onnx/requirements.lock.txt ../ultralytics
 ```
 
-Linux/macOS use `target/.venv/bin/python`. The command installs the export dependencies and the
+Linux/macOS use `.montgomery-local/.venv/bin/python`. The command installs the export dependencies and the
 requirements of the pinned Ultralytics checkout. For EfficientNetV2, DINOv3 or YOLOX alone, omit `../ultralytics`.
 DINOv3 uses the adapter included with Montgomery. YOLOX requires the official `0.1.1rc0`
-source checkout at `target/yolox-ref/YOLOX-0.1.1rc0` or an explicit `--yolox-repo`; the bridge
+source checkout at `.montgomery-local/yolox-ref/YOLOX-0.1.1rc0` or an explicit `--yolox-repo`; the bridge
 checks the SHA-256 of every graph source file it copies, so an ancestor Git repository cannot be
 mistaken for the pinned checkout.
 
@@ -40,4 +40,4 @@ SafeTensors' own container hash is retained only for private bridge integrity be
 order is not a stable content identity.
 
 With the release CLI built, run the point state import and ONNX Runtime regression with
-`target/.venv/Scripts/python.exe tools/onnx/test_point.py` (use the environment's Python on other platforms).
+`.montgomery-local/.venv/Scripts/python.exe tools/onnx/test_point.py` (use the environment's Python on other platforms).

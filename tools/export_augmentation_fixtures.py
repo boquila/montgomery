@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export parameter-injected augmentation fixtures from the pinned sibling Ultralytics tree.
 
-Generated data belongs under target/ and must not be committed.
+Generated data belongs under .montgomery-local/ and must not be committed.
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ def main() -> None:
     parser.add_argument("--fixture", default="synthetic-letterbox")
     parser.add_argument("--transform", choices=("letterbox", "hsv"), default="letterbox")
     parser.add_argument("--input", type=Path)
-    parser.add_argument("--output", type=Path, default=Path("target/augmentation-fixtures"))
+    parser.add_argument("--output", type=Path, default=Path(".montgomery-local/augmentation-fixtures"))
     parser.add_argument("--size", type=int, default=640)
     parser.add_argument("--seed", type=int, default=0)
     write_fixture(parser.parse_args())

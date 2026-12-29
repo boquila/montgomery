@@ -1,7 +1,7 @@
 """Export reproducible YOLO26-seg preprocessing and tensor parity fixtures.
 
 Covers every segment scale (n/s/m/l/x): pass ``--model yolo26n-seg`` with the matching official
-checkpoint. The generated files belong in ``target/`` and are intentionally not committed: they
+checkpoint. The generated files belong in ``.montgomery-local/`` and are intentionally not committed: they
 are derived from an external Ultralytics checkpoint. The Rust ignored tests consume them to
 distinguish image preprocessing drift from model-graph drift.
 """

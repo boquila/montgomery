@@ -3,6 +3,7 @@
     uv run --locked --project tools tools/benchmark_performance.py
 
 Runs, downloads and optional cargo.local.toml live under .montgomery-local/performance-comparison.
+The large COCO and Imagenette splits are unpacked only for the duration of a run.
 """
 
 import argparse
@@ -40,7 +41,7 @@ ARCHIVES = {"coco8": "detect-data", "coco8-seg": "segment-data", "imagenet10": "
 def cached_asset(url, name, digest):
     cache = CACHE / "downloads"
     cache.mkdir(parents=True, exist_ok=True)
-    for path in (cache / name, ROOT / "target" / name):
+    for path in (cache / name, ROOT / ".montgomery-local" / name):
         if path.is_file() and sha256(path) == digest:
             return path
     with tempfile.TemporaryDirectory(dir=cache) as directory:
@@ -752,8 +753,6 @@ def run_full():
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=CACHE))
     print(f"Benchmark outputs: {directory}", flush=True)
     config = CACHE / "cargo.local.toml"
-    if not config.is_file():
-        config = ROOT / "target/performance-comparison/cargo.local.toml"
     cargo = ["cargo", "--config", str(config)] if config.is_file() else ["cargo"]
     subprocess.run([*cargo, "build", "--locked", "--release", "-j", "2", "--features", "training",
                     "--bin", "montgomery", "--example", "bench_dense_predict"], cwd=ROOT, check=True)
@@ -766,21 +765,22 @@ def run_full():
     checks = benchmark_correctness.build_test_binary(cargo)
     benchmark_correctness.check(directory, checks)
     scaling = json.loads((ROOT / "docs/performance-comparison.json").read_bytes())["scaling"]
-    prepare_larger_inputs(directory, scaling)
-    subprocess.run([sys.executable, TOOLS / "bench_inference_matrix.py", "--native-binary",
-                    example, "--images", directory / "images",
-                    "--weights", directory / "weights", "--output", directory / "inference.json"], cwd=ROOT, check=True)
-    subprocess.run([sys.executable, TOOLS / "bench_training_matrix.py", "--native-binary", binary,
-                    "--docs-matrix", "--inputs", directory, "--repeats", "2", "--segmentation-repeats", "2",
-                    "--output", directory / "training.json"], cwd=ROOT, check=True)
-    subprocess.run([sys.executable, TOOLS / "benchmark_correctness.py", binary, directory, directory],
-                   cwd=ROOT, check=True)
-    benchmark_scaling.measure(directory, binary, example, directory / "larger-data", scaling)
+    with tempfile.TemporaryDirectory(prefix="larger-data-", dir=directory) as scratch:
+        data = Path(scratch)
+        prepare_larger_inputs(data, scaling)
+        subprocess.run([sys.executable, TOOLS / "bench_inference_matrix.py", "--native-binary",
+                        example, "--images", directory / "images",
+                        "--weights", directory / "weights", "--output", directory / "inference.json"], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, TOOLS / "bench_training_matrix.py", "--native-binary", binary,
+                        "--docs-matrix", "--inputs", directory, "--repeats", "2", "--segmentation-repeats", "2",
+                        "--output", directory / "training.json"], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, TOOLS / "benchmark_correctness.py", binary, directory, directory],
+                       cwd=ROOT, check=True)
+        benchmark_scaling.measure(directory, binary, example, data, scaling)
     publish(directory)
 
 
-def prepare_larger_inputs(directory, scaling):
-    data = directory / "larger-data"
+def prepare_larger_inputs(data, scaling):
     archives = {name: cached_asset(url, name, sha) for name, (url, sha) in prepare_scaling_data.ARCHIVES.items()}
     prepare_scaling_data.prepare_coco(data, archives["val2017.zip"], archives["annotations_trainval2017.zip"],
                                       scaling["batch_inference"]["inputs"])

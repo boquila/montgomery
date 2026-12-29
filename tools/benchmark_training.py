@@ -1,4 +1,4 @@
-"""Run training-only benchmarks and write diagnostic charts under target/.
+"""Run training-only benchmarks and write diagnostic charts under .montgomery-local/.
 
 Full reproducible run:
 
@@ -29,7 +29,7 @@ PLOT = ROOT / "tools" / "plot_training_comparison.py"
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "target" / "performance-comparison")
+    parser.add_argument("--output", type=Path, default=ROOT / ".montgomery-local" / "performance-comparison")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--segmentation-repeats", type=int, default=2)
     parser.add_argument("--scenario", action="append", default=[])

@@ -54,8 +54,8 @@ jobs:
       - name: Cache verified upstream checkpoints
         uses: actions/cache@v4
         with:
-          path: examples/web/target/checkpoints
-          key: web-demo-checkpoints-${{ hashFiles('examples/web/models.json') }}
+          path: .montgomery-local/yolo26n*.pt
+          key: web-demo-checkpoints-local-${{ hashFiles('examples/web/models.json') }}
       - name: Prepare nano Burnpacks
         run: uv run --locked --project examples/web/scripts python examples/web/scripts/prepare-models.py
       - name: Build static demo

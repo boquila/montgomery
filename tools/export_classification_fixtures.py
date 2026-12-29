@@ -1,7 +1,7 @@
 """Export reproducible Ultralytics classification preprocessing and tensor parity fixtures.
 
 Covers every YOLO11 and YOLO26 classification scale (n/s/m/l/x). It also records the official
-Ultralytics top-five prediction. Generated files belong in ``target/`` and are not committed.
+Ultralytics top-five prediction. Generated files belong in ``.montgomery-local/`` and are not committed.
 """
 
 from __future__ import annotations

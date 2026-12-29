@@ -240,13 +240,20 @@ class PerformanceReportTests(unittest.TestCase):
                   patch.object(benchmark.benchmark_scaling, "measure") as scaling,
                   patch.object(benchmark.subprocess, "run") as run,
                   patch.object(benchmark.subprocess, "check_output", return_value=json.dumps({"target_directory": work}))):
+                larger.side_effect = lambda data, _: (data / "sample.jpg").touch()
                 benchmark.main()
                 benchmark.main()
                 first, second = [call.args[0] for call in prepare.call_args_list]
                 self.assertNotEqual(first, second)
                 self.assertEqual([call.args[0] for call in publish.call_args_list], [first, second])
-                for stage in (check, larger, scaling):
+                for stage in (check, scaling):
                     self.assertEqual([call.args[0] for call in stage.call_args_list], [first, second])
+                for prepared, measured in zip(larger.call_args_list, scaling.call_args_list, strict=True):
+                    data = prepared.args[0]
+                    self.assertEqual(data, measured.args[3])
+                    self.assertEqual(data.parent, measured.args[0])
+                    self.assertTrue(data.parent.is_dir())
+                    self.assertFalse(data.exists())
                 for directory, start in ((first, 0), (second, 4)):
                     inference, training = [c.args[0] for c in run.call_args_list[start + 1:start + 3]]
                     self.assertEqual(inference[-1], directory / "inference.json")

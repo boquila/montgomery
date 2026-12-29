@@ -1,6 +1,6 @@
 """Compare native/reference training fixture summaries with explicit tolerances.
 
-Generated fixtures and reports belong under ``target/``. The command exits non-zero on a schema,
+Generated fixtures and reports belong under ``.montgomery-local/``. The command exits non-zero on a schema,
 shape, discrete-assignment, or numeric tolerance mismatch so it can gate ignored parity tests.
 """
 

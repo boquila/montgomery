@@ -5,13 +5,13 @@ Convert TorchVision's ImageNet-1K weights to a native `efficientnetv2-s.bpk` for
 
 ## Import TorchVision EfficientNetV2
 
-Download a TorchVision ImageNet-1K checkpoint into `target/`. Choose [S](https://download.pytorch.org/models/efficientnet_v2_s-dd5fe13b.pth), [M](https://download.pytorch.org/models/efficientnet_v2_m-dc08266a.pth), or [L](https://download.pytorch.org/models/efficientnet_v2_l-59c71312.pth).
+Download a TorchVision ImageNet-1K checkpoint into `.montgomery-local/`. Choose [S](https://download.pytorch.org/models/efficientnet_v2_s-dd5fe13b.pth), [M](https://download.pytorch.org/models/efficientnet_v2_m-dc08266a.pth), or [L](https://download.pytorch.org/models/efficientnet_v2_l-59c71312.pth).
 
 Run these commands from the repository root for the S checkpoint.
 
 ```console
-uv run --project tools tools/export_checkpoint_state.py target/efficientnet_v2_s-dd5fe13b.pth target/efficientnetv2-s-state.pt
-montgomery pack-weights --architecture efficientnetv2-s --state target/efficientnetv2-s-state.pt
+uv run --project tools tools/export_checkpoint_state.py .montgomery-local/efficientnet_v2_s-dd5fe13b.pth .montgomery-local/efficientnetv2-s-state.pt
+montgomery pack-weights --architecture efficientnetv2-s --state .montgomery-local/efficientnetv2-s-state.pt
 montgomery predict --model efficientnetv2-s.bpk --source docs/dog_bike_man.jpg --json
 ```
 
@@ -21,10 +21,10 @@ S uses a 384-pixel crop. M and L use a 480-pixel crop. Each Burnpack records the
 
 TorchVision S/M/L and the Google SpeciesNet 4.0.3a/b classifiers use the same Rust blocks, with separate input profiles. The SpeciesNet releases supply an NHWC FX model with folded convolution biases, asymmetric downsampling padding and a 2,498-way classifier. The [converter](../tools/export_checkpoint_state.py) reads the release manifest, preserves its label order and embeds the source SHA-256.
 
-To reproduce the parity checks, use the conversion commands to create `target/<architecture>-state.pt` and the root-level Burnpack. Then generate the fixture for each model, for example:
+To reproduce the parity checks, use the conversion commands to create `.montgomery-local/<architecture>-state.pt` and the root-level Burnpack. Then generate the fixture for each model, for example:
 
 ```console
-uv run --project tools --group speciesnet tools/export_efficientnet_fixtures.py speciesnet-full target/speciesnet wildlife.jpg target
+uv run --project tools --group speciesnet tools/export_efficientnet_fixtures.py speciesnet-full .montgomery-local/speciesnet wildlife.jpg .montgomery-local
 cargo test --release --lib speciesnet_full_parity -- --ignored --test-threads 1
 ```
 

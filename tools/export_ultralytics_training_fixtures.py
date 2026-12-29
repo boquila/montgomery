@@ -2,7 +2,7 @@
 
 The input is a torch batch dictionary captured immediately before ``model.loss``. This avoids
 cross-language augmentation RNG assumptions and lets one batch cover empty/crowded/segmentation
-cases. Output belongs under ``target/`` and is development-only AGPL-derived parity evidence.
+cases. Output belongs under ``.montgomery-local/`` and is development-only AGPL-derived parity evidence.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 """Export reproducible YOLO11 preprocessing and tensor parity fixtures.
 
 Covers every detect and segmentation scale (n/s/m/l/x): pass ``--model yolo11s`` or
-``--model yolo11s-seg`` with the matching checkpoint. Generated files belong in ``target/`` and
+``--model yolo11s-seg`` with the matching checkpoint. Generated files belong in ``.montgomery-local/`` and
 are not committed. The Rust ignored tests use them to separate preprocessing drift from graph
 drift.
 """

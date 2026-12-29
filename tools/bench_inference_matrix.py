@@ -104,7 +104,7 @@ def main():
         result = previous
     args.output.parent.mkdir(exist_ok=True, parents=True)
     for index, (model, task, size) in enumerate(scenarios, 1):
-        base = args.weights.resolve() if args.weights else ROOT / "target"
+        base = args.weights.resolve() if args.weights else ROOT / ".montgomery-local"
         weights = {"native": base / f"{model}.bpk", "ultralytics": base / f"{model}.pt"}
         if not args.weights and not weights["native"].is_file():
             weights["native"] = ROOT / f"{model}.bpk"

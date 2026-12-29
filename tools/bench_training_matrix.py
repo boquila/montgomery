@@ -4,7 +4,7 @@ With prepared weights and datasets, run from the repository root:
 
     uv run --locked --project tools tools/bench_training_matrix.py
 
-The training-only results and logs go under target/.
+The training-only results and logs go under .montgomery-local/.
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ NATIVE = ROOT / "target" / "release" / ("montgomery.exe" if os.name == "nt" else
 ULTRA_SCRIPT = ROOT / "tools" / "bench_ultralytics_train.py"
 ULTRA_VALIDATION_SCRIPT = ROOT / "tools" / "validate_ultralytics_training.py"
 DATA_SCRIPT = ROOT / "tools" / "prepare_training_benchmark_data.py"
-DEFAULT_OUTPUT = ROOT / "target" / "performance-comparison" / "results.json"
-WEIGHTS = ROOT / "target"
+DEFAULT_OUTPUT = ROOT / ".montgomery-local" / "performance-comparison" / "results.json"
+WEIGHTS = ROOT / ".montgomery-local"
 DATA = DEFAULT_OUTPUT.parent / "data"
 
 

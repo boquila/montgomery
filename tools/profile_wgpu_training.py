@@ -57,7 +57,7 @@ def main() -> None:
     parser.add_argument("--tasks", type=int, nargs="+", default=[16, 32, 64, 128, 256])
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--workload", action="append", choices=[item.name for item in WORKLOADS])
-    parser.add_argument("--output", type=Path, default=ROOT / "target" / "wgpu-training-profile.json")
+    parser.add_argument("--output", type=Path, default=ROOT / ".montgomery-local" / "wgpu-training-profile.json")
     args = parser.parse_args()
     selected = [item for item in WORKLOADS if not args.workload or item.name in args.workload]
     if not args.binary.is_file():
@@ -69,8 +69,8 @@ def main() -> None:
         for tasks_max in args.tasks:
             for repeat in range(args.repeats):
                 command = [
-                str(args.binary), "train", "--model", str(ROOT / "target" / workload.weights),
-                "--data", str(ROOT / "target" / "performance-comparison" / "data" / workload.data),
+                str(args.binary), "train", "--model", str(ROOT / ".montgomery-local" / workload.weights),
+                "--data", str(ROOT / ".montgomery-local" / "performance-comparison" / "data" / workload.data),
                 "--epochs", "1", "--batch", str(workload.batch), "--imgsz", str(workload.imgsz),
                 "--workers", "4", "--prefetch", "2", "--seed", "0",
                 "--project", str(output_root), "--name", f"{workload.name}-tasks{tasks_max}-r{repeat + 1}",

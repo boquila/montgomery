@@ -31,9 +31,10 @@ hashes from `models.json`, exports their tensor states using the repository's co
 and packs them. The pinned Python environment uses CPU-only PyTorch. Python is needed only for
 model preparation, never browser inference.
 
-All generated data stays under `examples/web/target/`: `checkpoints/`, `models/`, and `packer/`.
-Nothing is written to root-level Burnpacks. An existing executable can be supplied with
-`--packer /path/to/montgomery`. Repacking replaces artifacts only after each pack succeeds.
+Verified checkpoints live in the repository's `.montgomery-local/` cache. Conversion states are
+temporary. Rebuild `examples/web/target/models/` and `packer/` with the command above after a clean.
+The packer replaces each demo artifact only on success and leaves root Burnpacks alone.
+Use `--packer /path/to/montgomery` to reuse a binary.
 
 ## Run
 

@@ -43,9 +43,9 @@ def reference_mask_ious(log):
 
 def check(directory, binary):
     # These existing Rust tests look for fixtures relative to the process working directory.
-    # Give this run its own target/ and docs/ so existing developer fixtures are preserved.
+    # Give this run its own .montgomery-local/ and docs/ so existing developer fixtures are preserved.
     work = directory / "correctness"
-    fixtures = work / "target"
+    fixtures = work / ".montgomery-local"
     photo = work / "docs/dog_bike_man.jpg"
     link_or_copy(ROOT / "docs/dog_bike_man.jpg", photo)
     references = (("yolo26n-cls", "export_classification_fixtures.py", "yolo26n_cls_matches_ultralytics_golden_tensors"),
