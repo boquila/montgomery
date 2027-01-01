@@ -164,6 +164,7 @@ cargo test
 
 See the [verification guide](AGENTS.md#verification) for training and augmentation checks,
 and the [model bring-up guide](docs/MODEL_BRINGUP.md) for new model families.
+Our [model research beyond YOLO](docs/MODEL_RESEARCH.md) ranks proposed additions and outlines how to evaluate them.
 
 ![Source image plus classification, detection, instance segmentation, semantic segmentation, and depth estimation of the same image with YOLO26n](docs/tasks-grid.png)
 
